@@ -113,6 +113,11 @@ pub trait Session: Send {
     /// `limit` (the newest ones are kept when there are more).
     fn search(&self, query: &SearchQuery, limit: usize) -> Result<Vec<SearchMatch>, SearchError>;
 
+    /// Drop the scrollback and everything above the cursor line, keeping
+    /// the line being typed on at the top (Cmd+K). Full-screen programs
+    /// only lose the scrollback.
+    fn clear_scrollback(&self);
+
     /// Replace the color theme (takes effect on the next snapshot).
     fn set_theme(&self, theme: Theme);
 

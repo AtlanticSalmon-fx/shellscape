@@ -41,6 +41,7 @@ dirs = "6"
 unicode-width = "0.2"
 regex = "1"
 muda = { version = "0.19", default-features = false }
+plist = "1"
 arboard = { version = "3", default-features = false }
 
 # SSH (ring backend: no cmake/nasm toolchain needed on Windows)

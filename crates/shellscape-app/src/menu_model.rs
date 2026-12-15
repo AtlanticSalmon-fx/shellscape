@@ -61,6 +61,8 @@ pub fn menubar(keys: &Keymap) -> Vec<(&'static str, Vec<Entry>)> {
                 item("find-open", "查找…", keys),
                 item("find-next", "查找下一个", keys),
                 item("find-prev", "查找上一个", keys),
+                Separator,
+                item("action:clear", "清屏并清空回滚区", keys),
             ],
         ),
         (
@@ -83,6 +85,10 @@ pub fn menubar(keys: &Keymap) -> Vec<(&'static str, Vec<Entry>)> {
                 Separator,
                 item("fold", "折叠/展开上一条命令的输出", keys),
                 item("fold-all", "全部折叠/展开", keys),
+                Separator,
+                item("action:font-bigger", "放大字体", keys),
+                item("action:font-smaller", "缩小字体", keys),
+                item("action:font-reset", "实际大小", keys),
             ],
         ),
         (
@@ -164,6 +170,8 @@ fn keywords(id: &str) -> &'static str {
         "fold" | "fold-all" => "collapse expand unfold output",
         "prev-prompt" | "next-prompt" => "jump command block",
         "palette" => "command search",
+        "action:clear" => "clear cls reset scrollback buffer",
+        "action:font-bigger" | "action:font-smaller" | "action:font-reset" => "zoom font size",
         _ => "",
     }
 }

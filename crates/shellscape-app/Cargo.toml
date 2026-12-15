@@ -24,6 +24,7 @@ anyhow.workspace = true
 log.workspace = true
 env_logger.workspace = true
 unicode-width.workspace = true
+dirs.workspace = true
 arboard.workspace = true
 
 # Native menu bar and context menus (Linux falls back to none for now).

@@ -32,6 +32,10 @@ pub enum Action {
     /// Next match towards older (`true`) or newer output.
     FindStep(bool),
     OpenPalette,
+    /// Clear the scrollback and screen above the cursor line.
+    ClearScrollback,
+    /// Font size: bigger (1), smaller (-1) or back to the config (0).
+    FontSize(i8),
 }
 
 /// Config names of the actions, for `[keybindings]`.
@@ -67,6 +71,10 @@ const NAMES: &[(&str, Action)] = &[
     ("find-next", Action::FindStep(true)),
     ("find-prev", Action::FindStep(false)),
     ("palette", Action::OpenPalette),
+    ("clear", Action::ClearScrollback),
+    ("font-bigger", Action::FontSize(1)),
+    ("font-smaller", Action::FontSize(-1)),
+    ("font-reset", Action::FontSize(0)),
 ];
 
 pub fn action_by_name(name: &str) -> Option<Action> {
@@ -266,11 +274,23 @@ fn defaults(mac: bool) -> Vec<(String, Action)> {
     if mac {
         v.push(("cmd+p".into(), Action::OpenPalette));
         v.push(("cmd+shift+p".into(), Action::OpenPalette));
+        v.push(("cmd+k".into(), Action::ClearScrollback));
+        v.push(("cmd+=".into(), Action::FontSize(1)));
+        v.push(("cmd+shift+=".into(), Action::FontSize(1)));
+        v.push(("cmd+-".into(), Action::FontSize(-1)));
+        v.push(("cmd+0".into(), Action::FontSize(0)));
         v.push(("cmd+q".into(), Action::Quit));
         v.push(("cmd+alt+shift+f".into(), Action::ToggleFoldAll));
         // Cmd+Shift+[ / ] is the macOS habit (Safari, iTerm2, Terminal).
         v.push(("cmd+shift+[".into(), Action::CycleTab(-1)));
         v.push(("cmd+shift+]".into(), Action::CycleTab(1)));
+    } else {
+        // Windows Terminal / GNOME Terminal habits.
+        v.push(("ctrl+shift+k".into(), Action::ClearScrollback));
+        v.push(("ctrl+=".into(), Action::FontSize(1)));
+        v.push(("ctrl+shift+=".into(), Action::FontSize(1)));
+        v.push(("ctrl+-".into(), Action::FontSize(-1)));
+        v.push(("ctrl+0".into(), Action::FontSize(0)));
     }
     if !mac {
         v.push(("ctrl+shift+p".into(), Action::OpenPalette));
@@ -420,6 +440,10 @@ mod tests {
         assert_eq!(a(KeyCode::KeyG, CMD), Some(Action::FindStep(true)));
         assert_eq!(a(KeyCode::KeyG, CMD | SHIFT), Some(Action::FindStep(false)));
         assert_eq!(a(KeyCode::KeyT, CTRL), None, "Ctrl+T goes to the shell");
+        assert_eq!(a(KeyCode::KeyK, CMD), Some(Action::ClearScrollback));
+        assert_eq!(a(KeyCode::Equal, CMD), Some(Action::FontSize(1)));
+        assert_eq!(a(KeyCode::Minus, CMD), Some(Action::FontSize(-1)));
+        assert_eq!(a(KeyCode::Digit0, CMD), Some(Action::FontSize(0)));
     }
 
     #[test]

@@ -106,6 +106,10 @@ pub fn parse_step(s: &str) -> Result<Step, String> {
             }
         }
         "drop" => Step::Drop(arg.ok_or_else(bad)?.to_owned()),
+        // Any keybinding action by its config name, e.g. `action:clear`.
+        "action" => Step::Action(
+            crate::shortcuts::action_by_name(arg.ok_or_else(bad)?.trim()).ok_or_else(bad)?,
+        ),
         _ => return Err(bad()),
     })
 }
@@ -140,5 +144,10 @@ mod tests {
                 Step::Drop("/tmp/a b".into()),
             ]
         );
+        assert_eq!(
+            parse("action:clear").unwrap(),
+            vec![Step::Action(Action::ClearScrollback)]
+        );
+        assert!(parse("action:explode").is_err());
     }
 }

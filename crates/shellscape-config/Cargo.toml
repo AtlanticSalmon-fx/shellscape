@@ -12,3 +12,4 @@ toml.workspace = true
 dirs.workspace = true
 log.workspace = true
 shellscape-core.workspace = true
+plist.workspace = true

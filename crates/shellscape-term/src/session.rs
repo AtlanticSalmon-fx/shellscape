@@ -762,6 +762,24 @@ impl Session for TermSession {
         crate::search::search(&st.term, st.live_top(), query, limit)
     }
 
+    fn clear_scrollback(&self) {
+        use alacritty_terminal::vte::ansi::Handler;
+        let mut st = self.state.lock().unwrap();
+        if !st.term.mode().contains(TermMode::ALT_SCREEN) {
+            // Scroll the cursor line to the top: what was above it joins
+            // the scrollback, which then goes. Absolute lines stay valid.
+            let row = st.term.grid().cursor.point.line.0.max(0) as usize;
+            if row > 0 {
+                st.term.scroll_up(row);
+                st.term.move_up(row);
+            }
+        }
+        st.evicted += st.term.grid().history_size() as i64;
+        st.term.grid_mut().clear_history();
+        st.term.selection = None;
+        st.term.scroll_display(Scroll::Bottom);
+    }
+
     fn set_theme(&self, theme: Theme) {
         self.state.lock().unwrap().theme = theme;
     }

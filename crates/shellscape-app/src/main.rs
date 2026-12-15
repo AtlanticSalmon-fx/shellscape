@@ -6,6 +6,7 @@
 
 mod blocks;
 mod clipboard;
+mod first_run;
 mod ime;
 mod input;
 mod menu;
@@ -261,6 +262,8 @@ struct Frontend {
     context: Option<ContextTarget>,
     /// The command palette, while open.
     palette: Option<palette::Palette>,
+    /// Font size change from Cmd+= / Cmd+- (points), on top of the config.
+    font_zoom: f32,
 }
 
 impl Frontend {
@@ -753,6 +756,7 @@ impl App {
             menus: menu::Menus::install(self.proxy.clone(), &self.keymap),
             context: None,
             palette: None,
+            font_zoom: 0.0,
         });
         Ok(())
     }
@@ -842,6 +846,22 @@ impl App {
             Action::OpenPalette => {
                 if ui.palette.take().is_none() {
                     ui.open_palette(&self.keymap);
+                }
+            }
+            Action::ClearScrollback => {
+                let pane = ui.focused_mut();
+                pane.session.clear_scrollback();
+                pane.refresh_search();
+            }
+            Action::FontSize(step) => {
+                ui.font_zoom = match step {
+                    0 => 0.0,
+                    s => (ui.font_zoom + s as f32).clamp(6.0 - self.config.font.size, 72.0),
+                };
+                let mut font = font_options(&self.config);
+                font.size += ui.font_zoom;
+                if ui.renderer.set_font(font) {
+                    ui.relayout();
                 }
             }
         }
@@ -990,7 +1010,9 @@ impl App {
             }
             ui.renderer
                 .set_colors(self.theme.cursor, self.theme.selection);
-            let font = ui.renderer.set_font(font_options(&config));
+            let mut fo = font_options(&config);
+            fo.size += ui.font_zoom;
+            let font = ui.renderer.set_font(fo);
             let padding = ui.renderer.set_padding(config.window.padding);
             ui.spawner.theme = self.theme;
             ui.spawner.program = config.shell.program.clone();
@@ -1424,6 +1446,23 @@ impl ApplicationHandler<UserEvent> for App {
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let config_path = Config::path();
+    // `shellscape --import iterm2|wezterm|alacritty`
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, name] = args.as_slice()
+        && flag == "--import"
+    {
+        let path = config_path
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("no config directory"))?;
+        match first_run::import_now(name, &path) {
+            Ok(msg) => {
+                println!("{msg}");
+                return Ok(());
+            }
+            Err(e) => anyhow::bail!(e),
+        }
+    }
+    let imported = config_path.as_deref().and_then(first_run::ensure_config);
     let (config, mut problems) = match config_path.as_deref().map(Config::load_from) {
         Some(Ok(c)) => (c, Vec::new()),
         Some(Err(e)) => (Config::default(), vec![e]),
@@ -1438,9 +1477,11 @@ fn main() -> Result<()> {
     for p in &problems {
         log::warn!("config: {p}");
     }
-    let startup_notice = problems
-        .first()
-        .map(|p| notice::Notice::new(format!("配置有误：{p}"), true));
+    let startup_notice = match (problems.first(), imported) {
+        (Some(p), _) => Some(notice::Notice::new(format!("配置有误：{p}"), true)),
+        (None, Some(msg)) => Some(notice::Notice::new(msg, false)),
+        (None, None) => None,
+    };
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     let watcher = config_path.clone().and_then(|path| {

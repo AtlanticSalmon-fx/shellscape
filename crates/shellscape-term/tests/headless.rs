@@ -395,3 +395,27 @@ fn theme_colors_apply_live() {
     assert_eq!(after.default_bg, Rgb::new(7, 8, 9));
     assert_eq!(after.row(0)[30].bg, Rgb::new(7, 8, 9));
 }
+
+#[cfg(unix)]
+#[test]
+fn clear_scrollback_keeps_the_cursor_line() {
+    use shellscape_core::{SearchQuery, Session};
+    // 5-row screen: lots of history, and the last line is a "prompt".
+    let s = run_to_exit("seq 1 30; printf '$ typed'");
+    let before = s.snapshot();
+    assert!(before.live_top > 0);
+    let cursor_line = before.cursor_line;
+    s.clear_scrollback();
+    let snap = s.snapshot();
+    assert_eq!(snap.row_text(0), "$ typed");
+    assert_eq!(snap.row_text(1), "");
+    assert_eq!((snap.cursor.row, snap.cursor.col), (0, 7));
+    assert_eq!(snap.cursor_line, cursor_line, "absolute lines stay put");
+    assert!(s.search(&SearchQuery::plain("12"), 10).unwrap().is_empty());
+    s.scroll(10);
+    assert_eq!(
+        s.snapshot().row_text(0),
+        "$ typed",
+        "nothing left to scroll to"
+    );
+}

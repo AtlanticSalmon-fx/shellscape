@@ -141,11 +141,17 @@ pub struct Renderer {
     tab_text: Vec<(Buffer, f32, f32)>,
     rects: RectPipeline,
 
+    /// Fonts in use (`family` resolved to an installed family name).
     font: FontOptions,
+    /// Fonts as asked for (to tell whether a new request changes anything).
+    requested: FontOptions,
     cjk_family: Option<String>,
     scale: f32,
     cell_w: f32,
     cell_h: f32,
+    /// Font size multiplier that makes the glyph advance a whole number of
+    /// pixels, so text stays on the cell grid (see [`Self::measure_cell`]).
+    size_fix: f32,
     padding: f32,
     /// Cursor color; `None` = each pane's foreground.
     cursor_color: Option<Rgb>,
@@ -202,6 +208,11 @@ impl Renderer {
         surface.configure(&device, &config);
 
         let font_system = FontSystem::new();
+        let requested = font.clone();
+        let font = FontOptions {
+            family: resolve_family(&font_system, font.family.as_deref()),
+            ..font
+        };
         let cjk_family = pick_cjk_family(&font_system, font.cjk_family.as_deref());
         log::info!(
             "CJK font: {}",
@@ -233,10 +244,12 @@ impl Renderer {
             tab_text: Vec::new(),
             rects,
             font,
+            requested,
             cjk_family,
             scale,
             cell_w: 1.0,
             cell_h: 1.0,
+            size_fix: 1.0,
             padding,
             cursor_color: None,
             selection_color: SELECTION,
@@ -247,10 +260,16 @@ impl Renderer {
 
     fn metrics(&self) -> Metrics {
         let size = self.font.size * self.scale;
-        Metrics::new(size, (size * self.font.line_height).round())
+        Metrics::new(size * self.size_fix, (size * self.font.line_height).round())
     }
 
+    /// Cell size from the font's advance. Cells are whole pixels, so the
+    /// font is scaled a hair (under 4% for any size above 12px) until its
+    /// advance is exactly one cell; otherwise a 14px font with an 8.4px
+    /// advance drifts a cell every few words away from the cursor and
+    /// backgrounds.
     fn measure_cell(&mut self) {
+        self.size_fix = 1.0;
         let metrics = self.metrics();
         let family = match &self.font.family {
             Some(f) => Family::Name(f),
@@ -273,19 +292,26 @@ impl Renderer {
         // Whole pixels: fractional cells blur backgrounds and accumulate
         // rounding drift across a row.
         self.cell_w = w.round().max(1.0);
+        if w > 0.0 && w.is_finite() {
+            self.size_fix = self.cell_w / w;
+        }
         self.cell_h = metrics.line_height.round().max(1.0);
         self.rows.clear();
     }
 
     /// Switch fonts (config reload). Returns whether anything changed.
     pub fn set_font(&mut self, font: FontOptions) -> bool {
-        if font == self.font {
+        if font == self.requested {
             return false;
         }
-        if font.cjk_family != self.font.cjk_family {
+        if font.cjk_family != self.requested.cjk_family {
             self.cjk_family = pick_cjk_family(&self.font_system, font.cjk_family.as_deref());
         }
-        self.font = font;
+        self.requested = font.clone();
+        self.font = FontOptions {
+            family: resolve_family(&self.font_system, font.family.as_deref()),
+            ..font
+        };
         self.measure_cell();
         true
     }
@@ -980,6 +1006,49 @@ pub fn pick_cjk_family(fs: &FontSystem, configured: Option<&str>) -> Option<Stri
         .chain(CJK_FAMILIES.iter().copied())
         .find(|n| installed(n))
         .map(str::to_owned)
+}
+
+/// An installed family for a configured name: the family itself, or the
+/// family of a face with that PostScript name (iTerm2 stores fonts as
+/// "JetBrainsMono-Regular"). `None` (system monospace) if nothing matches.
+pub fn resolve_family(fs: &FontSystem, name: Option<&str>) -> Option<String> {
+    let name = name?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let db = fs.db();
+    if let Some(f) = db
+        .faces()
+        .flat_map(|f| f.families.iter())
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+    {
+        return Some(f.0.clone());
+    }
+    let squash = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase()
+    };
+    let wanted = squash(name);
+    let base = squash(name.split('-').next().unwrap_or(name));
+    let by_postscript = db
+        .faces()
+        .find(|f| squash(&f.post_script_name) == wanted)
+        .or_else(|| {
+            db.faces()
+                .find(|f| f.families.iter().any(|(n, _)| squash(n) == base))
+        });
+    match by_postscript.and_then(|f| f.families.first()) {
+        Some((family, _)) => {
+            log::info!("font {name:?} -> family {family:?}");
+            Some(family.clone())
+        }
+        None => {
+            log::warn!("font {name:?} is not installed; using the system monospace font");
+            None
+        }
+    }
 }
 
 /// Han, kana, hangul, CJK punctuation and full-width forms.
