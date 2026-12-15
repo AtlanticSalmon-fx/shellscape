@@ -25,6 +25,8 @@ pub const CTX_COPY_OUTPUT: &str = "ctx-copy-output";
 pub const CTX_TOGGLE_FOLD: &str = "ctx-toggle-fold";
 pub const CTX_RERUN: &str = "ctx-rerun";
 pub const CTX_TABLE: &str = "ctx-table";
+pub const CTX_OPEN_LINK: &str = "ctx-open-link";
+pub const CTX_COPY_LINK: &str = "ctx-copy-link";
 
 fn item(id: &str, label: &str, keys: &Keymap) -> Entry {
     let accel = match parse_step(id) {
@@ -169,11 +171,23 @@ pub struct ContextInfo {
     pub block_has_table: bool,
     /// Its command line, if it can be run again.
     pub rerun: Option<String>,
+    /// A link (URL or existing file) under the pointer, as text.
+    pub link: Option<String>,
 }
 
 pub fn context_menu(info: &ContextInfo, keys: &Keymap) -> Vec<Entry> {
     use Entry::Separator;
-    let mut v = vec![
+    let mut v = Vec::new();
+    if let Some(link) = &info.link {
+        let short: String = link.chars().take(50).collect();
+        let more = if link.chars().count() > 50 { "…" } else { "" };
+        v.extend([
+            item(CTX_OPEN_LINK, &format!("打开 {short}{more}"), keys),
+            item(CTX_COPY_LINK, "复制链接", keys),
+            Separator,
+        ]);
+    }
+    v.extend([
         disabled(item("copy", "复制", keys), info.has_selection),
         item("paste", "粘贴", keys),
         Separator,
@@ -193,7 +207,7 @@ pub fn context_menu(info: &ContextInfo, keys: &Keymap) -> Vec<Entry> {
             ),
             info.block_has_output,
         ),
-    ];
+    ]);
     let rerun = match &info.rerun {
         Some(cmd) => {
             let short: String = cmd.chars().take(40).collect();
@@ -356,6 +370,11 @@ mod tests {
         assert!(!find(&plain, "copy").1);
         assert!(!find(&plain, CTX_COPY_OUTPUT).1);
         assert!(!find(&plain, CTX_RERUN).1);
+        assert!(
+            !plain
+                .iter()
+                .any(|e| matches!(e, Entry::Item { id, .. } if *id == CTX_OPEN_LINK))
+        );
 
         let info = ContextInfo {
             has_selection: true,
@@ -363,6 +382,7 @@ mod tests {
             block_folded: true,
             block_has_table: true,
             rerun: Some("cargo test --workspace".into()),
+            link: Some("https://example.com/docs".into()),
         };
         let m = context_menu(&info, &keys());
         assert!(find(&m, "copy").1);
@@ -370,6 +390,10 @@ mod tests {
         assert_eq!(
             find(&m, CTX_RERUN),
             ("重新运行 “cargo test --workspace”".into(), true)
+        );
+        assert_eq!(
+            m[0],
+            item(CTX_OPEN_LINK, "打开 https://example.com/docs", &keys())
         );
         assert_eq!(find(&m, CTX_TABLE), ("以表格查看".into(), true));
         assert!(

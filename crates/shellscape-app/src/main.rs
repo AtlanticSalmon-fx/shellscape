@@ -13,6 +13,7 @@ mod clipboard;
 mod first_run;
 mod ime;
 mod input;
+mod links;
 mod menu;
 mod menu_model;
 mod mouse;
@@ -31,8 +32,9 @@ use std::sync::Arc;
 use anyhow::Result;
 use shellscape_config::Config;
 use shellscape_core::{
-    BlockId, BlockState, CellSide, Closed, CoreEvent, GridPoint, Rect, RowSource, ScreenSnapshot,
-    SelectionKind, Session, SessionId, SplitDir, Theme, Transport, WindowSize, Workspace,
+    BlockId, BlockState, CellSide, Closed, CoreEvent, GridPoint, LinkHit, Rect, RowSource,
+    ScreenSnapshot, SelectionKind, Session, SessionId, SplitDir, Theme, Transport, WindowSize,
+    Workspace,
 };
 use shellscape_plugin::{NullHost, PluginHost};
 use shellscape_pty::{LocalPty, PtyOptions};
@@ -45,7 +47,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{ModifiersState, PhysicalKey};
-use winit::window::{ImePurpose, Window, WindowId};
+use winit::window::{CursorIcon, ImePurpose, Window, WindowId};
 
 const APP_NAME: &str = "shellscape";
 
@@ -69,10 +71,11 @@ enum UserEvent {
 }
 
 /// The pane and command block a context menu was opened on.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ContextTarget {
     pane: SessionId,
     block: Option<BlockId>,
+    link: Option<links::Openable>,
 }
 
 /// Everything needed to start another shell (new tab or split).
@@ -433,6 +436,8 @@ struct Frontend {
     preedit_caret: Option<usize>,
     /// Regex mode of the last find bar, reused for the next one.
     search_regex: bool,
+    /// Pane and cell under the pointer while the link modifier is held.
+    hover_link: Option<(SessionId, GridPoint)>,
     /// Message in the corner (config reloaded / broken).
     notice: Option<notice::Notice>,
     menus: menu::Menus,
@@ -615,9 +620,11 @@ impl Frontend {
             && blocks
                 .last()
                 .is_none_or(|b| b.state == BlockState::Prompt || b.end_line.is_some());
+        let link = self.link_under(id, at).map(|(_, open)| open);
         self.context = Some(ContextTarget {
             pane: id,
             block: block.map(|b| b.id),
+            link: link.clone(),
         });
         menu_model::ContextInfo {
             has_selection: pane.session.selection_text().is_some(),
@@ -627,12 +634,33 @@ impl Frontend {
             rerun: block
                 .and_then(|b| b.command.clone())
                 .filter(|c| idle && !c.trim().is_empty()),
+            link: link.map(|l| l.text()),
         }
+    }
+
+    /// The openable link at a cell of a pane, as last drawn.
+    fn link_under(&self, id: SessionId, at: GridPoint) -> Option<(LinkHit, links::Openable)> {
+        let pane = self.panes.get(&id)?;
+        let cwd = pane.session.cwd();
+        links::find(
+            &pane.view,
+            at.row,
+            at.col,
+            cwd.as_deref(),
+            pane.remote.is_some(),
+        )
     }
 
     /// Run a context-menu item on the remembered target.
     fn context_action(&mut self, id: &str, clipboard: &mut clipboard::Clipboard) {
-        let Some(target) = self.context else { return };
+        let Some(target) = self.context.clone() else {
+            return;
+        };
+        match (id, &target.link) {
+            (menu_model::CTX_OPEN_LINK, Some(link)) => return links::open(link),
+            (menu_model::CTX_COPY_LINK, Some(link)) => return clipboard.set_text(&link.text()),
+            _ => {}
+        }
         let Some(pane) = self.panes.get(&target.pane) else {
             return;
         };
@@ -844,6 +872,18 @@ impl Frontend {
                 table::draw_badges(&mut snap, &blocks, |id| pane.has_table(id));
                 blocks::decorations(&blocks, |l| snap.row_of_line(l), snap.cursor_line)
             };
+            if let Some((hid, at)) = self.hover_link
+                && hid == id
+                && let Some((hit, _)) = links::find(
+                    &snap,
+                    at.row,
+                    at.col,
+                    pane.session.cwd().as_deref(),
+                    pane.remote.is_some(),
+                )
+            {
+                links::underline(&mut snap, &hit);
+            }
             if let Some(s) = &pane.search {
                 s.highlight(&mut snap);
                 s.draw_bar(&mut snap);
@@ -1026,6 +1066,7 @@ impl App {
             preedit: String::new(),
             preedit_caret: None,
             search_regex: false,
+            hover_link: None,
             notice: None,
             menus: menu::Menus::install(self.proxy.clone(), &self.keymap),
             context: None,
@@ -1206,6 +1247,29 @@ impl App {
         }
     }
 
+    /// Track the link under the pointer while the link modifier is held:
+    /// underline it and show a hand cursor.
+    fn update_hover(&mut self) {
+        let Some(ui) = &mut self.ui else { return };
+        let hover = if links::modifier_held(self.mods) {
+            ui.pane_at(self.mouse_pos).and_then(|id| {
+                let (at, _) = ui.pointer_cell(&ui.panes[&id], self.mouse_pos);
+                ui.link_under(id, at).map(|_| (id, at))
+            })
+        } else {
+            None
+        };
+        if hover != ui.hover_link {
+            ui.hover_link = hover;
+            ui.window.set_cursor(if hover.is_some() {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            });
+            ui.window.request_redraw();
+        }
+    }
+
     fn menu_item(&mut self, el: &ActiveEventLoop, id: &str) {
         if let Some(dest) = menu_model::ssh_destination(id) {
             self.open_ssh_tab(dest);
@@ -1307,6 +1371,24 @@ impl App {
                 self.menu_item(el, &id);
             }
             script::Step::Drop(path) => ui.drop_file(&path),
+            script::Step::Link { row, col, open } => {
+                let id = ui.workspace.focused();
+                let at = GridPoint { col, row };
+                match ui.link_under(id, at) {
+                    Some((hit, link)) => {
+                        log::info!("link at {row},{col}: {link:?} spans={:?}", hit.spans);
+                        ui.hover_link = Some((id, at));
+                        if open {
+                            links::open(&link);
+                        }
+                    }
+                    None => log::info!(
+                        "link at {row},{col}: none (row text {:?})",
+                        ui.panes[&id].view.row_text(row)
+                    ),
+                }
+                ui.window.request_redraw();
+            }
             script::Step::PaletteQuery(q) => {
                 if let Some(p) = &mut ui.palette {
                     p.set_query(&q);
@@ -1512,7 +1594,10 @@ impl ApplicationHandler<UserEvent> for App {
                 ui.renderer.set_scale(scale_factor as f32);
                 ui.relayout();
             }
-            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::ModifiersChanged(m) => {
+                self.mods = m.state();
+                self.update_hover();
+            }
             // Coming back into view (or to the front): redraw, since frames
             // were skipped while hidden and an idle shell won't trigger one.
             WindowEvent::Occluded(false) | WindowEvent::Focused(true) => ui.window.request_redraw(),
@@ -1599,6 +1684,18 @@ impl ApplicationHandler<UserEvent> for App {
                 let (at, side) = ui.pointer_cell(pane, self.mouse_pos);
                 let mode = pane.session.mouse_mode();
 
+                // Cmd+click (Ctrl+click elsewhere) opens a link, even in
+                // programs that track the mouse.
+                if button == mouse::Button::Left
+                    && pressed
+                    && links::modifier_held(self.mods)
+                    && let Some((_, link)) = ui.link_under(ui.workspace.focused(), at)
+                {
+                    self.held = None;
+                    links::open(&link);
+                    return;
+                }
+
                 // Programs that track the mouse (vim, htop, tmux) get the
                 // events; holding Shift keeps local selection available.
                 let route = mouse::route(mode, self.mods, self.selecting);
@@ -1675,6 +1772,10 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse_pos = (position.x, position.y);
+                if !self.selecting {
+                    self.update_hover();
+                }
+                let Some(ui) = &mut self.ui else { return };
                 // Drags stay in the focused pane, even past its edge.
                 let pane = ui.focused();
                 let (at, side) = ui.pointer_cell(pane, self.mouse_pos);

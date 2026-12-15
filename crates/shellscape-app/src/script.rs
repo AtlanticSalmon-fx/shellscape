@@ -52,6 +52,13 @@ pub enum Step {
     TableKey(crate::table::TableKey),
     /// Left click on a cell (`col x row`) of the focused pane.
     Click(u16, u16),
+    /// Hover the link at a cell of the focused pane as if Cmd were held
+    /// (underlined, logged), and with `open` click it.
+    Link {
+        row: u16,
+        col: u16,
+        open: bool,
+    },
 }
 
 pub fn parse(script: &str) -> Result<Vec<Step>, String> {
@@ -133,6 +140,14 @@ pub fn parse_step(s: &str) -> Result<Step, String> {
             let (c, r) = arg.and_then(|a| a.trim().split_once('x')).ok_or_else(bad)?;
             Step::Click(c.parse().map_err(|_| bad())?, r.parse().map_err(|_| bad())?)
         }
+        "link" | "link-open" => {
+            let (row, col) = arg.and_then(|a| a.split_once(',')).ok_or_else(bad)?;
+            Step::Link {
+                row: row.trim().parse().map_err(|_| bad())?,
+                col: col.trim().parse().map_err(|_| bad())?,
+                open: name == "link-open",
+            }
+        }
         _ => return Err(bad()),
     })
 }
@@ -158,13 +173,18 @@ mod tests {
         );
         assert!(parse("explode").is_err());
         assert_eq!(
-            parse("ctx:3:ctx-rerun; drop:/tmp/a b").unwrap(),
+            parse("ctx:3:ctx-rerun; drop:/tmp/a b; link-open:2,14").unwrap(),
             vec![
                 Step::Context {
                     row: 3,
                     id: "ctx-rerun".into()
                 },
                 Step::Drop("/tmp/a b".into()),
+                Step::Link {
+                    row: 2,
+                    col: 14,
+                    open: true
+                },
             ]
         );
         assert_eq!(

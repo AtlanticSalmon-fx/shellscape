@@ -26,6 +26,10 @@ pub struct CellFlags {
     pub wide_spacer: bool,
     /// Inside the current text selection.
     pub selected: bool,
+    /// Last cell of a row whose text continues on the next row (soft wrap).
+    pub wraps: bool,
+    /// OSC 8 hyperlink: index + 1 into [`ScreenSnapshot::links`], 0 = none.
+    pub link: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +101,8 @@ pub struct ScreenSnapshot {
     pub cursor: Cursor,
     pub default_bg: Rgb,
     pub default_fg: Rgb,
+    /// URIs of the OSC 8 hyperlinks on screen (see [`CellFlags::link`]).
+    pub links: Vec<String>,
 }
 
 impl ScreenSnapshot {

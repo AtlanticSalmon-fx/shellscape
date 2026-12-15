@@ -697,6 +697,7 @@ impl Session for TermSession {
             flags: CellFlags::default(),
         };
         let mut cells = vec![blank; cols * rows];
+        let mut links: Vec<String> = Vec::new();
 
         for (r, src) in sources.iter().enumerate() {
             let abs = match *src {
@@ -741,6 +742,14 @@ impl Session for TermSession {
                     fg = bg;
                 }
                 let point = Point::new(line, Column(col));
+                let link = cell.hyperlink().map_or(0, |h| {
+                    let uri = h.uri();
+                    let i = links.iter().position(|l| l == uri).unwrap_or_else(|| {
+                        links.push(uri.to_owned());
+                        links.len() - 1
+                    });
+                    (i + 1).min(u16::MAX as usize) as u16
+                });
                 cells[r * cols + col] = ScreenCell {
                     ch: cell.c,
                     fg,
@@ -752,6 +761,8 @@ impl Session for TermSession {
                         strikeout: f.contains(Flags::STRIKEOUT),
                         wide_spacer: f.contains(Flags::WIDE_CHAR_SPACER),
                         selected: selection.is_some_and(|s| s.contains(point)),
+                        wraps: f.contains(Flags::WRAPLINE),
+                        link,
                     },
                 };
             }
@@ -778,6 +789,7 @@ impl Session for TermSession {
             cursor,
             default_bg: palette::resolve(Color::Named(NamedColor::Background), colors, &st.theme),
             default_fg: palette::resolve(Color::Named(NamedColor::Foreground), colors, &st.theme),
+            links,
         }
     }
 
