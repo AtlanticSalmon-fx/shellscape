@@ -45,6 +45,7 @@
 | `shellscape-plugin` | 插件：读 `plugin.toml` 清单，命令面板条目、表格解析器、配色；用到时才启动 wasmtime 编译模块，每次调用新建沙箱实例（无 WASI、限燃料和内存）。见 [PLUGINS.md](PLUGINS.md) | wasmtime 47 |
 | `shellscape-table` | 把命令块输出识别成表格（ls、ps、docker ps、kubectl、df、JSON、CSV），排序、筛选、行操作；纯数据，不依赖界面 | serde_json |
 | `shellscape-graphics` | 终端图片协议的解析和解码：kitty 图形协议（分块、压缩、文件传输）、iTerm2 内联图片、sixel；输出 RGBA 位图，不依赖界面 | image, base64, flate2 |
+| `shellscape-bench` | 无界面的性能基准：启动、引擎吞吐、`yes`/`cat` 大输出经 PTY 的吞吐、截屏快照耗时、峰值内存；`--check benches/thresholds.toml` 查绝对上限，`--baseline` 和基准分支比（CI 的 bench.yml 在 PR 上同机先跑 base 再跑 PR，慢 35% 以上即失败） | shellscape-term, shellscape-pty |
 | `shellscape-config` | 配置加载，缺项自动用默认值 | serde, toml, dirs |
 | `shellscape-render` | GPU 渲染：单元格背景/光标（自写实例化矩形管线）+ 内联图片（贴图管线，按图片 id 缓存纹理）+ 文字（glyphon） | wgpu 30, glyphon 0.12 |
 | `shellscape-app` | 桌面前端：窗口、输入编码、把一切连起来 | winit 0.30 |
@@ -119,7 +120,7 @@ VT 解析器会丢掉图片序列，所以 `shellscape-term` 的扫描器（`osc
 3. 附带 shell 集成脚本，自动注入 OSC 133；界面上画出命令块边界。
 4. 多标签/分屏：`SessionManager` 放进 core，界面只做布局。
 5. ~~命令面板~~（已完成）：内置命令 + 插件的 `Plugins::commands()`。
-6. ~~`shellscape-ssh` 接入 russh~~（已完成）；~~SFTP 通道为文件管理器打底~~（已完成）；~~exec 通道读 /proc 做资源监控~~（已完成）；`shellscape ssh <主机>` 打开远程标签（主机密钥确认、密码、密钥口令都在终端里问，见 `connect_in_terminal`）；菜单栏"连接"列出 `~/.ssh/config` 的主机，点一下开远程标签，从远程窗格新开的标签/分屏仍连同一台（共用连接）；拖文件到远程窗格经 SFTP 上传；"当前服务器的资源监控"把监控画成终端窗格（`MonitorPane` 是一个输出 ANSI 的 Transport，不需要额外 UI）。下一步是远程文件浏览面板。
+6. ~~`shellscape-ssh` 接入 russh~~（已完成）；~~SFTP 通道为文件管理器打底~~（已完成）；~~exec 通道读 /proc 做资源监控~~（已完成）；`shellscape ssh <主机>` 打开远程标签（主机密钥确认、密码、密钥口令都在终端里问，见 `connect_in_terminal`）；菜单栏"连接"列出 `~/.ssh/config` 的主机，点一下开远程标签，从远程窗格新开的标签/分屏仍连同一台（共用连接）；拖文件到远程窗格经 SFTP 上传；"当前服务器的资源监控"把监控画成终端窗格（`MonitorPane` 是一个输出 ANSI 的 Transport，不需要额外 UI）。远程文件浏览面板（`FileBrowserPane`）：预览、下载（进度、速度、剩余时间，`x` 取消，`o` 在 Finder 中显示）；断线后同一窗格自动重连；所有传输登记在 `shellscape_ssh::transfers`，可一键取消。
 7. ~~`shellscape-plugin` 接入 wasmtime~~（已完成）。没有用 Component Model + WIT，而是普通 WASM 模块 + JSON 进出：任何能编译到 wasm32 的语言都能写插件，不需要 wit-bindgen；以后需要更丰富的接口时可以再加组件版本，两种并存。
 8. 自研轻量 UI 层（面板、列表、表格），挂在 render 之上，仍只读 core 数据。
 

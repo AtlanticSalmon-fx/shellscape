@@ -1,0 +1,87 @@
+name: Bench
+
+# Performance regression gate. On pull requests (Linux only, to keep macOS
+# runner minutes down) the base branch and the PR are built and measured on
+# the same runner, and the PR fails if a metric is more than 35% worse
+# (beyond a small noise floor). Pushes to main also run on macOS, against
+# the absolute limits only. See crates/shellscape-bench.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  bench:
+    name: bench (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest", "macos-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build (this revision)
+        run: |
+          cargo build --release --locked -p shellscape-bench
+          cp target/release/shellscape-bench "$RUNNER_TEMP/bench-head"
+
+      - name: Build (base branch)
+        id: base
+        if: github.event_name == 'pull_request'
+        run: |
+          git worktree add "$RUNNER_TEMP/base" "${{ github.event.pull_request.base.sha }}"
+          if [ -d "$RUNNER_TEMP/base/crates/shellscape-bench" ]; then
+            (cd "$RUNNER_TEMP/base" && cargo build --release --locked -p shellscape-bench --target-dir "$GITHUB_WORKSPACE/target")
+            cp target/release/shellscape-bench "$RUNNER_TEMP/bench-base"
+            echo "have=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "The base branch has no benchmarks yet; absolute limits only."
+          fi
+
+      - name: Measure base branch
+        if: steps.base.outputs.have == 'true'
+        run: '"$RUNNER_TEMP/bench-base" --repeat 3 --json base.json'
+
+      - name: Measure and check
+        shell: bash
+        run: |
+          args=(--repeat 3 --json head.json --check benches/thresholds.toml)
+          if [ -f base.json ]; then args+=(--baseline base.json --tolerance 0.35); fi
+          set -o pipefail
+          "$RUNNER_TEMP/bench-head" "${args[@]}" 2>&1 | tee bench.txt
+
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Benchmarks (${{ matrix.os }})"
+            echo '```'
+            [ -f base.json ] && { echo "base branch:"; cat base.json; echo; echo "this revision:"; }
+            cat bench.txt 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-${{ matrix.os }}
+          path: |
+            head.json
+            base.json
+          if-no-files-found: ignore

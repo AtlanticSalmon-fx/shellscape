@@ -3959,6 +3959,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "shellscape-bench"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "shellscape-core",
+ "shellscape-pty",
+ "shellscape-term",
+ "toml",
+]
+
+[[package]]
 name = "shellscape-config"
 version = "0.1.0"
 dependencies = [
