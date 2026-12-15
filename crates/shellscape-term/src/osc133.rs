@@ -9,7 +9,9 @@
 pub enum Mark {
     PromptStart,
     CommandStart,
-    OutputStart,
+    /// Command is about to run; carries the command line when the shell
+    /// integration reports it (`cmdline_url=` percent-encoded, as in kitty).
+    OutputStart(Option<String>),
     CommandEnd(Option<i32>),
 }
 
@@ -97,15 +99,50 @@ fn parse(body: &[u8]) -> Option<Mark> {
     match parts.next()? {
         "A" => Some(Mark::PromptStart),
         "B" => Some(Mark::CommandStart),
-        "C" => Some(Mark::OutputStart),
+        "C" => Some(Mark::OutputStart(parts.find_map(|kv| {
+            kv.strip_prefix("cmdline_url=")
+                .map(percent_decode)
+                .or_else(|| kv.strip_prefix("cmdline=").map(str::to_owned))
+        }))),
         "D" => Some(Mark::CommandEnd(parts.next().and_then(|s| s.parse().ok()))),
         _ => None,
     }
 }
 
+fn percent_decode(s: &str) -> String {
+    fn hex(b: u8) -> Option<u8> {
+        (b as char).to_digit(16).map(|d| d as u8)
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
+        {
+            out.push(h << 4 | l);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_line_is_decoded() {
+        let mut s = Scanner::default();
+        let m = s.scan(b"\x1b]133;C;cmdline_url=ls%20-la%20%E4%B8%AD\x07");
+        assert_eq!(m[0].1, Mark::OutputStart(Some("ls -la 中".into())));
+        let m = s.scan(b"\x1b]133;C\x07");
+        assert_eq!(m[0].1, Mark::OutputStart(None));
+    }
 
     #[test]
     fn finds_marks_across_chunks() {

@@ -124,16 +124,23 @@ impl State {
                 Some(CoreEvent::BlockStarted(SessionId(0), b))
             }
             Mark::CommandStart => None,
-            Mark::OutputStart => {
+            Mark::OutputStart(command) => {
                 let b = self.blocks.last_mut()?;
                 b.state = BlockState::Running;
                 b.output_line = Some(line);
+                b.command = command;
                 Some(CoreEvent::BlockUpdated(SessionId(0), b.clone()))
             }
             Mark::CommandEnd(code) => {
                 let b = self.blocks.last_mut()?;
-                if matches!(b.state, BlockState::Finished { .. }) {
-                    return None;
+                match b.state {
+                    BlockState::Finished { .. } => return None,
+                    // Enter on an empty prompt: nothing ran, drop the block.
+                    BlockState::Prompt => {
+                        self.blocks.pop();
+                        return None;
+                    }
+                    BlockState::Running => {}
                 }
                 b.state = BlockState::Finished { exit_code: code };
                 b.end_line = Some(line);
@@ -396,6 +403,7 @@ impl Session for TermSession {
         };
 
         ScreenSnapshot {
+            top_line: term.grid().history_size() as i64 - offset as i64,
             cols: cols as u16,
             rows: rows as u16,
             cells,
@@ -481,9 +489,61 @@ impl Session for TermSession {
         st.term.selection_to_string().filter(|s| !s.is_empty())
     }
 
+    fn block_output(&self, id: BlockId) -> Option<String> {
+        let st = self.state.lock().unwrap();
+        let b = st.blocks.iter().find(|b| b.id == id)?;
+        let (start, end) = (b.output_line?, b.end_line?);
+        if end <= start {
+            return Some(String::new());
+        }
+        let last_col = Column(st.term.columns().saturating_sub(1));
+        let text = st.term.bounds_to_string(
+            Point::new(abs_to_line(&st.term, start), Column(0)),
+            Point::new(abs_to_line(&st.term, end - 1), last_col),
+        );
+        Some(text.trim_end_matches('\n').to_string())
+    }
+
+    fn select_block_output(&self, id: BlockId) {
+        let mut st = self.state.lock().unwrap();
+        let Some(b) = st.blocks.iter().find(|b| b.id == id).cloned() else {
+            return;
+        };
+        let Some(start) = b.output_line else { return };
+        let end = b.end_line.unwrap_or_else(|| st.cursor_abs_line() + 1);
+        if end <= start {
+            return;
+        }
+        let mut sel = Selection::new(
+            SelectionType::Lines,
+            Point::new(abs_to_line(&st.term, start), Column(0)),
+            Side::Left,
+        );
+        sel.update(
+            Point::new(abs_to_line(&st.term, end - 1), Column(0)),
+            Side::Right,
+        );
+        st.term.selection = Some(sel);
+    }
+
+    fn scroll_to_line(&self, abs: i64) {
+        let mut st = self.state.lock().unwrap();
+        // Put `abs` at the top of the viewport (as far as history allows).
+        let history = st.term.grid().history_size() as i64;
+        let target = (history - abs).clamp(0, history);
+        let current = st.term.grid().display_offset() as i64;
+        st.term
+            .scroll_display(Scroll::Delta((target - current) as i32));
+    }
+
     fn is_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
     }
+}
+
+/// Absolute (scrollback-inclusive) line -> emulator grid line.
+fn abs_to_line<T>(term: &Term<T>, abs: i64) -> Line {
+    Line((abs - term.grid().history_size() as i64) as i32)
 }
 
 /// Viewport cell -> emulator grid point (accounts for scrollback offset).

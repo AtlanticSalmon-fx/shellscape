@@ -1,6 +1,6 @@
 //! The handle a frontend holds for one terminal session.
 
-use crate::{CommandBlock, ScreenSnapshot, TransportError, WindowSize};
+use crate::{BlockId, CommandBlock, ScreenSnapshot, TransportError, WindowSize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SessionId(pub u64);
@@ -91,6 +91,13 @@ pub trait Session: Send {
     fn clear_selection(&self);
     /// Selected text, or `None` if nothing (or only an empty range) is selected.
     fn selection_text(&self) -> Option<String>;
+
+    /// Output text of a finished block (without the prompt and command).
+    fn block_output(&self, id: BlockId) -> Option<String>;
+    /// Select a block's output lines (then copy as usual).
+    fn select_block_output(&self, id: BlockId);
+    /// Scroll so an absolute line is visible (e.g. jump to a prompt).
+    fn scroll_to_line(&self, abs: i64);
 
     fn is_alive(&self) -> bool;
 }

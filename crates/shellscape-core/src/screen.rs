@@ -46,6 +46,9 @@ pub struct Cursor {
 
 #[derive(Debug, Clone, Default)]
 pub struct ScreenSnapshot {
+    /// Absolute (scrollback-inclusive) line shown in viewport row 0; maps
+    /// [`crate::CommandBlock`] lines onto the screen.
+    pub top_line: i64,
     pub cols: u16,
     pub rows: u16,
     /// Row-major, `rows * cols` cells.

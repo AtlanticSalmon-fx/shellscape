@@ -22,6 +22,19 @@ use shellscape_core::{Rgb, ScreenSnapshot};
 
 use rects::{Rect, RectPipeline};
 
+/// Extra marks drawn around the grid, e.g. command-block gutters.
+#[derive(Debug, Clone, Copy)]
+pub struct Decoration {
+    /// First viewport row (may be negative = starts above the view).
+    pub row_start: i32,
+    /// One past the last row.
+    pub row_end: i32,
+    /// Gutter bar color; `None` draws only the separator.
+    pub bar: Option<Rgb>,
+    /// Thin line above `row_start`, separating it from what came before.
+    pub separator: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct FontOptions {
     pub family: Option<String>,
@@ -229,6 +242,12 @@ impl Renderer {
         )
     }
 
+    /// Whether a pixel (physical) is in the left padding, where block
+    /// gutters are drawn.
+    pub fn in_gutter(&self, x: f32) -> bool {
+        x < (self.padding * self.scale).round()
+    }
+
     /// The cell under a pixel (physical), clamped to the grid, and whether
     /// the pixel is in the cell's right half.
     pub fn cell_at(&self, x: f32, y: f32) -> (u16, u16, bool) {
@@ -253,7 +272,7 @@ impl Renderer {
         (cols as u16, rows as u16)
     }
 
-    pub fn render(&mut self, snap: &ScreenSnapshot) -> Result<()> {
+    pub fn render(&mut self, snap: &ScreenSnapshot, decorations: &[Decoration]) -> Result<()> {
         let pad = (self.padding * self.scale).round();
         let (cw, ch) = (self.cell_w, self.cell_h);
 
@@ -312,6 +331,34 @@ impl Renderer {
                         alpha: 1.0,
                     });
                 }
+            }
+        }
+        let rows = snap.rows as i32;
+        let gutter_w = (2.0 * self.scale).round().max(2.0);
+        let gutter_x = ((pad - gutter_w) / 2.0).round().max(0.0);
+        for d in decorations {
+            let (start, end) = (d.row_start.max(0), d.row_end.min(rows));
+            if let Some(color) = d.bar
+                && start < end
+            {
+                rects.push(Rect {
+                    x: gutter_x,
+                    y: pad + start as f32 * ch,
+                    w: gutter_w,
+                    h: (end - start) as f32 * ch,
+                    color,
+                    alpha: 1.0,
+                });
+            }
+            if d.separator && d.row_start > 0 && d.row_start < rows {
+                rects.push(Rect {
+                    x: 0.0,
+                    y: pad + d.row_start as f32 * ch - self.scale.round().max(1.0),
+                    w: self.config.width as f32,
+                    h: self.scale.round().max(1.0),
+                    color: snap.default_fg,
+                    alpha: 0.12,
+                });
             }
         }
         if snap.cursor.visible {

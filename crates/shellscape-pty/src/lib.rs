@@ -1,5 +1,7 @@
 //! Local shell transport backed by `portable-pty` (Unix PTY / Windows ConPTY).
 
+mod integration;
+
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
@@ -13,6 +15,8 @@ pub struct PtyOptions {
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub env: Vec<(String, String)>,
+    /// Inject OSC 133 shell integration (zsh, fish) for command blocks.
+    pub shell_integration: bool,
 }
 
 pub struct LocalPty {
@@ -64,6 +68,14 @@ impl LocalPty {
             }
             None => CommandBuilder::new_default_prog(),
         };
+        if opts.shell_integration {
+            let shell = opts
+                .program
+                .clone()
+                .or_else(|| std::env::var("SHELL").ok())
+                .unwrap_or_default();
+            integration::apply(&mut cmd, &shell);
+        }
         if let Some(cwd) = opts.cwd.clone().or_else(default_cwd) {
             cmd.cwd(cwd);
         }

@@ -37,4 +37,17 @@ size = 15
 program = "/bin/zsh"
 ```
 
+## 命令块
+
+Shellscape 会自动给 zsh 和 fish 注入 shell 集成，不需要改任何配置文件。每条命令都会变成一个"块"，左边缘的竖条显示它的状态：蓝色表示运行中，绿色表示成功，红色表示失败。
+
+| 操作 | macOS | 其他系统 |
+|---|---|---|
+| 选中某条命令的输出 | 点击左边缘竖条 | 同左 |
+| 复制选中内容 | Cmd+C | Ctrl+Shift+C |
+| 复制上一条命令的输出 | Cmd+Option+C | Ctrl+Shift+Alt+C |
+| 跳到上一个 / 下一个提示符 | Cmd+↑ / Cmd+↓ | Ctrl+Shift+↑ / ↓ |
+
+bash 需要手动启用：在 `~/.bashrc` 里加一行 `[[ -n "$SHELLSCAPE_SHELL_DIR" ]] && source "$SHELLSCAPE_SHELL_DIR/shellscape.bash"`。
+
 架构说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。

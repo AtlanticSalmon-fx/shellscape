@@ -137,3 +137,36 @@ fn unterminated_sync_update_is_flushed() {
     std::thread::sleep(Duration::from_millis(300));
     assert!(s.snapshot().text().contains("stuck"));
 }
+
+#[cfg(unix)]
+#[test]
+fn block_output_and_command_text() {
+    use shellscape_core::Session;
+    let script = r#"printf '\033]133;A\007$ echo\r\n\033]133;C;cmdline_url=echo%%20hi\007hi\r\nthere\r\n\033]133;D;0\007\033]133;A\007$ \r\n\033]133;D;0\007\033]133;A\007$ '"#;
+    let s = run_to_exit(script);
+    let blocks = s.blocks();
+    // The empty Enter (D without C) must not leave a block behind.
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert_eq!(blocks[0].command.as_deref(), Some("echo hi"));
+    assert_eq!(s.block_output(blocks[0].id).as_deref(), Some("hi\nthere"));
+
+    s.select_block_output(blocks[0].id);
+    assert_eq!(s.selection_text().as_deref(), Some("hi\nthere\n"));
+    assert_eq!(s.snapshot().top_line, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn scroll_to_line_puts_line_at_top() {
+    use shellscape_core::Session;
+    // 5-row screen, 30 lines of output -> plenty of history.
+    let s = run_to_exit("seq 1 30");
+    let bottom = s.snapshot().top_line;
+    assert!(bottom > 10);
+    s.scroll_to_line(3); // up
+    assert_eq!(s.snapshot().top_line, 3);
+    s.scroll_to_line(10); // down, still in history
+    assert_eq!(s.snapshot().top_line, 10);
+    s.scroll_to_line(1_000); // past the end -> bottom
+    assert_eq!(s.snapshot().top_line, bottom);
+}

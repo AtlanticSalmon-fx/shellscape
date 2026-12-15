@@ -4,6 +4,7 @@
 //! side, `shellscape_core::Session` on the other. All terminal logic lives in
 //! the engine crates.
 
+mod blocks;
 mod clipboard;
 mod ime;
 mod input;
@@ -24,7 +25,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{ImePurpose, Window, WindowId};
 
 const APP_NAME: &str = "shellscape";
@@ -146,6 +147,7 @@ impl App {
                 program: self.config.shell.program.clone(),
                 args: self.config.shell.args.clone(),
                 env: vec![("TERM_PROGRAM".into(), APP_NAME.into())],
+                shell_integration: true,
                 ..Default::default()
             },
             wsize,
@@ -271,6 +273,19 @@ impl ApplicationHandler<CoreEvent> for App {
                     return;
                 }
                 match (button, pressed) {
+                    (mouse::Button::Left, true)
+                        if ui.renderer.in_gutter(self.mouse_pos.0 as f32) =>
+                    {
+                        // Click a block's gutter to select its output.
+                        let snap = ui.session.snapshot();
+                        let line = snap.top_line + at.row as i64;
+                        let cursor_line = snap.top_line + snap.cursor.row as i64;
+                        if let Some(id) = blocks::block_at(&ui.session.blocks(), line, cursor_line)
+                        {
+                            ui.session.select_block_output(id);
+                            ui.window.request_redraw();
+                        }
+                    }
                     (mouse::Button::Left, true) => {
                         let kind = match self.clicks.click(at) {
                             2 => SelectionKind::Word,
@@ -321,16 +336,35 @@ impl ApplicationHandler<CoreEvent> for App {
                     self.mods.control_key() && self.mods.shift_key()
                 };
                 if shortcut {
-                    if let Key::Character(c) = &event.logical_key {
-                        if c.eq_ignore_ascii_case("v") {
-                            ui.paste(&mut self.clipboard);
-                        } else if c.eq_ignore_ascii_case("c") {
+                    if let Key::Named(k @ (NamedKey::ArrowUp | NamedKey::ArrowDown)) =
+                        &event.logical_key
+                    {
+                        // Jump between command prompts.
+                        let top = ui.session.snapshot().top_line;
+                        let up = *k == NamedKey::ArrowUp;
+                        if let Some(line) = blocks::jump_target(&ui.session.blocks(), top, up) {
+                            ui.session.scroll_to_line(line);
+                            ui.window.request_redraw();
+                        }
+                    }
+                    // Physical keys: Option changes the character on macOS.
+                    match event.physical_key {
+                        PhysicalKey::Code(KeyCode::KeyV) => ui.paste(&mut self.clipboard),
+                        PhysicalKey::Code(KeyCode::KeyC) if self.mods.alt_key() => {
+                            // Copy the last command's output.
+                            if let Some(text) = blocks::last_finished(&ui.session.blocks())
+                                .and_then(|id| ui.session.block_output(id))
+                            {
+                                self.clipboard.set_text(&text);
+                            }
+                        }
+                        PhysicalKey::Code(KeyCode::KeyC) => {
                             if let Some(text) = ui.session.selection_text() {
                                 self.clipboard.set_text(&text);
                             }
-                        } else if cfg!(target_os = "macos") && c.eq_ignore_ascii_case("q") {
-                            el.exit();
                         }
+                        PhysicalKey::Code(KeyCode::KeyQ) if cfg!(target_os = "macos") => el.exit(),
+                        _ => {}
                     }
                     return;
                 }
@@ -386,7 +420,10 @@ impl ApplicationHandler<CoreEvent> for App {
             WindowEvent::RedrawRequested => {
                 let mut snap = ui.session.snapshot();
                 ime::overlay(&mut snap, &ui.preedit, ui.preedit_caret);
-                if let Err(e) = ui.renderer.render(&snap) {
+                let cursor_line = snap.top_line + snap.cursor.row as i64;
+                let decorations =
+                    blocks::decorations(&ui.session.blocks(), snap.top_line, cursor_line);
+                if let Err(e) = ui.renderer.render(&snap, &decorations) {
                     log::error!("render: {e:#}");
                 }
                 // Keep the IME candidate window next to the cursor.
