@@ -123,7 +123,30 @@ pub fn row_actions(table: &Table, row: usize) -> Vec<RowAction> {
     };
     let mut id: Option<String> = None;
     match table.kind {
-        TableKind::Ps => {
+        TableKind::Sockets => {
+            // `1201/nginx` (netstat -p) or `users:(("nginx",pid=1201,fd=6))` (ss -p).
+            let pid = (0..table.columns.len()).find_map(|c| {
+                let v = table.cell(row, c);
+                let name = &table.columns[c].name;
+                if name.starts_with("PID") {
+                    let d: String = v.chars().take_while(char::is_ascii_digit).collect();
+                    return (!d.is_empty()).then_some(d);
+                }
+                let at = v.find("pid=")? + 4;
+                let d: String = v[at..].chars().take_while(char::is_ascii_digit).collect();
+                (!d.is_empty()).then_some(d)
+            });
+            if let Some(pid) = pid {
+                out.push(RowAction::run(ActionId::Kill, format!("kill {pid}"), true));
+                out.push(RowAction::run(
+                    ActionId::ForceKill,
+                    format!("kill -9 {pid}"),
+                    true,
+                ));
+                id = Some(pid);
+            }
+        }
+        TableKind::Ps | TableKind::Lsof => {
             if let Some(pid) = cell(first_col(table, &["PID"])).filter(|p| p.parse::<u32>().is_ok())
             {
                 out.push(RowAction::run(ActionId::Kill, format!("kill {pid}"), true));
@@ -385,6 +408,23 @@ mod tests {
             kinds(&t, 0)[0].1,
             ActionKind::Run("kubectl describe svc dns -n kube".into())
         );
+    }
+
+    #[test]
+    fn sockets_kill_owner() {
+        let out = "State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n\
+LISTEN 0      511          0.0.0.0:80        0.0.0.0:*    users:((\"nginx\",pid=1201,fd=6))\n\
+LISTEN 0      128          0.0.0.0:22        0.0.0.0:*\n";
+        let t = detect(Some("ss -tlnp"), out).unwrap();
+        assert_eq!(t.kind, TableKind::Sockets);
+        assert_eq!(t.cell(0, 3), "0.0.0.0:80");
+        assert_eq!(kinds(&t, 0)[0].1, ActionKind::Run("kill 1201".into()));
+        assert_eq!(kinds(&t, 1)[0].0, ActionId::CopyRow);
+        let out = "COMMAND PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\n\
+node     77 jo     23u  IPv6    0x1      0t0  TCP *:3000 (LISTEN)\n";
+        let t = detect(Some("lsof -i :3000"), out).unwrap();
+        assert_eq!(t.kind, TableKind::Lsof);
+        assert_eq!(kinds(&t, 0)[0].1, ActionKind::Run("kill 77".into()));
     }
 
     #[test]

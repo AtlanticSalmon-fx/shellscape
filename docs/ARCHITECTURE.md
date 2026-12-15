@@ -89,7 +89,7 @@ shell 集成脚本（bash/zsh/fish/pwsh 均有现成实现）会输出 OSC 133 �
 
 ## 命令输出变表格
 
-`shellscape-table::detect(command, output)` 拿命令块的命令行（作提示）和输出文本，认出来就返回 `Table`（列、列类型、行），认不出返回 `None`，界面就不打扰。识别顺序：先按命令名（`ls`、`ps`、`docker`/`podman`、`kubectl`、`df`/`free`），再按内容（JSON / JSON Lines、`ls -l` 形状、CSV/TSV）。经过 `grep` 等会丢表头的管道时不按命令名识别；`head`/`sort`/`less` 不影响。
+`shellscape-table::detect(command, output)` 拿命令块的命令行（作提示）和输出文本，认出来就返回 `Table`（列、列类型、行），认不出返回 `None`，界面就不打扰。识别顺序：先按命令名（`ls`、`ps`、`lsof`、`netstat`、`ss`、`docker`/`podman`、`kubectl`、`df`/`free`），再按内容（JSON / JSON Lines、`ls -l` 形状、CSV/TSV）。经过 `grep` 等会丢表头的管道时不按命令名识别；`head`/`sort`/`less` 不影响。
 
 - 列类型（数字、大小 `1.2G`、`ls` 时间、文本）自动推断，排序按类型比较，空值总在最后；文本按"自然顺序"（`file2` < `file10`）。
 - `TableView` 保存排序和筛选，不改动原表。筛选语法：`nginx`、`user:root`、`%cpu>5`、`size>=1G`、`-idle`、`"两个 词"`。

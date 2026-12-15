@@ -138,7 +138,7 @@ Shellscape 会自动给 zsh 和 fish 注入 shell 集成，不需要改任何配
 
 ## 命令输出变表格
 
-`ls -l`、`ps`、`docker ps`、`docker images`、`kubectl get`、`df`、`free`、JSON、CSV 的输出会被自动识别，提示符那一行右侧出现一个淡淡的"⊞ 表格"。点它（或按快捷键打开最近一条）就能把输出当表格用；原始文本一直在，Esc 就回去。
+`ls -l`、`ls`、`ps`、`lsof`、`netstat`、`ss`、`docker ps`、`docker images`、`kubectl get`、`df`、`free`、JSON、CSV 的输出会被自动识别，提示符那一行右侧出现一个淡淡的"⊞ 表格"。点它（或按快捷键打开最近一条）就能把输出当表格用；原始文本一直在，Esc 就回去。
 
 | 操作 | macOS | 其他系统 |
 |---|---|---|
@@ -151,7 +151,7 @@ Shellscape 会自动给 zsh 和 fish 注入 shell 集成，不需要改任何配
 | 复制当前单元格 | Cmd+C | Ctrl+Shift+C |
 | 回到原文 | Esc 或点右上角"原文" | 同左 |
 
-行操作按类型给出：进程可以结束 / 强制结束，文件可以打开 / 进入目录，容器可以看日志 / 进入 / 重启 / 停止，镜像可以运行 / 删除，kubectl 资源可以看详情 / 日志，所有表格都能复制。结束、停止、删除这类操作要再按一次确认，确认后命令会在当前 shell 里执行，你能在终端里看到它。
+行操作按类型给出：进程（`ps`、`lsof`，以及 `netstat -p`、`ss -p` 里带 PID 的连接）可以结束 / 强制结束，文件可以打开 / 进入目录，容器可以看日志 / 进入 / 重启 / 停止，镜像可以运行 / 删除，kubectl 资源可以看详情 / 日志，所有表格都能复制。结束、停止、删除这类操作要再按一次确认，确认后命令会在当前 shell 里执行，你能在终端里看到它。
 
 bash 需要手动启用：在 `~/.bashrc` 里加一行 `[[ -n "$SHELLSCAPE_SHELL_DIR" ]] && source "$SHELLSCAPE_SHELL_DIR/shellscape.bash"`。
 

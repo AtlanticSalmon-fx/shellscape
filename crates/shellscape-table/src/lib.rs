@@ -46,6 +46,10 @@ pub enum TableKind {
     DockerPs,
     /// `docker images`.
     DockerImages,
+    /// `lsof`: open files with their process.
+    Lsof,
+    /// `netstat` / `ss`: sockets.
+    Sockets,
     /// Any other column-aligned tool output (`kubectl get`, `df`, …).
     Columns,
     Json,
@@ -204,6 +208,24 @@ fn by_command(cmd: &CommandLine, output: &str) -> Option<Table> {
         "kubectl" | "k" | "helm" | "oc" | "nomad" | "consul" | "systemctl" | "brew" => {
             columns::parse_aligned(output, TableKind::Columns)
         }
+        "lsof" => columns::parse_spans(
+            output,
+            TableKind::Lsof,
+            |l| l.starts_with("COMMAND"),
+            |_| false,
+        ),
+        "netstat" => columns::parse_spans(
+            output,
+            TableKind::Sockets,
+            |l| l.starts_with("Proto"),
+            |l| l.starts_with("Active "),
+        ),
+        "ss" => columns::parse_spans(
+            output,
+            TableKind::Sockets,
+            |l| l.starts_with("Netid") || l.starts_with("State"),
+            |_| false,
+        ),
         "df" | "free" | "lsblk" => columns::parse_whitespace(output, TableKind::Columns)
             .or_else(|| columns::parse_aligned(output, TableKind::Columns)),
         _ => None,

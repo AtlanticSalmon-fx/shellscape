@@ -130,7 +130,16 @@ pub(crate) fn parse_aligned(output: &str, kind: TableKind) -> Option<Table> {
 }
 
 /// Header names that are two words in practice.
-const TWO_WORD: &[(&str, &str)] = &[("Mounted", "on"), ("IMAGE", "ID"), ("CONTAINER", "ID")];
+const TWO_WORD: &[(&str, &str)] = &[
+    ("Mounted", "on"),
+    ("IMAGE", "ID"),
+    ("CONTAINER", "ID"),
+    ("Local", "Address"),
+    ("Foreign", "Address"),
+    ("Local", "Address:Port"),
+    ("Peer", "Address:Port"),
+    ("PID/Program", "name"),
+];
 
 pub(crate) fn parse_whitespace(output: &str, kind: TableKind) -> Option<Table> {
     let ls = lines(output);
@@ -166,6 +175,105 @@ pub(crate) fn parse_whitespace(output: &str, kind: TableKind) -> Option<Table> {
             return None;
         }
         rows.push(Row { cells });
+    }
+    let columns = names
+        .into_iter()
+        .map(|n| Column::new(n, ColumnKind::Text))
+        .collect();
+    Some(Table::build(kind, columns, rows))
+}
+
+/// Words of a line with their display-column spans `[start, end)` and
+/// byte offset.
+fn word_spans(line: &str) -> Vec<(usize, usize, usize, &str)> {
+    let mut out = Vec::new();
+    let mut col = 0;
+    let mut start: Option<(usize, usize)> = None;
+    for (i, c) in line.char_indices() {
+        let w = c.width().unwrap_or(0);
+        match (c.is_whitespace(), start) {
+            (false, None) => start = Some((col, i)),
+            (true, Some((sc, si))) => {
+                out.push((sc, col, si, &line[si..i]));
+                start = None;
+            }
+            _ => {}
+        }
+        col += w;
+    }
+    if let Some((sc, si)) = start {
+        out.push((sc, col, si, &line[si..]));
+    }
+    out
+}
+
+/// Tables whose values line up under their headers in either direction
+/// (`lsof`, `netstat`, `ss`): every word goes to the header it overlaps
+/// (or is nearest to), never left of the previous word's column; the last
+/// column takes the rest of the line. Lines before the header (a title
+/// like `Active Internet connections`) are skipped up to the first line
+/// `is_header` accepts; the body ends at a line `is_end` accepts.
+pub(crate) fn parse_spans(
+    output: &str,
+    kind: TableKind,
+    is_header: impl Fn(&str) -> bool,
+    is_end: impl Fn(&str) -> bool,
+) -> Option<Table> {
+    let ls = lines(output);
+    let at = ls.iter().take(4).position(|l| is_header(l))?;
+    let header = ls[at];
+    let mut heads: Vec<(usize, usize, String)> = Vec::new();
+    for (s, e, _, w) in word_spans(header) {
+        if let Some(prev) = heads.last_mut()
+            && TWO_WORD.iter().any(|(a, b)| prev.2 == *a && w == *b)
+        {
+            prev.1 = e;
+            prev.2.push(' ');
+            prev.2.push_str(w);
+            continue;
+        }
+        heads.push((s, e, w.to_string()));
+    }
+    let names: Vec<String> = heads.iter().map(|h| h.2.clone()).collect();
+    if !plausible_header(&names) {
+        return None;
+    }
+    let n = heads.len();
+    let mut rows = Vec::new();
+    for line in &ls[at + 1..] {
+        if is_end(line) {
+            break;
+        }
+        let mut cells = vec![String::new(); n];
+        let mut min_col = 0;
+        for (s, e, byte, w) in word_spans(line) {
+            let dist = |h: &(usize, usize, String)| {
+                if s < h.1 && e > h.0 {
+                    0
+                } else if e <= h.0 {
+                    h.0 - e + 1
+                } else {
+                    s - h.1 + 1
+                }
+            };
+            let col = (min_col..n)
+                .min_by_key(|&c| (dist(&heads[c]), c))
+                .unwrap_or(n - 1);
+            if col == n - 1 {
+                cells[col] = line[byte..].trim().to_string();
+                break;
+            }
+            let cell = &mut cells[col];
+            if !cell.is_empty() {
+                cell.push(' ');
+            }
+            cell.push_str(w);
+            min_col = col;
+        }
+        rows.push(Row { cells });
+    }
+    if rows.is_empty() {
+        return None;
     }
     let columns = names
         .into_iter()
@@ -246,6 +354,71 @@ mod tests {
         assert_eq!(t.cell(1, 2), "0B");
         assert_eq!(t.cell(1, 4), "");
         assert_eq!(t.columns[1].kind, ColumnKind::Size);
+    }
+
+    #[test]
+    fn lsof_spans() {
+        let out = "COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\n\
+rclone-fi 366 root    7u  IPv4  11126      0t0  TCP 192.0.2.2:45110->api.example.com:https (ESTABLISHED)\n\
+claude    416 root   10u  IPv4    205      0t0  TCP localhost:44097 (LISTEN)\n\
+sleep    9433 root  cwd    DIR  254,0     4096 1237 /tmp/tt/my dir\n\
+kernel_ta   0 root  txt    REG    1,4             2 /mach_kernel\n";
+        let t = parse_spans(
+            out,
+            TableKind::Lsof,
+            |l| l.starts_with("COMMAND"),
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(t.columns.len(), 9);
+        assert_eq!(
+            t.cell(0, 8),
+            "192.0.2.2:45110->api.example.com:https (ESTABLISHED)"
+        );
+        assert_eq!(t.cell(1, 3), "10u");
+        assert_eq!(t.cell(2, 1), "9433");
+        assert_eq!(t.cell(2, 5), "254,0");
+        assert_eq!(t.cell(2, 8), "/tmp/tt/my dir");
+        // Empty SIZE/OFF stays empty; the rest keeps its columns.
+        assert_eq!(t.cell(3, 6), "");
+        assert_eq!(t.cell(3, 7), "2");
+        assert_eq!(t.cell(3, 8), "/mach_kernel");
+        assert_eq!(t.columns[1].kind, ColumnKind::Number);
+    }
+
+    #[test]
+    fn netstat_linux_and_mac() {
+        let out = "Active Internet connections (only servers)\n\
+Proto Recv-Q Send-Q Local Address           Foreign Address         State       PID/Program name\n\
+tcp        0      0 127.0.0.53:53           0.0.0.0:*               LISTEN      600/systemd-resolve\n\
+tcp6       0      0 :::80                   :::*                    LISTEN      1201/nginx: master\n\
+Active UNIX domain sockets (only servers)\n\
+Proto RefCnt Flags       Type       State         I-Node   Path\n";
+        let t = parse_spans(
+            out,
+            TableKind::Sockets,
+            |l| l.starts_with("Proto"),
+            |l| l.starts_with("Active "),
+        )
+        .unwrap();
+        assert_eq!(t.rows.len(), 2);
+        assert_eq!(t.columns[3].name, "Local Address");
+        assert_eq!(t.cell(1, 3), ":::80");
+        assert_eq!(t.cell(1, 6), "1201/nginx: master");
+        let mac = "Active Internet connections\n\
+Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)\n\
+tcp4       0      0  192.168.1.5.52344      17.57.146.5.5223       ESTABLISHED\n\
+udp4       0      0  *.5353                 *.*\n";
+        let t = parse_spans(
+            mac,
+            TableKind::Sockets,
+            |l| l.starts_with("Proto"),
+            |l| l.starts_with("Active "),
+        )
+        .unwrap();
+        assert_eq!(t.cell(0, 5), "ESTABLISHED");
+        assert_eq!(t.cell(1, 4), "*.*");
+        assert_eq!(t.cell(1, 5), "");
     }
 
     #[test]

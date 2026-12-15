@@ -334,8 +334,9 @@ pub(crate) fn parse_names(output: &str) -> Option<Table> {
         |g: &Vec<(usize, char)>, col: usize| g.iter().find(|(a, _)| *a == col).map(|x| x.1);
     // Candidate column starts: a non-space after a space in some line; keep
     // those where every line long enough agrees.
-    let mut starts: Vec<usize> = vec![0];
     let widest = grids.iter().max_by_key(|g| g.len())?;
+    // (column, agrees with every line, evidence beyond a lone space)
+    let mut candidates: Vec<(usize, bool, bool)> = Vec::new();
     for w in widest.windows(2) {
         let (prev, cur) = (w[0], w[1]);
         if prev.1 != ' ' || cur.1 == ' ' {
@@ -360,7 +361,18 @@ pub(crate) fn parse_names(output: &str) -> Option<Table> {
         let gap2 = grids.iter().any(|g| {
             char_at(g, col - 1) == Some(' ') && col >= 2 && char_at(g, col - 2) == Some(' ')
         });
-        if agrees && (filled >= 2 || gap2) {
+        candidates.push((col, agrees, filled >= 2 || gap2));
+    }
+    // BSD/macOS `ls` pads with tabs, so on a single line a name that
+    // nearly fills its tab stop is followed by just one space. Trust a
+    // 1-space gap there when it lands on a tab stop and every clear gap
+    // does too.
+    let tab_layout = grids.len() == 1
+        && candidates.iter().any(|c| c.2)
+        && candidates.iter().filter(|c| c.2).all(|c| c.0 % 8 == 0);
+    let mut starts: Vec<usize> = vec![0];
+    for (col, agrees, evidence) in candidates {
+        if agrees && (evidence || tab_layout && col % 8 == 0) {
             starts.push(col);
         }
     }
@@ -544,6 +556,21 @@ lrwxrwxrwx 1 jo jo 3 Dec 15 21:55 'a link' -> 'the target'\n";
         assert_eq!(t.cell(1, TARGET), "the target");
         let t = parse_names("'my dir'   src\n").unwrap();
         assert_eq!(t.cell(0, 0), "my dir");
+    }
+
+    #[test]
+    fn names_bsd_tab_stops() {
+        // `ls` on macOS: "abcdefg\tDesktop\t\tmy notes" expanded by the terminal.
+        let t = parse_names("abcdefg Desktop         my notes\n").unwrap();
+        let names: Vec<&str> = (0..t.rows.len()).map(|r| t.cell(r, 0)).collect();
+        assert_eq!(names, ["abcdefg", "Desktop", "my notes"]);
+        // GNU single line, two spaces: a name with a space stays whole.
+        let t = parse_names("a b  cd\n").unwrap();
+        assert_eq!(t.cell(0, 0), "a b");
+        // Multi-line BSD grid where the longest name leaves one space.
+        let out = "abcdefghijklmno Library\nDesktop         Movies\n";
+        let t = parse_names(out).unwrap();
+        assert_eq!(t.rows.len(), 4);
     }
 
     #[test]

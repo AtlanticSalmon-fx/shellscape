@@ -7,9 +7,7 @@
 use std::sync::Arc;
 
 use shellscape_core::{BlockId, BlockState, CellFlags, CommandBlock, Rgb, ScreenSnapshot};
-use shellscape_table::{
-    ActionId, ActionKind, RowAction, SortDir, Table, TableKind, TableView, row_actions,
-};
+use shellscape_table::{ActionKind, RowAction, SortDir, Table, TableKind, TableView, row_actions};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use winit::event::KeyEvent;
 use winit::keyboard::{Key, ModifiersState, NamedKey};
@@ -241,12 +239,9 @@ impl TableUi {
         };
         let mut actions = row_actions(&self.table, r);
         // Never offer to kill Shellscape itself (Enter twice would do it).
-        if self.table.kind == TableKind::Ps
-            && let Some(c) = self.table.column("PID")
-            && self.table.cell(r, c).trim().parse::<u32>().ok() == Some(std::process::id())
-        {
-            actions.retain(|a| !matches!(a.id, ActionId::Kill | ActionId::ForceKill));
-        }
+        let me = std::process::id();
+        let mine = [format!("kill {me}"), format!("kill -9 {me}")];
+        actions.retain(|a| !matches!(&a.kind, ActionKind::Run(c) if mine.contains(c)));
         actions
     }
 
@@ -619,6 +614,8 @@ fn kind_name(kind: TableKind) -> &'static str {
     match kind {
         TableKind::LsLong | TableKind::Ls => "文件",
         TableKind::Ps => "进程",
+        TableKind::Lsof => "打开的文件",
+        TableKind::Sockets => "网络连接",
         TableKind::DockerPs => "容器",
         TableKind::DockerImages => "镜像",
         TableKind::Columns => "表格",
@@ -867,6 +864,7 @@ pub fn last_with_table(
 mod tests {
     use super::*;
     use shellscape_core::{RowSource, ScreenCell};
+    use shellscape_table::ActionId;
 
     fn block(cmd: &str) -> CommandBlock {
         CommandBlock {
