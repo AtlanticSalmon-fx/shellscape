@@ -6,6 +6,10 @@
 //! extra SSH channels (SFTP, exec) next to the shell channel, not a separate
 //! agent installed on the server.
 
+pub mod config;
+
+pub use config::{HostConfig, SshConfig};
+
 use shellscape_core::{TransportError, WindowSize};
 
 #[derive(Debug, Clone)]
