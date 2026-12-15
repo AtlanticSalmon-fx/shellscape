@@ -1,6 +1,10 @@
 //! Command blocks in the UI: gutter decorations, hit-testing and navigation.
 
-use shellscape_core::{BlockId, BlockState, CommandBlock, Rgb};
+use shellscape_core::{
+    BlockId, BlockState, CellFlags, CommandBlock, Rgb, RowSource, ScreenSnapshot,
+};
+
+use crate::overlay;
 use shellscape_render::Decoration;
 
 const RUNNING: Rgb = Rgb::new(0x7a, 0xa6, 0xda);
@@ -13,12 +17,18 @@ fn end_line(b: &CommandBlock, cursor_line: i64) -> i64 {
     b.end_line.unwrap_or(cursor_line + 1).max(b.prompt_line + 1)
 }
 
-pub fn decorations(blocks: &[CommandBlock], top_line: i64, cursor_line: i64) -> Vec<Decoration> {
+/// Gutter decorations. `row_of` maps an absolute line to its view row
+/// (see [`ScreenSnapshot::row_of_line`]), which takes folds into account.
+pub fn decorations(
+    blocks: &[CommandBlock],
+    row_of: impl Fn(i64) -> i32,
+    cursor_line: i64,
+) -> Vec<Decoration> {
     blocks
         .iter()
         .map(|b| Decoration {
-            row_start: (b.prompt_line - top_line) as i32,
-            row_end: (end_line(b, cursor_line) - top_line) as i32,
+            row_start: row_of(b.prompt_line),
+            row_end: row_of(end_line(b, cursor_line) - 1) + 1,
             bar: match b.state {
                 BlockState::Prompt => None,
                 BlockState::Running => Some(RUNNING),
@@ -50,6 +60,46 @@ pub fn last_finished(blocks: &[CommandBlock]) -> Option<BlockId> {
         .map(|b| b.id)
 }
 
+/// The foldable block whose prompt is on absolute line `line`.
+pub fn header_at(blocks: &[CommandBlock], line: i64) -> Option<&CommandBlock> {
+    blocks
+        .iter()
+        .find(|b| b.prompt_line == line && b.foldable())
+}
+
+/// The folded block hidden behind the fold `start..end`.
+pub fn folded_block(blocks: &[CommandBlock], start: i64, end: i64) -> Option<BlockId> {
+    blocks
+        .iter()
+        .find(|b| b.folded && b.output_range() == Some((start, end)))
+        .map(|b| b.id)
+}
+
+/// Last finished block with output (the target of the fold shortcut).
+pub fn last_foldable(blocks: &[CommandBlock]) -> Option<&CommandBlock> {
+    blocks.iter().rev().find(|b| b.foldable())
+}
+
+/// "Fold all" folds when anything is still open, otherwise unfolds.
+pub fn fold_all_target(blocks: &[CommandBlock]) -> bool {
+    blocks.iter().any(|b| b.foldable() && !b.folded)
+}
+
+/// Write the summary into each fold row, e.g. "⋯ 已折叠 20 行".
+pub fn label_folds(snap: &mut ScreenSnapshot) {
+    let dim = overlay::mix(snap.default_fg, snap.default_bg);
+    for row in 0..snap.rows {
+        if let Some(RowSource::Fold { start, end }) = snap.sources.get(row as usize).copied() {
+            let text = format!("⋯ 已折叠 {} 行", end - start);
+            let flags = CellFlags {
+                selected: snap.row(row)[0].flags.selected,
+                ..Default::default()
+            };
+            overlay::put_text(snap, row, 2, &text, dim, flags);
+        }
+    }
+}
+
 /// Prompt line to jump to from a view whose top is `top_line`.
 pub fn jump_target(blocks: &[CommandBlock], top_line: i64, up: bool) -> Option<i64> {
     let prompts = blocks.iter().map(|b| b.prompt_line);
@@ -78,6 +128,7 @@ mod tests {
             output_line: out,
             end_line: end,
             command: None,
+            folded: false,
         }
     }
 
@@ -103,7 +154,7 @@ mod tests {
 
     #[test]
     fn decorations_follow_status_and_view() {
-        let d = decorations(&sample(), 2, 9);
+        let d = decorations(&sample(), |l| (l - 2) as i32, 9);
         assert_eq!((d[0].row_start, d[0].row_end), (-2, 2));
         assert_eq!(d[0].bar, Some(OK));
         assert_eq!(d[1].bar, Some(FAILED));
@@ -122,5 +173,19 @@ mod tests {
         assert_eq!(jump_target(&b, 5, true), Some(4));
         assert_eq!(jump_target(&b, 5, false), Some(6));
         assert_eq!(jump_target(&b, 0, true), None);
+    }
+
+    #[test]
+    fn folding_targets() {
+        let mut b = sample();
+        assert_eq!(header_at(&b, 0).map(|b| b.id), Some(BlockId(0)));
+        assert!(header_at(&b, 6).is_none(), "running blocks don't fold");
+        assert_eq!(last_foldable(&b).map(|b| b.id), Some(BlockId(1)));
+        assert!(fold_all_target(&b));
+        b[0].folded = true;
+        b[1].folded = true;
+        assert!(!fold_all_target(&b));
+        assert_eq!(folded_block(&b, 1, 4), Some(BlockId(0)));
+        assert_eq!(folded_block(&b, 1, 5), None);
     }
 }

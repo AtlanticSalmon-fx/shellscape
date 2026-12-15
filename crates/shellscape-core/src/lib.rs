@@ -15,6 +15,6 @@ pub mod transport;
 
 pub use block::{BlockId, BlockState, CommandBlock};
 pub use event::{CoreEvent, EventSink};
-pub use screen::{CellFlags, Cursor, Rgb, ScreenCell, ScreenSnapshot};
+pub use screen::{CellFlags, Cursor, Rgb, RowSource, ScreenCell, ScreenSnapshot};
 pub use session::{CellSide, GridPoint, MouseMode, SelectionKind, Session, SessionId};
 pub use transport::{Transport, TransportError, TransportKind, WindowSize};

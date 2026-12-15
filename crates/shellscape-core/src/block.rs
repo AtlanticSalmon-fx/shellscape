@@ -30,4 +30,21 @@ pub struct CommandBlock {
     pub end_line: Option<i64>,
     /// Command text, if the shell integration reported it.
     pub command: Option<String>,
+    /// Output is folded away (only finished blocks with output fold).
+    pub folded: bool,
+}
+
+impl CommandBlock {
+    /// Absolute lines `start..end` of the output, once finished.
+    pub fn output_range(&self) -> Option<(i64, i64)> {
+        match self.state {
+            BlockState::Finished { .. } => Some((self.output_line?, self.end_line?)),
+            _ => None,
+        }
+    }
+
+    /// Finished with at least one line of output.
+    pub fn foldable(&self) -> bool {
+        self.output_range().is_some_and(|(s, e)| e > s)
+    }
 }

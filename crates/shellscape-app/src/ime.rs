@@ -4,8 +4,9 @@
 //! The preedit never reaches the program; only the committed text does.
 //! Drawing it into a copy of the snapshot keeps the renderer unaware of IME.
 
-use shellscape_core::{CellFlags, ScreenCell, ScreenSnapshot};
-use unicode_width::UnicodeWidthChar;
+use shellscape_core::{CellFlags, ScreenSnapshot};
+
+use crate::overlay;
 
 /// Overlay `preedit` at the cursor. `caret` is the byte offset of the IME
 /// caret inside `preedit`, if the IME reported one. Moves the snapshot
@@ -15,44 +16,17 @@ pub fn overlay(snap: &mut ScreenSnapshot, preedit: &str, caret: Option<usize>) {
         return;
     }
     let cols = snap.cols as usize;
-    let row = snap.cursor.row as usize;
-    let mut col = snap.cursor.col as usize;
     let mut caret_col = None;
-    for (byte, ch) in preedit.char_indices() {
+    let flags = CellFlags {
+        underline: true,
+        ..Default::default()
+    };
+    let (row, col, fg) = (snap.cursor.row, snap.cursor.col, snap.default_fg);
+    let col = overlay::put_text_with(snap, row, col, preedit, fg, flags, |byte, col| {
         if caret == Some(byte) {
             caret_col = Some(col);
         }
-        let w = ch.width().unwrap_or(0);
-        if w == 0 {
-            continue;
-        }
-        if col + w > cols {
-            break;
-        }
-        let base = row * cols + col;
-        snap.cells[base] = ScreenCell {
-            ch,
-            fg: snap.default_fg,
-            bg: snap.default_bg,
-            flags: CellFlags {
-                underline: true,
-                ..Default::default()
-            },
-        };
-        if w == 2 {
-            snap.cells[base + 1] = ScreenCell {
-                ch: ' ',
-                fg: snap.default_fg,
-                bg: snap.default_bg,
-                flags: CellFlags {
-                    underline: true,
-                    wide_spacer: true,
-                    ..Default::default()
-                },
-            };
-        }
-        col += w;
-    }
+    });
     let end = caret_col.unwrap_or(col).min(cols - 1);
     snap.cursor.col = end as u16;
 }
@@ -60,7 +34,7 @@ pub fn overlay(snap: &mut ScreenSnapshot, preedit: &str, caret: Option<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shellscape_core::Cursor;
+    use shellscape_core::{Cursor, ScreenCell};
 
     fn snap() -> ScreenSnapshot {
         let blank = ScreenCell {

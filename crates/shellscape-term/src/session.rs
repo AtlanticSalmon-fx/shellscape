@@ -15,8 +15,8 @@ use alacritty_terminal::vte::ansi::{self, Color, CursorShape, NamedColor};
 
 use shellscape_core::{
     BlockId, BlockState, CellFlags, CellSide, CommandBlock, CoreEvent, Cursor, EventSink,
-    GridPoint, MouseMode, ScreenCell, ScreenSnapshot, SelectionKind, Session, SessionId, Transport,
-    TransportError, WindowSize,
+    GridPoint, MouseMode, RowSource, ScreenCell, ScreenSnapshot, SelectionKind, Session, SessionId,
+    Transport, TransportError, WindowSize,
 };
 
 use crate::osc133::{Mark, Scanner};
@@ -98,16 +98,146 @@ struct State {
     parser: ansi::Processor,
     blocks: Vec<CommandBlock>,
     next_block: u64,
+    /// Lines that have left the top of the scrollback (trimmed or erased).
+    /// Absolute line = `evicted` + index from the top of the scrollback, so
+    /// block line numbers stay valid when history is dropped.
+    evicted: i64,
+    /// Scrollback the user asked for; the emulator holds up to
+    /// `scrollback + SLACK` between trims so we can count what we drop.
+    scrollback: usize,
+    /// Saw `CSI 3 J`; a following `CSI 2 J` is part of the same `clear`.
+    clearing: bool,
 }
 
+/// Headroom above the configured scrollback. Every parser step is at most
+/// one read (64 KiB), which can't push more lines than this.
+const SLACK: usize = 64 * 1024;
+
 impl State {
+    /// Absolute line of the live screen's top row.
+    fn live_top(&self) -> i64 {
+        self.evicted + self.term.grid().history_size() as i64
+    }
+
     fn cursor_abs_line(&self) -> i64 {
-        let grid = self.term.grid();
-        grid.cursor.point.line.0 as i64 + grid.history_size() as i64
+        self.term.grid().cursor.point.line.0 as i64 + self.live_top()
+    }
+
+    /// Absolute line -> emulator grid line.
+    fn line_of(&self, abs: i64) -> Line {
+        Line((abs - self.live_top()) as i32)
+    }
+
+    /// Feed bytes to the parser, then drop history beyond the configured
+    /// scrollback ourselves so `evicted` stays exact.
+    fn advance(&mut self, bytes: &[u8]) {
+        self.parser.advance(&mut self.term, bytes);
+        let history = self.term.grid().history_size();
+        if history > self.scrollback {
+            let grid = self.term.grid_mut();
+            grid.update_history(self.scrollback);
+            grid.update_history(self.scrollback + SLACK);
+            self.evicted += (history - self.scrollback) as i64;
+        }
+    }
+
+    /// Last absolute line of the live screen.
+    fn max_line(&self) -> i64 {
+        self.live_top() + self.term.screen_lines() as i64 - 1
+    }
+
+    /// Folded output ranges (`start..end`, absolute), sorted. Folds only
+    /// apply to the primary screen, where the blocks live.
+    fn hidden(&self) -> Vec<(i64, i64)> {
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return Vec::new();
+        }
+        let mut v: Vec<_> = self
+            .blocks
+            .iter()
+            .filter(|b| b.folded)
+            .filter_map(CommandBlock::output_range)
+            .filter(|&(s, e)| e > s && e > self.evicted)
+            .map(|(s, e)| (s.max(self.evicted), e))
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// Absolute line at the bottom of the view. A fold is one view row,
+    /// represented by its last line.
+    fn view_bottom(&self, hidden: &[(i64, i64)]) -> i64 {
+        let offset = self.term.grid().display_offset() as i64;
+        unit_end(hidden, self.max_line() - offset)
+    }
+
+    /// Scroll so the view ends at absolute line `bottom`.
+    fn set_view_bottom(&mut self, bottom: i64) {
+        let rows = self.term.screen_lines() as i64;
+        let max = self.max_line();
+        let bottom = bottom.clamp((self.evicted + rows - 1).min(max), max);
+        let history = self.term.grid().history_size() as i64;
+        let target = (max - bottom).clamp(0, history);
+        let current = self.term.grid().display_offset() as i64;
+        self.term
+            .scroll_display(Scroll::Delta((target - current) as i32));
+    }
+
+    /// What each viewport row shows: walk up from the bottom of the view,
+    /// collapsing folds, then fill any remaining rows downwards.
+    fn view_sources(&self) -> Vec<RowSource> {
+        let rows = self.term.screen_lines();
+        let hidden = self.hidden();
+        let bottom = self.view_bottom(&hidden);
+        let max = self.max_line();
+        let mut out = Vec::with_capacity(rows);
+        let mut cur = bottom;
+        while out.len() < rows && cur >= self.evicted {
+            match fold_at(&hidden, cur) {
+                Some((start, end)) => {
+                    out.push(RowSource::Fold { start, end });
+                    cur = start - 1;
+                }
+                None => {
+                    out.push(RowSource::Line(cur));
+                    cur -= 1;
+                }
+            }
+        }
+        out.reverse();
+        let mut cur = bottom + 1;
+        while out.len() < rows && cur <= max {
+            match fold_at(&hidden, cur) {
+                Some((start, end)) => {
+                    out.push(RowSource::Fold { start, end });
+                    cur = end;
+                }
+                None => {
+                    out.push(RowSource::Line(cur));
+                    cur += 1;
+                }
+            }
+        }
+        out.resize(rows, RowSource::Empty);
+        out
+    }
+
+    /// Viewport cell -> emulator grid point, through the current view.
+    fn view_point(&self, at: GridPoint) -> Point {
+        let sources = self.view_sources();
+        let row = (at.row as usize).min(sources.len().saturating_sub(1));
+        let abs = match sources.get(row) {
+            Some(RowSource::Line(l)) => *l,
+            Some(RowSource::Fold { end, .. }) => end - 1,
+            _ => self.max_line(),
+        };
+        let col = (at.col as usize).min(self.term.columns().saturating_sub(1));
+        Point::new(self.line_of(abs), Column(col))
     }
 
     fn apply_mark(&mut self, mark: Mark) -> Option<CoreEvent> {
         let line = self.cursor_abs_line();
+        let clearing = std::mem::take(&mut self.clearing);
         match mark {
             Mark::PromptStart => {
                 let id = BlockId(self.next_block);
@@ -119,6 +249,7 @@ impl State {
                     output_line: None,
                     end_line: None,
                     command: None,
+                    folded: false,
                 };
                 self.blocks.push(b.clone());
                 Some(CoreEvent::BlockStarted(SessionId(0), b))
@@ -130,6 +261,22 @@ impl State {
                 b.output_line = Some(line);
                 b.command = command;
                 Some(CoreEvent::BlockUpdated(SessionId(0), b.clone()))
+            }
+            Mark::ClearHistory => {
+                // Everything in the scrollback is about to go.
+                self.evicted += self.term.grid().history_size() as i64;
+                self.clearing = true;
+                None
+            }
+            Mark::ClearScreen => {
+                // macOS `clear` sends 3J *then* 2J, and erasing the screen
+                // pushes it into the scrollback. Drop that too, so nothing
+                // from before the clear is left to scroll back to.
+                if clearing {
+                    self.evicted += self.term.grid().history_size() as i64;
+                    self.term.grid_mut().clear_history();
+                }
+                None
             }
             Mark::CommandEnd(code) => {
                 let b = self.blocks.last_mut()?;
@@ -179,7 +326,7 @@ impl TermSession {
             title: title.clone(),
         };
         let term_config = Config {
-            scrolling_history: config.scrollback,
+            scrolling_history: config.scrollback + SLACK,
             ..Config::default()
         };
         let dims = Dims {
@@ -193,6 +340,9 @@ impl TermSession {
             parser: ansi::Processor::new(),
             blocks: Vec::new(),
             next_block: 0,
+            evicted: 0,
+            scrollback: config.scrollback,
+            clearing: false,
         }));
         let alive = Arc::new(AtomicBool::new(true));
         let transport = Arc::new(Mutex::new(transport));
@@ -252,13 +402,13 @@ fn reader_loop(
             let st = &mut *guard;
             let mut pos = 0;
             for (end, mark) in marks {
-                st.parser.advance(&mut st.term, &bytes[pos..end]);
+                st.advance(&bytes[pos..end]);
                 pos = end;
                 if let Some(ev) = st.apply_mark(mark) {
                     events.push(with_id(ev, id));
                 }
             }
-            st.parser.advance(&mut st.term, &bytes[pos..]);
+            st.advance(&bytes[pos..]);
         }
         for ev in events {
             sink.send(ev);
@@ -336,12 +486,15 @@ impl Session for TermSession {
     fn snapshot(&self) -> ScreenSnapshot {
         let st = self.state.lock().unwrap();
         let term = &st.term;
-        let content = term.renderable_content();
         let cols = term.columns();
         let rows = term.screen_lines();
-        let offset = content.display_offset as i32;
+        let live_top = st.live_top();
+        let content = term.renderable_content();
         let colors = content.colors;
         let selection = content.selection;
+        let cursor_point = content.cursor.point;
+        let cursor_shape = content.cursor.shape;
+        let sources = st.view_sources();
 
         let blank = ScreenCell {
             ch: ' ',
@@ -351,59 +504,76 @@ impl Session for TermSession {
         };
         let mut cells = vec![blank; cols * rows];
 
-        for indexed in content.display_iter {
-            let row = indexed.point.line.0 + offset;
-            if row < 0 || row as usize >= rows {
-                continue;
-            }
-            let col = indexed.point.column.0;
-            let cell = indexed.cell;
-            let f = cell.flags;
-
-            let mut fg_color = cell.fg;
-            if f.contains(Flags::BOLD)
-                && let Color::Named(n) = fg_color
-                && (n as usize) < 8
-            {
-                fg_color = Color::Indexed(n as u8 + 8);
-            }
-            let mut fg = palette::resolve(fg_color, colors);
-            let mut bg = palette::resolve(cell.bg, colors);
-            if f.contains(Flags::DIM) {
-                fg = palette::resolve(Color::Named(NamedColor::DimForeground), colors);
-            }
-            if f.contains(Flags::INVERSE) {
-                std::mem::swap(&mut fg, &mut bg);
-            }
-            if f.contains(Flags::HIDDEN) {
-                fg = bg;
-            }
-            cells[row as usize * cols + col] = ScreenCell {
-                ch: cell.c,
-                fg,
-                bg,
-                flags: CellFlags {
-                    bold: f.contains(Flags::BOLD),
-                    italic: f.contains(Flags::ITALIC),
-                    underline: f.intersects(Flags::ALL_UNDERLINES),
-                    strikeout: f.contains(Flags::STRIKEOUT),
-                    wide_spacer: f.contains(Flags::WIDE_CHAR_SPACER),
-                    selected: selection.is_some_and(|r| r.contains(indexed.point)),
-                },
+        for (r, src) in sources.iter().enumerate() {
+            let abs = match *src {
+                RowSource::Line(abs) => abs,
+                RowSource::Fold { start, .. } => {
+                    // Highlight the summary row when a selection spans it.
+                    let point = Point::new(st.line_of(start), Column(0));
+                    if selection.is_some_and(|s| s.contains(point)) {
+                        for c in &mut cells[r * cols..(r + 1) * cols] {
+                            c.flags.selected = true;
+                        }
+                    }
+                    continue;
+                }
+                RowSource::Empty => continue,
             };
+            let line = st.line_of(abs);
+            let grid_row = &term.grid()[line];
+            for col in 0..cols {
+                let cell = &grid_row[Column(col)];
+                let f = cell.flags;
+                let mut fg_color = cell.fg;
+                if f.contains(Flags::BOLD)
+                    && let Color::Named(n) = fg_color
+                    && (n as usize) < 8
+                {
+                    fg_color = Color::Indexed(n as u8 + 8);
+                }
+                let mut fg = palette::resolve(fg_color, colors);
+                let mut bg = palette::resolve(cell.bg, colors);
+                if f.contains(Flags::DIM) {
+                    fg = palette::resolve(Color::Named(NamedColor::DimForeground), colors);
+                }
+                if f.contains(Flags::INVERSE) {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                if f.contains(Flags::HIDDEN) {
+                    fg = bg;
+                }
+                let point = Point::new(line, Column(col));
+                cells[r * cols + col] = ScreenCell {
+                    ch: cell.c,
+                    fg,
+                    bg,
+                    flags: CellFlags {
+                        bold: f.contains(Flags::BOLD),
+                        italic: f.contains(Flags::ITALIC),
+                        underline: f.intersects(Flags::ALL_UNDERLINES),
+                        strikeout: f.contains(Flags::STRIKEOUT),
+                        wide_spacer: f.contains(Flags::WIDE_CHAR_SPACER),
+                        selected: selection.is_some_and(|s| s.contains(point)),
+                    },
+                };
+            }
         }
 
-        let cur_row = content.cursor.point.line.0 + offset;
+        let cursor_line = cursor_point.line.0 as i64 + live_top;
+        let cursor_row = sources
+            .iter()
+            .position(|s| *s == RowSource::Line(cursor_line));
         let cursor = Cursor {
-            col: content.cursor.point.column.0 as u16,
-            row: cur_row.max(0) as u16,
-            visible: content.cursor.shape != CursorShape::Hidden
-                && cur_row >= 0
-                && (cur_row as usize) < rows,
+            col: cursor_point.column.0 as u16,
+            row: cursor_row.unwrap_or(0) as u16,
+            visible: cursor_shape != CursorShape::Hidden && cursor_row.is_some(),
         };
 
         ScreenSnapshot {
-            top_line: term.grid().history_size() as i64 - offset as i64,
+            sources,
+            live_top,
+            alt_screen: term.mode().contains(TermMode::ALT_SCREEN),
+            cursor_line,
             cols: cols as u16,
             rows: rows as u16,
             cells,
@@ -418,11 +588,26 @@ impl Session for TermSession {
     }
 
     fn scroll(&self, lines: i32) {
-        self.state
-            .lock()
-            .unwrap()
-            .term
-            .scroll_display(Scroll::Delta(lines));
+        let mut st = self.state.lock().unwrap();
+        let hidden = st.hidden();
+        if hidden.is_empty() {
+            st.term.scroll_display(Scroll::Delta(lines));
+            return;
+        }
+        let max = st.max_line();
+        let mut bottom = st.view_bottom(&hidden);
+        let steps = (lines.unsigned_abs() as i64).min(max + 1);
+        for _ in 0..steps {
+            bottom = if lines > 0 {
+                unit_end(&hidden, unit_start(&hidden, bottom) - 1)
+            } else {
+                unit_end(&hidden, bottom + 1)
+            };
+            if bottom < st.evicted || bottom > max {
+                break;
+            }
+        }
+        st.set_view_bottom(bottom);
     }
 
     fn app_cursor_mode(&self) -> bool {
@@ -459,7 +644,7 @@ impl Session for TermSession {
 
     fn start_selection(&self, at: GridPoint, side: CellSide, kind: SelectionKind) {
         let mut st = self.state.lock().unwrap();
-        let point = grid_point(&st.term, at);
+        let point = st.view_point(at);
         let ty = match kind {
             SelectionKind::Simple => SelectionType::Simple,
             SelectionKind::Word => SelectionType::Semantic,
@@ -471,7 +656,7 @@ impl Session for TermSession {
 
     fn update_selection(&self, at: GridPoint, side: CellSide) {
         let mut st = self.state.lock().unwrap();
-        let point = grid_point(&st.term, at);
+        let point = st.view_point(at);
         if let Some(sel) = st.term.selection.as_mut() {
             sel.update(point, side_of(side));
         }
@@ -498,8 +683,8 @@ impl Session for TermSession {
         }
         let last_col = Column(st.term.columns().saturating_sub(1));
         let text = st.term.bounds_to_string(
-            Point::new(abs_to_line(&st.term, start), Column(0)),
-            Point::new(abs_to_line(&st.term, end - 1), last_col),
+            Point::new(st.line_of(start), Column(0)),
+            Point::new(st.line_of(end - 1), last_col),
         );
         Some(text.trim_end_matches('\n').to_string())
     }
@@ -516,24 +701,46 @@ impl Session for TermSession {
         }
         let mut sel = Selection::new(
             SelectionType::Lines,
-            Point::new(abs_to_line(&st.term, start), Column(0)),
+            Point::new(st.line_of(start), Column(0)),
             Side::Left,
         );
-        sel.update(
-            Point::new(abs_to_line(&st.term, end - 1), Column(0)),
-            Side::Right,
-        );
+        sel.update(Point::new(st.line_of(end - 1), Column(0)), Side::Right);
         st.term.selection = Some(sel);
     }
 
     fn scroll_to_line(&self, abs: i64) {
         let mut st = self.state.lock().unwrap();
-        // Put `abs` at the top of the viewport (as far as history allows).
-        let history = st.term.grid().history_size() as i64;
-        let target = (history - abs).clamp(0, history);
-        let current = st.term.grid().display_offset() as i64;
-        st.term
-            .scroll_display(Scroll::Delta((target - current) as i32));
+        // Put `abs` at the top: the bottom is rows-1 view rows further down.
+        let hidden = st.hidden();
+        let rows = st.term.screen_lines();
+        let max = st.max_line();
+        let mut bottom = unit_end(&hidden, abs.max(st.evicted));
+        for _ in 1..rows {
+            if bottom >= max {
+                break;
+            }
+            bottom = unit_end(&hidden, bottom + 1);
+        }
+        st.set_view_bottom(bottom);
+    }
+
+    fn set_folded(&self, id: BlockId, folded: bool) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let Some(b) = st.blocks.iter_mut().find(|b| b.id == id) else {
+            return false;
+        };
+        if b.folded == folded || (folded && !b.foldable()) {
+            return false;
+        }
+        b.folded = folded;
+        true
+    }
+
+    fn set_all_folded(&self, folded: bool) {
+        let mut st = self.state.lock().unwrap();
+        for b in &mut st.blocks {
+            b.folded = folded && b.foldable();
+        }
     }
 
     fn is_alive(&self) -> bool {
@@ -541,17 +748,19 @@ impl Session for TermSession {
     }
 }
 
-/// Absolute (scrollback-inclusive) line -> emulator grid line.
-fn abs_to_line<T>(term: &Term<T>, abs: i64) -> Line {
-    Line((abs - term.grid().history_size() as i64) as i32)
+/// The fold containing absolute line `l`.
+fn fold_at(hidden: &[(i64, i64)], l: i64) -> Option<(i64, i64)> {
+    hidden.iter().copied().find(|&(s, e)| s <= l && l < e)
 }
 
-/// Viewport cell -> emulator grid point (accounts for scrollback offset).
-fn grid_point<T>(term: &Term<T>, at: GridPoint) -> Point {
-    let offset = term.grid().display_offset() as i32;
-    let row = (at.row as usize).min(term.screen_lines().saturating_sub(1)) as i32;
-    let col = (at.col as usize).min(term.columns().saturating_sub(1));
-    Point::new(Line(row - offset), Column(col))
+/// First line of the view row containing `l`.
+fn unit_start(hidden: &[(i64, i64)], l: i64) -> i64 {
+    fold_at(hidden, l).map_or(l, |(s, _)| s)
+}
+
+/// Last line of the view row containing `l`.
+fn unit_end(hidden: &[(i64, i64)], l: i64) -> i64 {
+    fold_at(hidden, l).map_or(l, |(_, e)| e - 1)
 }
 
 fn side_of(side: CellSide) -> Side {

@@ -5,7 +5,8 @@ use crate::{BlockId, CommandBlock, ScreenSnapshot, TransportError, WindowSize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SessionId(pub u64);
 
-/// A cell in the visible viewport (0-based, row 0 = top of the window).
+/// A cell in the visible viewport (0-based, row 0 = top of the window), as
+/// laid out by the last snapshot (folded output takes one row).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GridPoint {
     pub col: u16,
@@ -73,7 +74,8 @@ pub trait Session: Send {
     /// Command blocks seen so far (requires shell integration).
     fn blocks(&self) -> Vec<CommandBlock>;
 
-    /// Scroll the viewport; positive = towards history.
+    /// Scroll the viewport by view rows (a fold is one row); positive =
+    /// towards history.
     fn scroll(&self, lines: i32);
 
     /// Whether the program asked for application cursor keys (DECCKM).
@@ -96,8 +98,13 @@ pub trait Session: Send {
     fn block_output(&self, id: BlockId) -> Option<String>;
     /// Select a block's output lines (then copy as usual).
     fn select_block_output(&self, id: BlockId);
-    /// Scroll so an absolute line is visible (e.g. jump to a prompt).
+    /// Scroll so an absolute line is at the top of the view (e.g. jump to a
+    /// prompt).
     fn scroll_to_line(&self, abs: i64);
+    /// Fold or unfold a finished block's output. Returns whether it changed.
+    fn set_folded(&self, id: BlockId, folded: bool) -> bool;
+    /// Fold or unfold every finished block.
+    fn set_all_folded(&self, folded: bool);
 
     fn is_alive(&self) -> bool;
 }

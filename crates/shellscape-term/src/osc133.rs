@@ -4,6 +4,10 @@
 //! the byte offset just *after* each sequence. The engine feeds bytes to the
 //! parser up to that offset, then records the mark at the current cursor
 //! position.
+//!
+//! It also spots the sequences that wipe scrollback (`CSI 3 J`, `ESC c`),
+//! reported at the offset of their *final* byte, i.e. just before they take
+//! effect, so the engine can account for the lines that disappear.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mark {
@@ -13,6 +17,10 @@ pub enum Mark {
     /// integration reports it (`cmdline_url=` percent-encoded, as in kitty).
     OutputStart(Option<String>),
     CommandEnd(Option<i32>),
+    /// Scrollback is about to be erased (`clear` sends `CSI 3 J`).
+    ClearHistory,
+    /// The screen was just erased (`CSI 2 J`, reported after it applied).
+    ClearScreen,
 }
 
 #[derive(Default)]
@@ -24,6 +32,8 @@ enum State {
     Osc,
     /// Saw ESC inside an OSC body (possible ST).
     OscEsc,
+    /// Inside a CSI sequence; collecting parameter bytes.
+    Csi,
 }
 
 #[derive(Default)]
@@ -52,6 +62,12 @@ impl Scanner {
                     if b == b']' {
                         self.buf.clear();
                         State::Osc
+                    } else if b == b'[' {
+                        self.buf.clear();
+                        State::Csi
+                    } else if b == b'c' {
+                        out.push((i, Mark::ClearHistory));
+                        State::Ground
                     } else if b == 0x1b {
                         State::Esc
                     } else {
@@ -71,6 +87,23 @@ impl Scanner {
                             self.buf.push(b);
                         }
                         State::Osc
+                    }
+                },
+                State::Csi => match b {
+                    0x1b => State::Esc,
+                    0x20..=0x3f => {
+                        if self.buf.len() < 16 {
+                            self.buf.push(b);
+                        }
+                        State::Csi
+                    }
+                    _ => {
+                        if b == b'J' && self.buf == b"3" {
+                            out.push((i, Mark::ClearHistory));
+                        } else if b == b'J' && self.buf == b"2" {
+                            out.push((i + 1, Mark::ClearScreen));
+                        }
+                        State::Ground
                     }
                 },
                 State::OscEsc => {
@@ -133,6 +166,15 @@ fn percent_decode(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spots_scrollback_wipes_before_they_apply() {
+        let mut s = Scanner::default();
+        assert_eq!(s.scan(b"\x1b[H\x1b[2J\x1b[3"), vec![(7, Mark::ClearScreen)]);
+        assert_eq!(s.scan(b"J$ "), vec![(0, Mark::ClearHistory)]);
+        assert_eq!(s.scan(b"ab\x1bc"), vec![(3, Mark::ClearHistory)]);
+        assert_eq!(s.scan(b"\x1b[13J\x1b[3K"), vec![]);
+    }
+
     use super::*;
 
     #[test]

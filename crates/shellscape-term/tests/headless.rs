@@ -63,6 +63,11 @@ fn shell_output_and_command_blocks() {
 
 #[cfg(unix)]
 fn run_to_exit(script: &str) -> TermSession {
+    run_with_scrollback(script, SessionConfig::default().scrollback)
+}
+
+#[cfg(unix)]
+fn run_with_scrollback(script: &str, scrollback: usize) -> TermSession {
     let size = WindowSize::cells(40, 5);
     let pty = LocalPty::spawn(
         PtyOptions {
@@ -78,10 +83,7 @@ fn run_to_exit(script: &str) -> TermSession {
     let session = TermSession::spawn(
         SessionId(2),
         Box::new(pty),
-        SessionConfig {
-            size,
-            ..Default::default()
-        },
+        SessionConfig { size, scrollback },
         Arc::new(move |e: CoreEvent| {
             let _ = tx.lock().unwrap().send(e);
         }),
@@ -152,7 +154,7 @@ fn block_output_and_command_text() {
 
     s.select_block_output(blocks[0].id);
     assert_eq!(s.selection_text().as_deref(), Some("hi\nthere\n"));
-    assert_eq!(s.snapshot().top_line, 0);
+    assert_eq!(s.snapshot().top_line(), 0);
 }
 
 #[cfg(unix)]
@@ -161,12 +163,164 @@ fn scroll_to_line_puts_line_at_top() {
     use shellscape_core::Session;
     // 5-row screen, 30 lines of output -> plenty of history.
     let s = run_to_exit("seq 1 30");
-    let bottom = s.snapshot().top_line;
+    let bottom = s.snapshot().top_line();
     assert!(bottom > 10);
     s.scroll_to_line(3); // up
-    assert_eq!(s.snapshot().top_line, 3);
+    assert_eq!(s.snapshot().top_line(), 3);
     s.scroll_to_line(10); // down, still in history
-    assert_eq!(s.snapshot().top_line, 10);
+    assert_eq!(s.snapshot().top_line(), 10);
     s.scroll_to_line(1_000); // past the end -> bottom
-    assert_eq!(s.snapshot().top_line, bottom);
+    assert_eq!(s.snapshot().top_line(), bottom);
+}
+
+#[cfg(unix)]
+#[test]
+fn folded_output_takes_one_row() {
+    use shellscape_core::{CellSide, GridPoint, RowSource, SelectionKind, Session};
+    let script = r#"printf '\033]133;A\007$ seq\r\n\033]133;C\007'; seq 1 20; printf '\033]133;D;0\007\033]133;A\007$ '"#;
+    let s = run_to_exit(script);
+    let b = s.blocks()[0].clone();
+    assert_eq!((b.output_line, b.end_line), (Some(1), Some(21)));
+
+    // Unfolded, the 5-row view shows the tail of the output.
+    let snap = s.snapshot();
+    assert_eq!(snap.text(), "17\n18\n19\n20\n$");
+
+    assert!(s.set_folded(b.id, true));
+    assert!(!s.set_folded(b.id, true), "already folded");
+    let snap = s.snapshot();
+    assert_eq!(
+        &snap.sources[..3],
+        &[
+            RowSource::Line(0),
+            RowSource::Fold { start: 1, end: 21 },
+            RowSource::Line(21),
+        ]
+    );
+    assert_eq!(snap.row_text(0), "$ seq");
+    assert_eq!(snap.row_text(2), "$");
+    assert_eq!((snap.cursor.row, snap.cursor.visible), (2, true));
+    assert_eq!(snap.row_of_line(10), 1);
+
+    // Selecting across the fold keeps the hidden text.
+    s.start_selection(
+        GridPoint { col: 0, row: 0 },
+        CellSide::Left,
+        SelectionKind::Line,
+    );
+    s.update_selection(GridPoint { col: 0, row: 2 }, CellSide::Right);
+    let text = s.selection_text().unwrap();
+    assert!(
+        text.starts_with("$ seq\n1\n2\n") && text.contains("\n20\n$"),
+        "{text:?}"
+    );
+    s.clear_selection();
+
+    s.set_all_folded(false);
+    assert_eq!(s.snapshot().text(), "17\n18\n19\n20\n$");
+}
+
+#[cfg(unix)]
+#[test]
+fn scrolling_steps_over_folds() {
+    use shellscape_core::{RowSource, Session};
+    // Two blocks of 20 lines each; fold the first.
+    let block = |n: u32| {
+        format!(
+            "printf '\\033]133;A\\007$ b{n}\\r\\n\\033]133;C\\007'; seq 1 20; printf '\\033]133;D;0\\007'; "
+        )
+    };
+    let script = format!("{}{}printf '\\033]133;A\\007$ '", block(1), block(2));
+    let s = run_to_exit(&script);
+    let blocks = s.blocks();
+    assert_eq!(blocks.len(), 3, "{blocks:?}");
+    s.set_folded(blocks[0].id, true);
+
+    // Jump to the second prompt, then one row up lands on the fold, and one
+    // more on the first prompt: the 20 hidden lines cost a single step.
+    s.scroll_to_line(blocks[1].prompt_line);
+    assert_eq!(
+        s.snapshot().sources[0],
+        RowSource::Line(blocks[1].prompt_line)
+    );
+    s.scroll(1);
+    assert_eq!(
+        s.snapshot().sources[0],
+        RowSource::Fold { start: 1, end: 21 }
+    );
+    s.scroll(1);
+    assert_eq!(s.snapshot().sources[0], RowSource::Line(0));
+    s.scroll(-2);
+    assert_eq!(
+        s.snapshot().sources[0],
+        RowSource::Line(blocks[1].prompt_line)
+    );
+}
+
+/// One finished block: prompt line, 20 lines of output.
+#[cfg(unix)]
+fn seq_block(n: u32) -> String {
+    format!(
+        "printf '\\033]133;A\\007$ b{n}\\r\\n\\033]133;C\\007'; seq 1 20; printf '\\033]133;D;0\\007'; "
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn clear_keeps_block_lines_consistent() {
+    // `clear` as ncurses sends it (macOS: 3J first; elsewhere 2J first).
+    for seq in ["\\033[3J\\033[H\\033[2J", "\\033[H\\033[2J\\033[3J"] {
+        check_clear(seq);
+    }
+}
+
+#[cfg(unix)]
+fn check_clear(seq: &str) {
+    use shellscape_core::Session;
+    let script = format!(
+        "{}printf '{seq}'; {}printf '\\033]133;A\\007$ '",
+        seq_block(1),
+        seq_block(2)
+    );
+    let s = run_to_exit(&script);
+    let blocks = s.blocks();
+    assert_eq!(blocks.len(), 3, "{blocks:?}");
+    let (old, new) = (&blocks[0], &blocks[1]);
+    assert!(new.prompt_line >= old.end_line.unwrap(), "{blocks:?}");
+
+    // The erased block is gone from the view; the new one lines up with
+    // its own text.
+    let snap = s.snapshot();
+    assert_eq!(snap.row_of_line(old.end_line.unwrap() - 1), -1);
+    s.scroll_to_line(new.prompt_line);
+    let snap = s.snapshot();
+    assert_eq!(snap.row_text(0), "$ b2");
+    s.scroll_to_line(0);
+    assert_eq!(
+        s.snapshot().row_text(0),
+        "$ b2",
+        "nothing above the clear ({seq:?})"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn trimmed_scrollback_keeps_block_lines_valid() {
+    use shellscape_core::Session;
+    // 30 lines of scrollback, ~66 lines of output: the first block is
+    // trimmed away and the later ones must still point at their own text.
+    let script = format!(
+        "{}{}{}printf '\\033]133;A\\007$ '",
+        seq_block(1),
+        seq_block(2),
+        seq_block(3)
+    );
+    let s = run_with_scrollback(&script, 30);
+    let blocks = s.blocks();
+    assert_eq!(blocks.len(), 4, "{blocks:?}");
+    s.scroll_to_line(blocks[2].prompt_line);
+    assert_eq!(s.snapshot().row_text(0), "$ b3");
+    assert_eq!(s.block_output(blocks[2].id).unwrap().lines().count(), 20);
+    s.scroll_to_line(blocks[0].prompt_line);
+    assert_ne!(s.snapshot().row_text(0), "$ b1", "trimmed away");
 }

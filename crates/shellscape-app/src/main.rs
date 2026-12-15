@@ -9,13 +9,15 @@ mod clipboard;
 mod ime;
 mod input;
 mod mouse;
+mod overlay;
 
 use std::sync::Arc;
 
 use anyhow::Result;
 use shellscape_config::Config;
 use shellscape_core::{
-    CellSide, CoreEvent, GridPoint, SelectionKind, Session, SessionId, WindowSize,
+    BlockId, CellSide, CoreEvent, GridPoint, RowSource, ScreenSnapshot, SelectionKind, Session,
+    SessionId, WindowSize,
 };
 use shellscape_plugin::{NullHost, PluginHost};
 use shellscape_pty::{LocalPty, PtyOptions};
@@ -38,6 +40,8 @@ struct Frontend {
     /// In-progress IME composition and caret byte offset within it.
     preedit: String,
     preedit_caret: Option<usize>,
+    /// The last snapshot drawn: maps pointer rows to lines (folds included).
+    view: ScreenSnapshot,
 }
 
 impl Frontend {
@@ -49,6 +53,24 @@ impl Frontend {
             CellSide::Left
         };
         (GridPoint { col, row }, side)
+    }
+
+    /// Pointer cell as the program sees it (live screen coordinates), or
+    /// `None` when that row isn't on the live screen.
+    fn report_at(&self, at: GridPoint) -> Option<GridPoint> {
+        let line = self.view.line_at_row(at.row)?;
+        let row = line - self.view.live_top;
+        (0..self.view.rows as i64)
+            .contains(&row)
+            .then_some(GridPoint {
+                col: at.col,
+                row: row as u16,
+            })
+    }
+
+    fn toggle_fold(&self, id: BlockId, folded: bool) {
+        self.session.set_folded(id, folded);
+        self.window.request_redraw();
     }
 
     fn paste(&mut self, clipboard: &mut clipboard::Clipboard) {
@@ -172,6 +194,7 @@ impl App {
             grid: (cols, rows),
             preedit: String::new(),
             preedit_caret: None,
+            view: ScreenSnapshot::default(),
         });
         Ok(())
     }
@@ -267,20 +290,37 @@ impl ApplicationHandler<CoreEvent> for App {
                     } else {
                         mouse::Action::Release
                     };
-                    if let Some(bytes) = mouse::encode(mode, button, action, at, self.mods) {
+                    if let Some(at) = ui.report_at(at)
+                        && let Some(bytes) = mouse::encode(mode, button, action, at, self.mods)
+                    {
                         let _ = ui.session.write(&bytes);
                     }
                     return;
                 }
+                let source = ui.view.sources.get(at.row as usize).copied();
                 match (button, pressed) {
                     (mouse::Button::Left, true)
-                        if ui.renderer.in_gutter(self.mouse_pos.0 as f32) =>
+                        if let Some(RowSource::Fold { start, end }) = source =>
                     {
-                        // Click a block's gutter to select its output.
-                        let snap = ui.session.snapshot();
-                        let line = snap.top_line + at.row as i64;
-                        let cursor_line = snap.top_line + snap.cursor.row as i64;
-                        if let Some(id) = blocks::block_at(&ui.session.blocks(), line, cursor_line)
+                        // Click a fold summary to unfold it.
+                        if let Some(id) = blocks::folded_block(&ui.session.blocks(), start, end) {
+                            ui.toggle_fold(id, false);
+                        }
+                    }
+                    (mouse::Button::Left, true)
+                        if !ui.view.alt_screen
+                            && ui.renderer.in_gutter(self.mouse_pos.0 as f32) =>
+                    {
+                        // Gutter: on the prompt row it folds/unfolds the
+                        // block, below it selects the output.
+                        let Some(line) = ui.view.line_at_row(at.row) else {
+                            return;
+                        };
+                        let blocks = ui.session.blocks();
+                        if let Some(b) = blocks::header_at(&blocks, line) {
+                            ui.toggle_fold(b.id, !b.folded);
+                        } else if let Some(id) =
+                            blocks::block_at(&blocks, line, ui.view.cursor_line)
                         {
                             ui.session.select_block_output(id);
                             ui.window.request_redraw();
@@ -318,8 +358,9 @@ impl ApplicationHandler<CoreEvent> for App {
                 {
                     self.last_motion = Some(at);
                     let button = self.held.unwrap_or(mouse::Button::None);
-                    if let Some(bytes) =
-                        mouse::encode(mode, button, mouse::Action::Motion, at, self.mods)
+                    if let Some(at) = ui.report_at(at)
+                        && let Some(bytes) =
+                            mouse::encode(mode, button, mouse::Action::Motion, at, self.mods)
                     {
                         let _ = ui.session.write(&bytes);
                     }
@@ -340,7 +381,7 @@ impl ApplicationHandler<CoreEvent> for App {
                         &event.logical_key
                     {
                         // Jump between command prompts.
-                        let top = ui.session.snapshot().top_line;
+                        let top = ui.view.top_line();
                         let up = *k == NamedKey::ArrowUp;
                         if let Some(line) = blocks::jump_target(&ui.session.blocks(), top, up) {
                             ui.session.scroll_to_line(line);
@@ -361,6 +402,16 @@ impl ApplicationHandler<CoreEvent> for App {
                         PhysicalKey::Code(KeyCode::KeyC) => {
                             if let Some(text) = ui.session.selection_text() {
                                 self.clipboard.set_text(&text);
+                            }
+                        }
+                        PhysicalKey::Code(KeyCode::KeyF) if self.mods.alt_key() => {
+                            let blocks = ui.session.blocks();
+                            if self.mods.shift_key() && cfg!(target_os = "macos") {
+                                // Fold everything (or unfold, if all folded).
+                                ui.session.set_all_folded(blocks::fold_all_target(&blocks));
+                                ui.window.request_redraw();
+                            } else if let Some(b) = blocks::last_foldable(&blocks) {
+                                ui.toggle_fold(b.id, !b.folded);
                             }
                         }
                         PhysicalKey::Code(KeyCode::KeyQ) if cfg!(target_os = "macos") => el.exit(),
@@ -396,6 +447,7 @@ impl ApplicationHandler<CoreEvent> for App {
                     } else {
                         mouse::Button::WheelDown
                     };
+                    let Some(at) = ui.report_at(at) else { return };
                     for _ in 0..steps {
                         if let Some(bytes) =
                             mouse::encode(mode, button, mouse::Action::Press, at, self.mods)
@@ -419,10 +471,18 @@ impl ApplicationHandler<CoreEvent> for App {
             }
             WindowEvent::RedrawRequested => {
                 let mut snap = ui.session.snapshot();
+                // Full-screen programs own the whole screen: no blocks there.
+                let decorations = if snap.alt_screen {
+                    Vec::new()
+                } else {
+                    blocks::label_folds(&mut snap);
+                    blocks::decorations(
+                        &ui.session.blocks(),
+                        |l| snap.row_of_line(l),
+                        snap.cursor_line,
+                    )
+                };
                 ime::overlay(&mut snap, &ui.preedit, ui.preedit_caret);
-                let cursor_line = snap.top_line + snap.cursor.row as i64;
-                let decorations =
-                    blocks::decorations(&ui.session.blocks(), snap.top_line, cursor_line);
                 if let Err(e) = ui.renderer.render(&snap, &decorations) {
                     log::error!("render: {e:#}");
                 }
@@ -433,6 +493,7 @@ impl ApplicationHandler<CoreEvent> for App {
                     PhysicalPosition::new(x as f64, y as f64),
                     PhysicalSize::new(cw as f64, ch as f64),
                 );
+                ui.view = snap;
             }
             _ => {}
         }

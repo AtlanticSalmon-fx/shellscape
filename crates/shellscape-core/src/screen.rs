@@ -44,11 +44,51 @@ pub struct Cursor {
     pub visible: bool,
 }
 
+/// Where a viewport row comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowSource {
+    /// An absolute (scrollback-inclusive) line.
+    Line(i64),
+    /// Placeholder for the folded absolute lines `start..end`. Its cells are
+    /// blank; the frontend draws the summary.
+    Fold { start: i64, end: i64 },
+    /// Nothing (the view is taller than what is left to show).
+    Empty,
+}
+
+impl RowSource {
+    /// Whether this row shows (or stands in for) absolute line `abs`.
+    pub fn covers(&self, abs: i64) -> bool {
+        match *self {
+            RowSource::Line(l) => l == abs,
+            RowSource::Fold { start, end } => start <= abs && abs < end,
+            RowSource::Empty => false,
+        }
+    }
+
+    /// First absolute line of the row, if any.
+    pub fn first_line(&self) -> Option<i64> {
+        match *self {
+            RowSource::Line(l) => Some(l),
+            RowSource::Fold { start, .. } => Some(start),
+            RowSource::Empty => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ScreenSnapshot {
-    /// Absolute (scrollback-inclusive) line shown in viewport row 0; maps
-    /// [`crate::CommandBlock`] lines onto the screen.
-    pub top_line: i64,
+    /// Source of each viewport row (`rows` entries, top to bottom). Folded
+    /// command output makes this non-contiguous.
+    pub sources: Vec<RowSource>,
+    /// Absolute line of the emulator's live screen row 0 (where mouse
+    /// reports are counted from).
+    pub live_top: i64,
+    /// A full-screen program (vim, less) owns the screen; command blocks
+    /// don't apply to it.
+    pub alt_screen: bool,
+    /// Absolute line the cursor is on (even when it is off the view).
+    pub cursor_line: i64,
     pub cols: u16,
     pub rows: u16,
     /// Row-major, `rows * cols` cells.
@@ -59,6 +99,37 @@ pub struct ScreenSnapshot {
 }
 
 impl ScreenSnapshot {
+    /// Absolute line at the top of the view.
+    pub fn top_line(&self) -> i64 {
+        self.sources
+            .iter()
+            .find_map(RowSource::first_line)
+            .unwrap_or(self.live_top)
+    }
+
+    /// Viewport row that shows absolute line `abs`. Lines above the view map
+    /// to -1 and lines below it to `rows`, so ranges can be clipped.
+    pub fn row_of_line(&self, abs: i64) -> i32 {
+        if let Some(r) = self.sources.iter().position(|s| s.covers(abs)) {
+            return r as i32;
+        }
+        if abs < self.top_line() {
+            -1
+        } else {
+            self.rows as i32
+        }
+    }
+
+    /// Absolute line under viewport row `row` (folds count as their last
+    /// line, so a selection across one keeps the hidden text).
+    pub fn line_at_row(&self, row: u16) -> Option<i64> {
+        match self.sources.get(row as usize)? {
+            RowSource::Line(l) => Some(*l),
+            RowSource::Fold { end, .. } => Some(end - 1),
+            RowSource::Empty => None,
+        }
+    }
+
     pub fn row(&self, row: u16) -> &[ScreenCell] {
         let start = row as usize * self.cols as usize;
         &self.cells[start..start + self.cols as usize]

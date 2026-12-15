@@ -43,10 +43,15 @@ Shellscape 会自动给 zsh 和 fish 注入 shell 集成，不需要改任何配
 
 | 操作 | macOS | 其他系统 |
 |---|---|---|
-| 选中某条命令的输出 | 点击左边缘竖条 | 同左 |
+| 选中某条命令的输出 | 点击输出旁的竖条 | 同左 |
+| 折叠 / 展开某条命令的输出 | 点击提示符那一行的竖条；点"⋯ 已折叠 N 行"展开 | 同左 |
+| 折叠 / 展开上一条命令的输出 | Cmd+Option+F | Ctrl+Shift+Alt+F |
+| 全部折叠 / 全部展开 | Cmd+Option+Shift+F | 暂无（快捷键配置上线后可自定义） |
 | 复制选中内容 | Cmd+C | Ctrl+Shift+C |
 | 复制上一条命令的输出 | Cmd+Option+C | Ctrl+Shift+Alt+C |
 | 跳到上一个 / 下一个提示符 | Cmd+↑ / Cmd+↓ | Ctrl+Shift+↑ / ↓ |
+
+折叠后的输出只占一行，滚动时整体跳过；选中跨过折叠行时，复制出来的文字仍包含被折叠的内容。
 
 bash 需要手动启用：在 `~/.bashrc` 里加一行 `[[ -n "$SHELLSCAPE_SHELL_DIR" ]] && source "$SHELLSCAPE_SHELL_DIR/shellscape.bash"`。
 
