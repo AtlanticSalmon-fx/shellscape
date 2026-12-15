@@ -9,6 +9,7 @@ mod clipboard;
 mod ime;
 mod input;
 mod mouse;
+mod notice;
 mod overlay;
 mod script;
 mod search;
@@ -21,13 +22,13 @@ use anyhow::Result;
 use shellscape_config::Config;
 use shellscape_core::{
     BlockId, BlockState, CellSide, Closed, CoreEvent, GridPoint, Rect, RowSource, ScreenSnapshot,
-    SelectionKind, Session, SessionId, WindowSize, Workspace,
+    SelectionKind, Session, SessionId, Theme, WindowSize, Workspace,
 };
 use shellscape_plugin::{NullHost, PluginHost};
 use shellscape_pty::{LocalPty, PtyOptions};
 use shellscape_render::{FontOptions, Frame, PaneView, Renderer, TabBar};
 use shellscape_term::{SessionConfig, TermSession};
-use shortcuts::Action;
+use shortcuts::{Action, Bound, Keymap};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
@@ -43,6 +44,10 @@ enum UserEvent {
     Core(CoreEvent),
     /// A step of a scripted test run (see [`script`]).
     Script(script::Step),
+    /// The config file changed on disk.
+    ConfigChanged,
+    /// Something timed out (e.g. a notice); redraw.
+    Redraw,
 }
 
 /// Everything needed to start another shell (new tab or split).
@@ -50,6 +55,7 @@ struct Spawner {
     program: Option<String>,
     args: Vec<String>,
     scrollback: usize,
+    theme: Theme,
     proxy: EventLoopProxy<UserEvent>,
     next_id: u64,
 }
@@ -75,6 +81,7 @@ impl Spawner {
             SessionConfig {
                 scrollback: self.scrollback,
                 size,
+                theme: self.theme,
             },
             Arc::new(move |e: CoreEvent| {
                 let _ = proxy.send_event(UserEvent::Core(e));
@@ -223,6 +230,8 @@ struct Frontend {
     preedit_caret: Option<usize>,
     /// Regex mode of the last find bar, reused for the next one.
     search_regex: bool,
+    /// Message in the corner (config reloaded / broken).
+    notice: Option<notice::Notice>,
 }
 
 impl Frontend {
@@ -430,6 +439,9 @@ impl Frontend {
     }
 
     fn redraw(&mut self) {
+        if self.notice.as_ref().is_some_and(notice::Notice::expired) {
+            self.notice = None;
+        }
         let focus = self.workspace.focused();
         let mut frames = Vec::new();
         for (id, rect) in self.layout() {
@@ -454,6 +466,11 @@ impl Frontend {
             }
             if id == focus && pane.search.is_none() {
                 ime::overlay(&mut snap, &self.preedit, self.preedit_caret);
+            }
+            if id == focus
+                && let Some(n) = &self.notice
+            {
+                n.draw(&mut snap);
             }
             frames.push((id, rect, snap, decorations));
         }
@@ -510,6 +527,14 @@ impl Frontend {
 
 struct App {
     config: Config,
+    /// Theme from `config`, resolved.
+    theme: Theme,
+    keymap: Keymap,
+    /// Where `config` came from (watched for changes).
+    config_path: Option<std::path::PathBuf>,
+    _watcher: Option<shellscape_config::Watcher>,
+    /// Problems found while loading the config, shown once the window is up.
+    startup_notice: Option<notice::Notice>,
     proxy: EventLoopProxy<UserEvent>,
     plugins: Box<dyn PluginHost>,
     ui: Option<Frontend>,
@@ -540,13 +565,8 @@ impl App {
         let size = window.inner_size();
         let scale = window.scale_factor() as f32;
 
-        let font = FontOptions {
-            family: self.config.font.family.clone(),
-            cjk_family: self.config.font.cjk_family.clone(),
-            size: self.config.font.size,
-            line_height: self.config.font.line_height,
-        };
-        let renderer = pollster::block_on(Renderer::new(
+        let font = font_options(&self.config);
+        let mut renderer = pollster::block_on(Renderer::new(
             window.clone(),
             size.width,
             size.height,
@@ -554,6 +574,7 @@ impl App {
             font,
             self.config.window.padding,
         ))?;
+        renderer.set_colors(self.theme.cursor, self.theme.selection);
         let (w, h) = renderer.surface_size();
         let (cols, rows) = renderer.grid_size(Rect::new(0.0, 0.0, w, h));
         let (cw, ch) = renderer.cell_size();
@@ -573,6 +594,7 @@ impl App {
             program: self.config.shell.program.clone(),
             args: self.config.shell.args.clone(),
             scrollback: self.config.scrollback,
+            theme: self.theme,
             proxy: self.proxy.clone(),
             next_id: 0,
         };
@@ -597,6 +619,7 @@ impl App {
             preedit: String::new(),
             preedit_caret: None,
             search_regex: false,
+            notice: None,
         });
         Ok(())
     }
@@ -751,11 +774,97 @@ impl App {
     }
 }
 
+impl App {
+    /// Re-read the config and apply what can change live: colors, fonts,
+    /// padding and keybindings. Shell and scrollback apply to new tabs.
+    fn reload_config(&mut self) {
+        let Some(path) = self.config_path.clone() else {
+            return;
+        };
+        let config = match Config::load_from(&path) {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!("config: {e}");
+                self.show_notice(notice::Notice::new(
+                    format!("配置有误，保留原设置：{e}"),
+                    true,
+                ));
+                return;
+            }
+        };
+        if config == self.config {
+            return;
+        }
+        let mut problems = Vec::new();
+        self.theme = config.theme(&mut problems);
+        self.keymap = Keymap::new(
+            cfg!(target_os = "macos"),
+            &config.keybindings,
+            &mut problems,
+        );
+        for p in &problems {
+            log::warn!("config: {p}");
+        }
+        if let Some(ui) = &mut self.ui {
+            for pane in ui.panes.values() {
+                pane.session.set_theme(self.theme);
+            }
+            ui.renderer
+                .set_colors(self.theme.cursor, self.theme.selection);
+            let font = ui.renderer.set_font(font_options(&config));
+            let padding = ui.renderer.set_padding(config.window.padding);
+            ui.spawner.theme = self.theme;
+            ui.spawner.program = config.shell.program.clone();
+            ui.spawner.args = config.shell.args.clone();
+            ui.spawner.scrollback = config.scrollback;
+            if font || padding {
+                ui.relayout();
+            }
+        }
+        log::info!("config reloaded");
+        self.config = config;
+        let n = match problems.first() {
+            Some(p) => notice::Notice::new(format!("配置已重新加载，但有问题：{p}"), true),
+            None => notice::Notice::new("配置已重新加载", false),
+        };
+        self.show_notice(n);
+    }
+
+    fn show_notice(&mut self, n: notice::Notice) {
+        let Some(ui) = &mut self.ui else {
+            self.startup_notice = Some(n);
+            return;
+        };
+        let wait = n.until.saturating_duration_since(std::time::Instant::now());
+        ui.notice = Some(n);
+        ui.window.request_redraw();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(wait + std::time::Duration::from_millis(50));
+            let _ = proxy.send_event(UserEvent::Redraw);
+        });
+    }
+}
+
+fn font_options(config: &Config) -> FontOptions {
+    FontOptions {
+        family: config.font.family.clone(),
+        cjk_family: config.font.cjk_family.clone(),
+        size: config.font.size,
+        line_height: config.font.line_height,
+    }
+}
+
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.ui.is_none() {
             match self.start(el) {
-                Ok(()) => self.start_script(),
+                Ok(()) => {
+                    if let Some(n) = self.startup_notice.take() {
+                        self.show_notice(n);
+                    }
+                    self.start_script();
+                }
                 Err(e) => {
                     log::error!("failed to start: {e:#}");
                     el.exit();
@@ -768,6 +877,13 @@ impl ApplicationHandler<UserEvent> for App {
         let event = match event {
             UserEvent::Core(e) => e,
             UserEvent::Script(step) => return self.script_step(el, step),
+            UserEvent::ConfigChanged => return self.reload_config(),
+            UserEvent::Redraw => {
+                if let Some(ui) = &self.ui {
+                    ui.window.request_redraw();
+                }
+                return;
+            }
         };
         for action in self.plugins.dispatch(&event) {
             log::debug!("plugin action: {action:?}");
@@ -972,10 +1088,19 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && ui.preedit.is_empty() =>
             {
-                if let PhysicalKey::Code(code) = event.physical_key
-                    && let Some(action) =
-                        shortcuts::action(code, self.mods, cfg!(target_os = "macos"))
-                {
+                let bound = match event.physical_key {
+                    PhysicalKey::Code(code) => self.keymap.lookup(code, self.mods).cloned(),
+                    _ => None,
+                };
+                if let Some(Bound::Send(text)) = bound {
+                    if ui.focused().search.is_none() {
+                        let session = &ui.focused().session;
+                        session.scroll(i32::MIN / 2);
+                        let _ = session.write(text.as_bytes());
+                    }
+                    return;
+                }
+                if let Some(Bound::Action(action)) = bound {
                     // Paste goes into an open find bar.
                     if action == Action::Paste
                         && let Some(s) = &mut ui.focused_mut().search
@@ -995,6 +1120,9 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(s) = &mut ui.focused_mut().search {
                     let outcome = s.key(&event, self.mods);
                     ui.search_key(outcome);
+                    return;
+                }
+                if self.keymap.swallow(self.mods) {
                     return;
                 }
                 let session = &ui.focused().session;
@@ -1062,11 +1190,44 @@ impl ApplicationHandler<UserEvent> for App {
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let config = Config::load();
+    let config_path = Config::path();
+    let (config, mut problems) = match config_path.as_deref().map(Config::load_from) {
+        Some(Ok(c)) => (c, Vec::new()),
+        Some(Err(e)) => (Config::default(), vec![e]),
+        None => (Config::default(), Vec::new()),
+    };
+    let theme = config.theme(&mut problems);
+    let keymap = Keymap::new(
+        cfg!(target_os = "macos"),
+        &config.keybindings,
+        &mut problems,
+    );
+    for p in &problems {
+        log::warn!("config: {p}");
+    }
+    let startup_notice = problems
+        .first()
+        .map(|p| notice::Notice::new(format!("配置有误：{p}"), true));
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    let proxy = event_loop.create_proxy();
+    let watcher = config_path.clone().and_then(|path| {
+        let proxy = proxy.clone();
+        shellscape_config::Watcher::spawn(path, std::time::Duration::from_millis(500), move || {
+            let _ = proxy.send_event(UserEvent::ConfigChanged);
+        })
+        .ok()
+    });
+    if let Some(p) = &config_path {
+        log::info!("config: {}", p.display());
+    }
     let mut app = App {
         config,
-        proxy: event_loop.create_proxy(),
+        theme,
+        keymap,
+        config_path,
+        _watcher: watcher,
+        startup_notice,
+        proxy,
         plugins: Box::new(NullHost),
         ui: None,
         mods: ModifiersState::empty(),

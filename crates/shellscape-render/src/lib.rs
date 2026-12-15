@@ -69,7 +69,7 @@ pub enum Frame {
 /// Accent for the active tab.
 const ACCENT: Rgb = Rgb::new(0x7a, 0xa6, 0xda);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FontOptions {
     pub family: Option<String>,
     /// Font for CJK text; `None` = first installed of a built-in list.
@@ -131,6 +131,9 @@ pub struct Renderer {
     cell_w: f32,
     cell_h: f32,
     padding: f32,
+    /// Cursor color; `None` = each pane's foreground.
+    cursor_color: Option<Rgb>,
+    selection_color: Rgb,
 }
 
 impl Renderer {
@@ -213,6 +216,8 @@ impl Renderer {
             cell_w: 1.0,
             cell_h: 1.0,
             padding,
+            cursor_color: None,
+            selection_color: SELECTION,
         };
         r.measure_cell();
         Ok(r)
@@ -248,6 +253,32 @@ impl Renderer {
         self.cell_w = w.round().max(1.0);
         self.cell_h = metrics.line_height.round().max(1.0);
         self.rows.clear();
+    }
+
+    /// Switch fonts (config reload). Returns whether anything changed.
+    pub fn set_font(&mut self, font: FontOptions) -> bool {
+        if font == self.font {
+            return false;
+        }
+        if font.cjk_family != self.font.cjk_family {
+            self.cjk_family = pick_cjk_family(&self.font_system, font.cjk_family.as_deref());
+        }
+        self.font = font;
+        self.measure_cell();
+        true
+    }
+
+    /// Logical pixels around the grid. Returns whether it changed.
+    pub fn set_padding(&mut self, padding: f32) -> bool {
+        let changed = padding != self.padding;
+        self.padding = padding;
+        changed
+    }
+
+    /// Cursor and selection colors from the theme (`None` = built-in).
+    pub fn set_colors(&mut self, cursor: Option<Rgb>, selection: Option<Rgb>) {
+        self.cursor_color = cursor;
+        self.selection_color = selection.unwrap_or(SELECTION);
     }
 
     pub fn set_scale(&mut self, scale: f32) {
@@ -375,7 +406,7 @@ impl Renderer {
                         y,
                         w: cw,
                         h: ch,
-                        color: SELECTION,
+                        color: self.selection_color,
                         alpha: 0.45,
                     });
                 }
@@ -430,6 +461,7 @@ impl Renderer {
             }
         }
         if snap.cursor.visible {
+            let cursor = self.cursor_color.unwrap_or(snap.default_fg);
             let (x, y) = (
                 ox + snap.cursor.col as f32 * cw,
                 oy + snap.cursor.row as f32 * ch,
@@ -440,7 +472,7 @@ impl Renderer {
                     y,
                     w: cw,
                     h: ch,
-                    color: snap.default_fg,
+                    color: cursor,
                     alpha: 0.6,
                 });
             } else {
@@ -456,7 +488,7 @@ impl Renderer {
                         y: ry,
                         w: rw,
                         h: rh,
-                        color: snap.default_fg,
+                        color: cursor,
                         alpha: 0.6,
                     });
                 }

@@ -1,7 +1,11 @@
-//! App shortcuts. On macOS they hang off Cmd; elsewhere off Ctrl+Shift
+//! App shortcuts, as a keymap: built-in defaults plus `[keybindings]` from
+//! the config. On macOS the defaults hang off Cmd; elsewhere off Ctrl+Shift
 //! (plain Ctrl combinations belong to the shell). Matched on physical keys
 //! because Option changes the character on macOS.
 
+use std::collections::{BTreeMap, HashMap};
+
+use shellscape_config::Binding;
 use shellscape_core::{Direction, SplitDir};
 use winit::keyboard::{KeyCode, ModifiersState};
 
@@ -29,52 +33,255 @@ pub enum Action {
     FindStep(bool),
 }
 
-/// The action for a key press, if it is a shortcut.
-pub fn action(key: KeyCode, mods: ModifiersState, mac: bool) -> Option<Action> {
-    // `extra` is the second modifier: Shift on macOS (Cmd+Shift+…), Alt
-    // elsewhere (Shift is already part of Ctrl+Shift).
-    let (held, extra) = if mac {
-        (mods.super_key(), mods.shift_key())
-    } else {
-        (mods.control_key() && mods.shift_key(), mods.alt_key())
-    };
-    if !held {
-        return None;
+/// Config names of the actions, for `[keybindings]`.
+const NAMES: &[(&str, Action)] = &[
+    ("paste", Action::Paste),
+    ("copy", Action::Copy),
+    ("copy-last-output", Action::CopyLastOutput),
+    ("quit", Action::Quit),
+    ("prompt-up", Action::JumpPrompt(true)),
+    ("prompt-down", Action::JumpPrompt(false)),
+    ("fold-last", Action::ToggleFoldLast),
+    ("fold-all", Action::ToggleFoldAll),
+    ("new-tab", Action::NewTab),
+    ("close", Action::ClosePane),
+    ("split-right", Action::Split(SplitDir::Right)),
+    ("split-down", Action::Split(SplitDir::Down)),
+    ("focus-left", Action::FocusPane(Direction::Left)),
+    ("focus-right", Action::FocusPane(Direction::Right)),
+    ("focus-up", Action::FocusPane(Direction::Up)),
+    ("focus-down", Action::FocusPane(Direction::Down)),
+    ("prev-tab", Action::CycleTab(-1)),
+    ("next-tab", Action::CycleTab(1)),
+    ("tab-1", Action::SelectTab(0)),
+    ("tab-2", Action::SelectTab(1)),
+    ("tab-3", Action::SelectTab(2)),
+    ("tab-4", Action::SelectTab(3)),
+    ("tab-5", Action::SelectTab(4)),
+    ("tab-6", Action::SelectTab(5)),
+    ("tab-7", Action::SelectTab(6)),
+    ("tab-8", Action::SelectTab(7)),
+    ("tab-9", Action::SelectTab(8)),
+    ("find", Action::Find),
+    ("find-next", Action::FindStep(true)),
+    ("find-prev", Action::FindStep(false)),
+];
+
+pub fn action_by_name(name: &str) -> Option<Action> {
+    NAMES.iter().find(|(n, _)| *n == name).map(|(_, a)| *a)
+}
+
+/// What a bound key does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Bound {
+    Action(Action),
+    /// Text for the program, as if typed.
+    Send(String),
+}
+
+/// A key plus the exact modifiers held with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Combo {
+    pub key: KeyCode,
+    pub mods: Mods,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Mods {
+    pub cmd: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+impl From<ModifiersState> for Mods {
+    fn from(m: ModifiersState) -> Self {
+        Self {
+            cmd: m.super_key(),
+            ctrl: m.control_key(),
+            alt: m.alt_key(),
+            shift: m.shift_key(),
+        }
     }
-    let alt = mods.alt_key();
+}
+
+/// Parse `"cmd+shift+d"`, `"ctrl+alt+left"`, `"cmd+["`.
+pub fn parse_combo(s: &str) -> Result<Combo, String> {
+    let mut mods = Mods::default();
+    let lower = s.trim().to_ascii_lowercase();
+    let parts: Vec<&str> = lower.split('+').map(str::trim).collect();
+    let (key, modifiers) = parts
+        .split_last()
+        .filter(|(k, _)| !k.is_empty())
+        .ok_or_else(|| format!("\"{s}\": no key"))?;
+    for m in modifiers {
+        match *m {
+            "cmd" | "command" | "super" | "win" | "meta" => mods.cmd = true,
+            "ctrl" | "control" => mods.ctrl = true,
+            "alt" | "opt" | "option" => mods.alt = true,
+            "shift" => mods.shift = true,
+            other => return Err(format!("\"{s}\": unknown modifier \"{other}\"")),
+        }
+    }
+    let key = key_code(key).ok_or_else(|| format!("\"{s}\": unknown key \"{key}\""))?;
+    Ok(Combo { key, mods })
+}
+
+fn key_code(name: &str) -> Option<KeyCode> {
     use KeyCode::*;
-    Some(match key {
-        KeyV => Action::Paste,
-        KeyC if alt => Action::CopyLastOutput,
-        KeyC => Action::Copy,
-        KeyQ if mac => Action::Quit,
-        KeyF if alt && mac && extra => Action::ToggleFoldAll,
-        KeyF if alt => Action::ToggleFoldLast,
-        KeyF => Action::Find,
-        KeyG => Action::FindStep(!extra),
-        KeyT => Action::NewTab,
-        KeyW => Action::ClosePane,
-        KeyD if extra => Action::Split(SplitDir::Down),
-        KeyD => Action::Split(SplitDir::Right),
-        ArrowUp if alt => Action::FocusPane(Direction::Up),
-        ArrowDown if alt => Action::FocusPane(Direction::Down),
-        ArrowLeft if alt => Action::FocusPane(Direction::Left),
-        ArrowRight if alt => Action::FocusPane(Direction::Right),
-        ArrowUp => Action::JumpPrompt(true),
-        ArrowDown => Action::JumpPrompt(false),
-        BracketLeft => Action::CycleTab(-1),
-        BracketRight => Action::CycleTab(1),
-        Digit1 => Action::SelectTab(0),
-        Digit2 => Action::SelectTab(1),
-        Digit3 => Action::SelectTab(2),
-        Digit4 => Action::SelectTab(3),
-        Digit5 => Action::SelectTab(4),
-        Digit6 => Action::SelectTab(5),
-        Digit7 => Action::SelectTab(6),
-        Digit8 => Action::SelectTab(7),
-        Digit9 => Action::SelectTab(8),
+    const LETTERS: [KeyCode; 26] = [
+        KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM, KeyN, KeyO,
+        KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ,
+    ];
+    const DIGITS: [KeyCode; 10] = [
+        Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
+    ];
+    const FKEYS: [KeyCode; 12] = [F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12];
+    let mut chars = name.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        if c.is_ascii_lowercase() {
+            return Some(LETTERS[(c as u8 - b'a') as usize]);
+        }
+        if c.is_ascii_digit() {
+            return Some(DIGITS[(c as u8 - b'0') as usize]);
+        }
+    }
+    if let Some(n) = name.strip_prefix('f').and_then(|n| n.parse::<usize>().ok())
+        && (1..=12).contains(&n)
+    {
+        return Some(FKEYS[n - 1]);
+    }
+    Some(match name {
+        "up" => ArrowUp,
+        "down" => ArrowDown,
+        "left" => ArrowLeft,
+        "right" => ArrowRight,
+        "enter" | "return" => Enter,
+        "tab" => Tab,
+        "space" => Space,
+        "esc" | "escape" => Escape,
+        "backspace" => Backspace,
+        "delete" | "del" => Delete,
+        "insert" => Insert,
+        "home" => Home,
+        "end" => End,
+        "pageup" => PageUp,
+        "pagedown" => PageDown,
+        "[" => BracketLeft,
+        "]" => BracketRight,
+        ";" => Semicolon,
+        "'" => Quote,
+        "," => Comma,
+        "." => Period,
+        "/" => Slash,
+        "\\" => Backslash,
+        "-" | "minus" => Minus,
+        "=" | "equal" | "plus" => Equal,
+        "`" => Backquote,
         _ => return None,
     })
+}
+
+/// Built-in shortcuts. `p` is the platform's shortcut prefix and `x` its
+/// second modifier: Cmd and Shift on macOS, Ctrl+Shift and Alt elsewhere.
+fn defaults(mac: bool) -> Vec<(String, Action)> {
+    let (p, x) = if mac {
+        ("cmd", "shift")
+    } else {
+        ("ctrl+shift", "alt")
+    };
+    let mut v: Vec<(String, Action)> = vec![
+        (format!("{p}+v"), Action::Paste),
+        (format!("{p}+c"), Action::Copy),
+        (format!("{p}+alt+c"), Action::CopyLastOutput),
+        (format!("{p}+alt+f"), Action::ToggleFoldLast),
+        (format!("{p}+f"), Action::Find),
+        (format!("{p}+g"), Action::FindStep(true)),
+        (format!("{p}+{x}+g"), Action::FindStep(false)),
+        (format!("{p}+t"), Action::NewTab),
+        (format!("{p}+w"), Action::ClosePane),
+        (format!("{p}+d"), Action::Split(SplitDir::Right)),
+        (format!("{p}+{x}+d"), Action::Split(SplitDir::Down)),
+        (format!("{p}+alt+up"), Action::FocusPane(Direction::Up)),
+        (format!("{p}+alt+down"), Action::FocusPane(Direction::Down)),
+        (format!("{p}+alt+left"), Action::FocusPane(Direction::Left)),
+        (
+            format!("{p}+alt+right"),
+            Action::FocusPane(Direction::Right),
+        ),
+        (format!("{p}+up"), Action::JumpPrompt(true)),
+        (format!("{p}+down"), Action::JumpPrompt(false)),
+        (format!("{p}+["), Action::CycleTab(-1)),
+        (format!("{p}+]"), Action::CycleTab(1)),
+    ];
+    if mac {
+        v.push(("cmd+q".into(), Action::Quit));
+        v.push(("cmd+alt+shift+f".into(), Action::ToggleFoldAll));
+        // Cmd+Shift+[ / ] is the macOS habit (Safari, iTerm2, Terminal).
+        v.push(("cmd+shift+[".into(), Action::CycleTab(-1)));
+        v.push(("cmd+shift+]".into(), Action::CycleTab(1)));
+    }
+    for i in 1..=9 {
+        v.push((format!("{p}+{i}"), Action::SelectTab(i - 1)));
+    }
+    v
+}
+
+#[derive(Debug, Clone)]
+pub struct Keymap {
+    map: HashMap<Combo, Bound>,
+    mac: bool,
+}
+
+impl Keymap {
+    /// Defaults with the user's `[keybindings]` on top. Bad entries are
+    /// skipped and reported in `warnings`.
+    pub fn new(mac: bool, user: &BTreeMap<String, Binding>, warnings: &mut Vec<String>) -> Self {
+        let mut map = HashMap::new();
+        for (combo, action) in defaults(mac) {
+            let c = parse_combo(&combo).expect("built-in shortcut parses");
+            map.insert(c, Bound::Action(action));
+        }
+        for (combo, binding) in user {
+            let c = match parse_combo(combo) {
+                Ok(c) => c,
+                Err(e) => {
+                    warnings.push(format!("keybindings: {e}"));
+                    continue;
+                }
+            };
+            match binding {
+                Binding::Action(name) if name == "none" => {
+                    map.remove(&c);
+                }
+                Binding::Action(name) => match action_by_name(name) {
+                    Some(a) => {
+                        map.insert(c, Bound::Action(a));
+                    }
+                    None => warnings.push(format!(
+                        "keybindings: \"{combo}\" = \"{name}\": unknown action"
+                    )),
+                },
+                Binding::Send { send } => {
+                    map.insert(c, Bound::Send(send.clone()));
+                }
+            }
+        }
+        Self { map, mac }
+    }
+
+    pub fn lookup(&self, key: KeyCode, mods: ModifiersState) -> Option<&Bound> {
+        self.map.get(&Combo {
+            key,
+            mods: mods.into(),
+        })
+    }
+
+    /// Whether an unbound key press should still be kept from the shell:
+    /// on macOS, Cmd combinations never type anything.
+    pub fn swallow(&self, mods: ModifiersState) -> bool {
+        self.mac && mods.super_key()
+    }
 }
 
 #[cfg(test)]
@@ -85,6 +292,14 @@ mod tests {
     const OPT: ModifiersState = ModifiersState::ALT;
     const SHIFT: ModifiersState = ModifiersState::SHIFT;
     const CTRL: ModifiersState = ModifiersState::CONTROL;
+
+    fn action(k: KeyCode, m: ModifiersState, mac: bool) -> Option<Action> {
+        let km = Keymap::new(mac, &BTreeMap::new(), &mut Vec::new());
+        match km.lookup(k, m)? {
+            Bound::Action(a) => Some(*a),
+            Bound::Send(_) => None,
+        }
+    }
 
     #[test]
     fn mac_shortcuts() {
@@ -131,5 +346,49 @@ mod tests {
         assert_eq!(a(KeyCode::KeyQ, cs), None);
         assert_eq!(a(KeyCode::KeyF, cs | OPT), Some(Action::ToggleFoldLast));
         assert_eq!(a(KeyCode::KeyF, cs), Some(Action::Find));
+    }
+
+    #[test]
+    fn user_bindings_override_add_and_remove() {
+        let mut user = BTreeMap::new();
+        user.insert("cmd+t".into(), Binding::Action("none".into()));
+        user.insert("Cmd+Shift+T".into(), Binding::Action("new-tab".into()));
+        user.insert(
+            "ctrl+alt+x".into(),
+            Binding::Send {
+                send: "\x1b[A".into(),
+            },
+        );
+        user.insert("cmd+k".into(), Binding::Action("explode".into()));
+        user.insert("hyper+k".into(), Binding::Action("copy".into()));
+        let mut warnings = Vec::new();
+        let km = Keymap::new(true, &user, &mut warnings);
+        assert_eq!(km.lookup(KeyCode::KeyT, CMD), None);
+        assert_eq!(
+            km.lookup(KeyCode::KeyT, CMD | SHIFT),
+            Some(&Bound::Action(Action::NewTab))
+        );
+        assert_eq!(
+            km.lookup(KeyCode::KeyX, CTRL | OPT),
+            Some(&Bound::Send("\x1b[A".into()))
+        );
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(km.swallow(CMD));
+        assert!(!km.swallow(CTRL));
+    }
+
+    #[test]
+    fn combos_parse() {
+        let c = parse_combo("ctrl+alt+left").unwrap();
+        assert_eq!(c.key, KeyCode::ArrowLeft);
+        assert!(c.mods.ctrl && c.mods.alt && !c.mods.cmd && !c.mods.shift);
+        assert_eq!(parse_combo("cmd+F5").unwrap().key, KeyCode::F5);
+        assert_eq!(parse_combo("cmd+[").unwrap().key, KeyCode::BracketLeft);
+        assert!(parse_combo("cmd+").is_err());
+        assert!(parse_combo("cmd+nope").is_err());
+        // Every name round-trips.
+        for (name, a) in NAMES {
+            assert_eq!(action_by_name(name), Some(*a));
+        }
     }
 }

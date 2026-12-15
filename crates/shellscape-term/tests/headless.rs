@@ -83,7 +83,11 @@ fn run_with_scrollback(script: &str, scrollback: usize) -> TermSession {
     let session = TermSession::spawn(
         SessionId(2),
         Box::new(pty),
-        SessionConfig { size, scrollback },
+        SessionConfig {
+            size,
+            scrollback,
+            ..Default::default()
+        },
         Arc::new(move |e: CoreEvent| {
             let _ = tx.lock().unwrap().send(e);
         }),
@@ -370,4 +374,24 @@ fn search_match_wraps_across_lines() {
     assert_eq!(m.len(), 1);
     assert_eq!(m[0].start, LinePoint { line: 0, col: 37 });
     assert_eq!(m[0].end, LinePoint { line: 1, col: 2 });
+}
+
+#[cfg(unix)]
+#[test]
+fn theme_colors_apply_live() {
+    use shellscape_core::{Rgb, Session, Theme};
+    // Red text on the default background.
+    let s = run_to_exit("printf '\\033[31mred\\033[0m plain'");
+    let before = s.snapshot();
+    assert_eq!(before.row(0)[0].fg, Theme::default().ansi[1]);
+    let mut t = Theme::default();
+    t.ansi[1] = Rgb::new(1, 2, 3);
+    t.foreground = Rgb::new(4, 5, 6);
+    t.background = Rgb::new(7, 8, 9);
+    s.set_theme(t);
+    let after = s.snapshot();
+    assert_eq!(after.row(0)[0].fg, Rgb::new(1, 2, 3));
+    assert_eq!(after.row(0)[5].fg, Rgb::new(4, 5, 6));
+    assert_eq!(after.default_bg, Rgb::new(7, 8, 9));
+    assert_eq!(after.row(0)[30].bg, Rgb::new(7, 8, 9));
 }

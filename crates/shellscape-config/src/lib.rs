@@ -1,24 +1,38 @@
 //! User configuration.
 //!
-//! Static settings live in TOML (`<config dir>/shellscape/config.toml`).
-//! Programmable behaviour (keybindings with logic, custom commands) is meant
-//! to go through WASM plugins rather than a scripting language in the config,
-//! so there is exactly one extension mechanism.
+//! Static settings live in TOML (`~/.config/shellscape/config.toml`, or the
+//! platform config dir). Programmable behaviour (keybindings with logic,
+//! custom commands) is meant to go through WASM plugins rather than a
+//! scripting language in the config, so there is exactly one extension
+//! mechanism.
+//!
+//! The file is re-read while the app runs (see [`Watcher`]); a broken file
+//! keeps the last good settings and reports why.
 
-use std::path::PathBuf;
+mod watch;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use shellscape_core::{Rgb, Theme};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+pub use watch::Watcher;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub font: FontConfig,
     pub shell: ShellConfig,
     pub window: WindowConfig,
     pub scrollback: usize,
+    pub colors: ColorsConfig,
+    /// `"cmd+shift+d" = "split-down"`, `"ctrl+alt+x" = { send = "…" }`, or
+    /// `"cmd+k" = "none"` to free a default shortcut.
+    pub keybindings: BTreeMap<String, Binding>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FontConfig {
     /// Font family; `None` = system monospace.
@@ -29,7 +43,7 @@ pub struct FontConfig {
     pub line_height: f32,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShellConfig {
     /// Program to launch; `None` = login shell from the environment.
@@ -37,12 +51,77 @@ pub struct ShellConfig {
     pub args: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowConfig {
     pub width: u32,
     pub height: u32,
     pub padding: f32,
+}
+
+/// Colors as `#rrggbb` strings; anything left out keeps the default theme.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColorsConfig {
+    pub foreground: Option<String>,
+    pub background: Option<String>,
+    pub cursor: Option<String>,
+    pub selection: Option<String>,
+    pub normal: AnsiColors,
+    pub bright: AnsiColors,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnsiColors {
+    pub black: Option<String>,
+    pub red: Option<String>,
+    pub green: Option<String>,
+    pub yellow: Option<String>,
+    pub blue: Option<String>,
+    pub magenta: Option<String>,
+    pub cyan: Option<String>,
+    pub white: Option<String>,
+}
+
+impl AnsiColors {
+    fn slots(&self) -> [(&'static str, &Option<String>); 8] {
+        [
+            ("black", &self.black),
+            ("red", &self.red),
+            ("green", &self.green),
+            ("yellow", &self.yellow),
+            ("blue", &self.blue),
+            ("magenta", &self.magenta),
+            ("cyan", &self.cyan),
+            ("white", &self.white),
+        ]
+    }
+
+    /// Set from 8 colors in ANSI order.
+    pub fn from_list(colors: &[Rgb]) -> Self {
+        let get = |i: usize| colors.get(i).map(|c| c.to_hex());
+        Self {
+            black: get(0),
+            red: get(1),
+            green: get(2),
+            yellow: get(3),
+            blue: get(4),
+            magenta: get(5),
+            cyan: get(6),
+            white: get(7),
+        }
+    }
+}
+
+/// What a key combination does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Binding {
+    /// A named action (`"new-tab"`, `"find"`, …) or `"none"`.
+    Action(String),
+    /// Send text to the program, as if typed (escape sequences included).
+    Send { send: String },
 }
 
 impl Default for Config {
@@ -52,6 +131,8 @@ impl Default for Config {
             shell: ShellConfig::default(),
             window: WindowConfig::default(),
             scrollback: 10_000,
+            colors: ColorsConfig::default(),
+            keybindings: BTreeMap::new(),
         }
     }
 }
@@ -77,9 +158,86 @@ impl Default for WindowConfig {
     }
 }
 
+impl ColorsConfig {
+    /// The theme these colors describe, on top of the default one. Bad
+    /// values are skipped and reported in `warnings`.
+    pub fn theme(&self, warnings: &mut Vec<String>) -> Theme {
+        let mut t = Theme::default();
+        let mut parse = |name: &str, v: &Option<String>| -> Option<Rgb> {
+            let s = v.as_ref()?;
+            let c = Rgb::parse_hex(s);
+            if c.is_none() {
+                warnings.push(format!("colors.{name}: \"{s}\" is not a #rrggbb color"));
+            }
+            c
+        };
+        if let Some(c) = parse("foreground", &self.foreground) {
+            t.foreground = c;
+        }
+        if let Some(c) = parse("background", &self.background) {
+            t.background = c;
+        }
+        t.cursor = parse("cursor", &self.cursor).or(t.cursor);
+        t.selection = parse("selection", &self.selection).or(t.selection);
+        for (base, group, set) in [(0, "normal", &self.normal), (8, "bright", &self.bright)] {
+            for (i, (name, v)) in set.slots().into_iter().enumerate() {
+                if let Some(c) = parse(&format!("{group}.{name}"), v) {
+                    t.ansi[base + i] = c;
+                }
+            }
+        }
+        t
+    }
+
+    /// The config form of a theme (every color spelled out).
+    pub fn from_theme(t: &Theme) -> Self {
+        Self {
+            foreground: Some(t.foreground.to_hex()),
+            background: Some(t.background.to_hex()),
+            cursor: t.cursor.map(Rgb::to_hex),
+            selection: t.selection.map(Rgb::to_hex),
+            normal: AnsiColors::from_list(&t.ansi[..8]),
+            bright: AnsiColors::from_list(&t.ansi[8..]),
+        }
+    }
+}
+
 impl Config {
+    /// Where the config is read from: `$SHELLSCAPE_CONFIG`, else
+    /// `~/.config/shellscape/config.toml` (also on macOS, like most
+    /// terminals), else the platform config dir if a file is already there.
     pub fn path() -> Option<PathBuf> {
-        dirs::config_dir().map(|d| d.join("shellscape").join("config.toml"))
+        if let Some(p) = std::env::var_os("SHELLSCAPE_CONFIG") {
+            return Some(PathBuf::from(p));
+        }
+        let xdg = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
+            .map(|d| d.join("shellscape").join("config.toml"));
+        let platform = dirs::config_dir().map(|d| d.join("shellscape").join("config.toml"));
+        if cfg!(windows) {
+            return platform;
+        }
+        match (xdg, platform) {
+            (Some(x), Some(p)) if !x.exists() && p.exists() => Some(p),
+            (x, p) => x.or(p),
+        }
+    }
+
+    /// Parse a config file's text.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        toml::from_str(text).map_err(|e| e.to_string())
+    }
+
+    /// Read `path`. A missing file is the default config; a broken one is
+    /// an error with a message for the user.
+    pub fn load_from(path: &Path) -> Result<Self, String> {
+        match std::fs::read_to_string(path) {
+            Ok(s) => Self::parse(&s).map_err(|e| format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
     }
 
     /// Load from disk, falling back to defaults on any problem.
@@ -87,13 +245,15 @@ impl Config {
         let Some(path) = Self::path() else {
             return Self::default();
         };
-        match std::fs::read_to_string(&path) {
-            Ok(s) => toml::from_str(&s).unwrap_or_else(|e| {
-                log::warn!("invalid config {}: {e}", path.display());
-                Self::default()
-            }),
-            Err(_) => Self::default(),
-        }
+        Self::load_from(&path).unwrap_or_else(|e| {
+            log::warn!("invalid config: {e}");
+            Self::default()
+        })
+    }
+
+    /// The theme from `[colors]`, with problems reported in `warnings`.
+    pub fn theme(&self, warnings: &mut Vec<String>) -> Theme {
+        self.colors.theme(warnings)
     }
 }
 
@@ -106,5 +266,68 @@ mod tests {
         let c: Config = toml::from_str("[font]\nsize = 18.0\n").unwrap();
         assert_eq!(c.font.size, 18.0);
         assert_eq!(c.scrollback, 10_000);
+        assert_eq!(c.theme(&mut Vec::new()), Theme::default());
+    }
+
+    #[test]
+    fn colors_and_keybindings() {
+        let c = Config::parse(
+            r##"
+            [colors]
+            background = "#000000"
+            cursor = "#ff0000"
+            selection = "nope"
+            [colors.normal]
+            red = "#110000"
+            [colors.bright]
+            white = "#fefefe"
+
+            [keybindings]
+            "cmd+k" = "none"
+            "cmd+shift+d" = "split-down"
+            "ctrl+alt+x" = { send = "\u001b[A" }
+            "##,
+        )
+        .unwrap();
+        let mut warnings = Vec::new();
+        let t = c.theme(&mut warnings);
+        assert_eq!(t.background, Rgb::new(0, 0, 0));
+        assert_eq!(t.cursor, Some(Rgb::new(255, 0, 0)));
+        assert_eq!(t.ansi[1], Rgb::new(0x11, 0, 0));
+        assert_eq!(t.ansi[15], Rgb::new(0xfe, 0xfe, 0xfe));
+        assert_eq!(t.foreground, Theme::default().foreground);
+        assert_eq!(t.selection, None);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("selection"));
+
+        assert_eq!(c.keybindings["cmd+k"], Binding::Action("none".into()));
+        assert_eq!(
+            c.keybindings["ctrl+alt+x"],
+            Binding::Send {
+                send: "\x1b[A".into()
+            }
+        );
+    }
+
+    #[test]
+    fn theme_round_trips_through_config() {
+        let t = Theme {
+            cursor: Some(Rgb::new(1, 2, 3)),
+            ..Default::default()
+        };
+        let c = ColorsConfig::from_theme(&t);
+        assert_eq!(c.theme(&mut Vec::new()), t);
+    }
+
+    #[test]
+    fn broken_file_is_an_error_missing_file_is_default() {
+        let dir = std::env::temp_dir().join(format!("shellscape-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.toml");
+        assert_eq!(Config::load_from(&p).unwrap(), Config::default());
+        std::fs::write(&p, "[font\nsize = 1").unwrap();
+        let e = Config::load_from(&p).unwrap_err();
+        assert!(e.contains("config.toml"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

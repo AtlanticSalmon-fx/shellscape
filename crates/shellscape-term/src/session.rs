@@ -16,7 +16,7 @@ use alacritty_terminal::vte::ansi::{self, Color, CursorShape, NamedColor};
 use shellscape_core::{
     BlockId, BlockState, CellFlags, CellSide, CommandBlock, CoreEvent, Cursor, EventSink,
     GridPoint, MouseMode, RowSource, ScreenCell, ScreenSnapshot, SearchError, SearchMatch,
-    SearchQuery, SelectionKind, Session, SessionId, Transport, TransportError, WindowSize,
+    SearchQuery, SelectionKind, Session, SessionId, Theme, Transport, TransportError, WindowSize,
 };
 
 use crate::osc133::{Mark, Scanner};
@@ -26,6 +26,7 @@ use crate::palette;
 pub struct SessionConfig {
     pub scrollback: usize,
     pub size: WindowSize,
+    pub theme: Theme,
 }
 
 impl Default for SessionConfig {
@@ -33,6 +34,7 @@ impl Default for SessionConfig {
         Self {
             scrollback: 10_000,
             size: WindowSize::cells(80, 24),
+            theme: Theme::default(),
         }
     }
 }
@@ -108,6 +110,7 @@ struct State {
     /// Saw `CSI 3 J`; a following `CSI 2 J` is part of the same `clear`.
     clearing: bool,
     cwd: Option<String>,
+    theme: Theme,
 }
 
 /// Headroom above the configured scrollback. Every parser step is at most
@@ -349,6 +352,7 @@ impl TermSession {
             scrollback: config.scrollback,
             clearing: false,
             cwd: None,
+            theme: config.theme,
         }));
         let alive = Arc::new(AtomicBool::new(true));
         let transport = Arc::new(Mutex::new(transport));
@@ -504,8 +508,8 @@ impl Session for TermSession {
 
         let blank = ScreenCell {
             ch: ' ',
-            fg: palette::DEFAULT_FG,
-            bg: palette::DEFAULT_BG,
+            fg: st.theme.foreground,
+            bg: st.theme.background,
             flags: CellFlags::default(),
         };
         let mut cells = vec![blank; cols * rows];
@@ -537,10 +541,14 @@ impl Session for TermSession {
                 {
                     fg_color = Color::Indexed(n as u8 + 8);
                 }
-                let mut fg = palette::resolve(fg_color, colors);
-                let mut bg = palette::resolve(cell.bg, colors);
+                let mut fg = palette::resolve(fg_color, colors, &st.theme);
+                let mut bg = palette::resolve(cell.bg, colors, &st.theme);
                 if f.contains(Flags::DIM) {
-                    fg = palette::resolve(Color::Named(NamedColor::DimForeground), colors);
+                    fg = palette::resolve(
+                        Color::Named(NamedColor::DimForeground),
+                        colors,
+                        &st.theme,
+                    );
                 }
                 if f.contains(Flags::INVERSE) {
                     std::mem::swap(&mut fg, &mut bg);
@@ -584,8 +592,8 @@ impl Session for TermSession {
             rows: rows as u16,
             cells,
             cursor,
-            default_bg: palette::resolve(Color::Named(NamedColor::Background), colors),
-            default_fg: palette::resolve(Color::Named(NamedColor::Foreground), colors),
+            default_bg: palette::resolve(Color::Named(NamedColor::Background), colors, &st.theme),
+            default_fg: palette::resolve(Color::Named(NamedColor::Foreground), colors, &st.theme),
         }
     }
 
@@ -752,6 +760,10 @@ impl Session for TermSession {
     fn search(&self, query: &SearchQuery, limit: usize) -> Result<Vec<SearchMatch>, SearchError> {
         let st = self.state.lock().unwrap();
         crate::search::search(&st.term, st.live_top(), query, limit)
+    }
+
+    fn set_theme(&self, theme: Theme) {
+        self.state.lock().unwrap().theme = theme;
     }
 
     fn is_alive(&self) -> bool {

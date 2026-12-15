@@ -3285,6 +3285,7 @@ dependencies = [
  "dirs",
  "log",
  "serde",
+ "shellscape-core",
  "toml",
 ]
 

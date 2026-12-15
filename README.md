@@ -25,17 +25,42 @@ scripts/bundle-macos.sh --install  # 同时安装到 ~/Applications，可从启�
 
 Linux 额外依赖：一个可用的 Vulkan 或 OpenGL 驱动，以及 X11/Wayland 开发库（多数桌面发行版已自带）。
 
-配置文件：`<系统配置目录>/shellscape/config.toml`，例如
+## 配置
+
+配置文件在 `~/.config/shellscape/config.toml`（Windows 是 `%APPDATA%\shellscape\config.toml`；也可以用环境变量 `SHELLSCAPE_CONFIG` 指定）。保存后立即生效，不用重启：颜色、字体、边距、快捷键马上变；shell 和回滚行数对新开的标签页生效。写错了会在右下角提示，并继续用上一份正确的设置。
 
 ```toml
 scrollback = 20000
+
 [font]
 family = "JetBrains Mono"
 cjk_family = "PingFang SC"   # 可选，不填会自动挑一个已安装的中文字体
 size = 15
+line_height = 1.25
+
+[window]
+padding = 8
+
 [shell]
 program = "/bin/zsh"
+
+[colors]                     # 没写的颜色用默认主题
+foreground = "#d8dbe0"
+background = "#16181d"
+cursor = "#e0e0e0"
+selection = "#4a7ac0"
+[colors.normal]              # black red green yellow blue magenta cyan white
+red = "#cc6666"
+[colors.bright]
+red = "#d54e53"
+
+[keybindings]
+"cmd+shift+t" = "new-tab"           # 加一个
+"cmd+d" = "none"                    # 去掉一个默认快捷键
+"cmd+k" = { send = "\u000c" }       # 发送文字或控制字符给程序
 ```
+
+快捷键写法：修饰键 `cmd`、`ctrl`、`alt`（`option`）、`shift`，加上一个键（`a`–`z`、`0`–`9`、`f1`–`f12`、`up`、`down`、`left`、`right`、`enter`、`tab`、`space`、`esc`、`backspace`、`[`、`]` 等），用 `+` 连起来。可绑定的动作：`copy` `paste` `copy-last-output` `quit` `new-tab` `close` `split-right` `split-down` `focus-left/right/up/down` `prev-tab` `next-tab` `tab-1`…`tab-9` `prompt-up` `prompt-down` `fold-last` `fold-all` `find` `find-next` `find-prev`。
 
 ## 标签页和分屏
 

@@ -1,8 +1,8 @@
 //! The handle a frontend holds for one terminal session.
 
 use crate::{
-    BlockId, CommandBlock, ScreenSnapshot, SearchError, SearchMatch, SearchQuery, TransportError,
-    WindowSize,
+    BlockId, CommandBlock, ScreenSnapshot, SearchError, SearchMatch, SearchQuery, Theme,
+    TransportError, WindowSize,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -112,6 +112,9 @@ pub trait Session: Send {
     /// All matches in the scrollback and screen, oldest first, at most
     /// `limit` (the newest ones are kept when there are more).
     fn search(&self, query: &SearchQuery, limit: usize) -> Result<Vec<SearchMatch>, SearchError>;
+
+    /// Replace the color theme (takes effect on the next snapshot).
+    fn set_theme(&self, theme: Theme);
 
     fn is_alive(&self) -> bool;
 
