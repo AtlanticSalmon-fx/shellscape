@@ -1,0 +1,36 @@
+# Weekly dependency update PRs. CI runs on each one; patch and minor
+# updates are merged automatically once every CI job passes (see the
+# dependabot-automerge job in ci.yml). Major updates wait for a human.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Asia/Shanghai
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: deps
+    groups:
+      # glyphon pins exact wgpu and cosmic-text versions; they must move together.
+      gpu-text:
+        patterns: [wgpu, glyphon, cosmic-text]
+      # everything else: one PR for all patch/minor bumps
+      cargo-minor:
+        update-types: [minor, patch]
+        exclude-patterns: [wgpu, glyphon, cosmic-text]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Asia/Shanghai
+    commit-message:
+      prefix: ci
+    groups:
+      actions:
+        patterns: ["*"]

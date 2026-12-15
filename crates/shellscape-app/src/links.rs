@@ -54,7 +54,7 @@ pub fn resolve(target: &LinkTarget, cwd: Option<&str>, remote: bool) -> Option<O
         LinkTarget::Url(u) => Some(Openable::Url(u.clone())),
         LinkTarget::Path { .. } if remote => None,
         LinkTarget::Path { path, .. } => {
-            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let home = std::env::home_dir();
             existing(path, cwd.map(Path::new), home.as_deref()).map(Openable::File)
         }
     }
@@ -153,16 +153,15 @@ mod tests {
 
     #[test]
     fn remote_panes_only_open_urls() {
+        // An absolute directory that exists on every platform.
+        let dir = std::env::temp_dir();
         let path = LinkTarget::Path {
-            path: "/".into(),
+            path: dir.display().to_string(),
             line: None,
             col: None,
         };
         assert_eq!(resolve(&path, None, true), None);
-        assert_eq!(
-            resolve(&path, None, false),
-            Some(Openable::File("/".into()))
-        );
+        assert_eq!(resolve(&path, None, false), Some(Openable::File(dir)));
         let url = LinkTarget::Url("https://example.com".into());
         assert!(resolve(&url, None, true).is_some());
     }
