@@ -24,7 +24,7 @@ use shellscape_core::{
 };
 use shellscape_plugin::{NullHost, PluginHost};
 use shellscape_pty::{LocalPty, PtyOptions};
-use shellscape_render::{FontOptions, PaneView, Renderer, TabBar};
+use shellscape_render::{FontOptions, Frame, PaneView, Renderer, TabBar};
 use shellscape_term::{SessionConfig, TermSession};
 use shortcuts::Action;
 use winit::application::ApplicationHandler;
@@ -393,8 +393,12 @@ impl Frontend {
                 focused: *id == focus,
             })
             .collect();
-        if let Err(e) = self.renderer.render(&views, tab_bar.as_ref()) {
-            log::error!("render: {e:#}");
+        match self.renderer.render(&views, tab_bar.as_ref()) {
+            // Not drawn: try again now, or when the window shows again
+            // (see the Occluded/Focused events).
+            Ok(Frame::Retry) => self.window.request_redraw(),
+            Ok(Frame::Drawn | Frame::Occluded) => {}
+            Err(e) => log::error!("render: {e:#}"),
         }
         for (id, _, snap, _) in frames {
             if id == focus {
@@ -683,6 +687,9 @@ impl ApplicationHandler<UserEvent> for App {
                 ui.relayout();
             }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            // Coming back into view (or to the front): redraw, since frames
+            // were skipped while hidden and an idle shell won't trigger one.
+            WindowEvent::Occluded(false) | WindowEvent::Focused(true) => ui.window.request_redraw(),
             WindowEvent::Ime(ime) => {
                 match ime {
                     Ime::Preedit(text, caret) => {

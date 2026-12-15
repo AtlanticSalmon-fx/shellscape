@@ -56,6 +56,16 @@ pub struct TabBar<'a> {
     pub active: usize,
 }
 
+/// What happened to a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Frame {
+    Drawn,
+    /// The surface wasn't ready (resized, lost, timed out): draw again.
+    Retry,
+    /// The window is hidden; draw again once it is visible.
+    Occluded,
+}
+
 /// Accent for the active tab.
 const ACCENT: Rgb = Rgb::new(0x7a, 0xa6, 0xda);
 
@@ -524,9 +534,9 @@ impl Renderer {
     }
 
     /// Draw a frame: optional tab bar, then each pane in its rectangle.
-    pub fn render(&mut self, panes: &[PaneView], tab_bar: Option<&TabBar>) -> Result<()> {
+    pub fn render(&mut self, panes: &[PaneView], tab_bar: Option<&TabBar>) -> Result<Frame> {
         let Some(first) = panes.first() else {
-            return Ok(());
+            return Ok(Frame::Drawn);
         };
         let (fg, bg) = (first.snap.default_fg, first.snap.default_bg);
 
@@ -622,11 +632,10 @@ impl Renderer {
             }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
-                return Ok(());
+                return Ok(Frame::Retry);
             }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(());
-            }
+            wgpu::CurrentSurfaceTexture::Timeout => return Ok(Frame::Retry),
+            wgpu::CurrentSurfaceTexture::Occluded => return Ok(Frame::Occluded),
             wgpu::CurrentSurfaceTexture::Validation => anyhow::bail!("surface validation error"),
         };
         let view = frame
@@ -664,7 +673,7 @@ impl Renderer {
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(frame);
         self.atlas.trim();
-        Ok(())
+        Ok(Frame::Drawn)
     }
 
     fn update_rows(&mut self, id: u64, snap: &ScreenSnapshot) {
