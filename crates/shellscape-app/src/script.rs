@@ -44,6 +44,8 @@ pub enum Step {
     PaletteQuery(String),
     /// Run the palette's selected command.
     PaletteRun,
+    /// Open an SSH tab (like the 连接 menu).
+    Ssh(String),
 }
 
 pub fn parse(script: &str) -> Result<Vec<Step>, String> {
@@ -110,6 +112,12 @@ pub fn parse_step(s: &str) -> Result<Step, String> {
         "action" => Step::Action(
             crate::shortcuts::action_by_name(arg.ok_or_else(bad)?.trim()).ok_or_else(bad)?,
         ),
+        "ssh" => Step::Ssh(
+            arg.map(str::trim)
+                .filter(|a| !a.is_empty())
+                .ok_or_else(bad)?
+                .to_owned(),
+        ),
         _ => return Err(bad()),
     })
 }
@@ -149,5 +157,10 @@ mod tests {
             vec![Step::Action(Action::ClearScrollback)]
         );
         assert!(parse("action:explode").is_err());
+        assert_eq!(
+            parse("ssh:me@web:2222").unwrap(),
+            vec![Step::Ssh("me@web:2222".into())]
+        );
+        assert!(parse("ssh:").is_err());
     }
 }

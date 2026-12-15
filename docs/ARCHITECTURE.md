@@ -110,7 +110,7 @@ shell 集成脚本（bash/zsh/fish/pwsh 均有现成实现）会输出 OSC 133 �
 3. 附带 shell 集成脚本，自动注入 OSC 133；界面上画出命令块边界。
 4. 多标签/分屏：`SessionManager` 放进 core，界面只做布局。
 5. 命令面板：数据来自 `PluginHost::commands()` 与内置命令。
-6. ~~`shellscape-ssh` 接入 russh~~（已完成）；~~SFTP 通道为文件管理器打底~~（已完成）；~~exec 通道读 /proc 做资源监控~~（已完成）；`shellscape ssh <主机>` 打开远程标签（主机密钥确认、密码、密钥口令都在终端里问，见 `connect_in_terminal`）；下一步是连接列表、远程文件面板和监控面板（等自研 UI 层）。
+6. ~~`shellscape-ssh` 接入 russh~~（已完成）；~~SFTP 通道为文件管理器打底~~（已完成）；~~exec 通道读 /proc 做资源监控~~（已完成）；`shellscape ssh <主机>` 打开远程标签（主机密钥确认、密码、密钥口令都在终端里问，见 `connect_in_terminal`）；菜单栏"连接"列出 `~/.ssh/config` 的主机，点一下开远程标签，从远程窗格新开的标签/分屏仍连同一台（共用连接）；下一步是远程文件面板和监控面板（等自研 UI 层）。
 7. `shellscape-plugin` 接入 wasmtime（Component Model + WIT），WIT 接口与现有 Rust 类型一一对应。
 8. 自研轻量 UI 层（面板、列表、表格），挂在 render 之上，仍只读 core 数据。
 

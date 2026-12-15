@@ -187,3 +187,25 @@ fn second_pane_reuses_the_connection() {
     assert_eq!(ca, cb);
     assert!(!out_b.contains("Connecting to"), "{out_b:?}");
 }
+
+#[test]
+fn side_channels_share_the_pane_connection() {
+    let Some(srv) = TestServer::start("ia-side") else {
+        return;
+    };
+    let o = srv.options();
+    let mut sh = connect_in_terminal(o.clone(), WindowSize::cells(80, 24));
+    let r = pump(sh.take_reader().unwrap());
+    let mut w = sh.take_writer().unwrap();
+    w.write_all(b"echo ready\n").unwrap();
+    read_until(&r, Some("ready\r\n"));
+    let c = shellscape_ssh::shared_client(&o).expect("pane connection is shared");
+    let fs = c.sftp().expect("sftp on the shared connection");
+    assert!(!fs.home().unwrap().is_empty());
+    w.write_all(b"echo still-alive\n").unwrap();
+    assert!(
+        read_until(&r, Some("still-alive\r\n"))
+            .0
+            .contains("still-alive")
+    );
+}

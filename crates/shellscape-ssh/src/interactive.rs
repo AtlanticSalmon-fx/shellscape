@@ -45,6 +45,12 @@ fn pool_key(o: &ConnectOptions) -> String {
     key
 }
 
+/// The live connection terminal panes to this destination share, if one is
+/// open (for side channels such as SFTP uploads from the UI).
+pub fn shared_client(opts: &ConnectOptions) -> Option<SshClient> {
+    pooled(&pool_key(opts))
+}
+
 fn pooled(key: &str) -> Option<SshClient> {
     let mut pool = pool().lock().unwrap();
     let c = pool.get(key).and_then(WeakSshClient::upgrade);

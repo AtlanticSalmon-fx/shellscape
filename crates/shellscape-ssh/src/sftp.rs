@@ -16,6 +16,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::client::{SshClient, SshError, runtime};
 
 const CHUNK: usize = 256 * 1024;
+/// How long to wait for the SFTP subsystem to come up.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
 impl From<SftpError> for SshError {
     fn from(e: SftpError) -> Self {
@@ -140,7 +142,7 @@ impl SshClient {
     /// Open the SFTP subsystem on this connection.
     pub fn sftp(&self) -> Result<RemoteFs, SshError> {
         let client = self.clone();
-        runtime().block_on(async move {
+        let open = async move {
             let ch = client.handle.channel_open_session().await?;
             ch.request_subsystem(true, "sftp").await?;
             let sftp = SftpSession::new(ch.into_stream()).await?;
@@ -148,6 +150,17 @@ impl SshClient {
                 sftp: Arc::new(sftp),
                 _client: client,
             })
+        };
+        // A server without an sftp subsystem just closes the channel, which
+        // the handshake doesn't always notice; don't wait forever.
+        runtime().block_on(async {
+            tokio::time::timeout(OPEN_TIMEOUT, open)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(SshError::Unsupported(
+                        "the server did not start SFTP (no sftp subsystem?)".into(),
+                    ))
+                })
         })
     }
 }

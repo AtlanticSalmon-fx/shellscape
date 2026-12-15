@@ -11,7 +11,7 @@ use crate::shortcuts::{Action, Keymap};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Entry {
     Item {
-        id: &'static str,
+        id: String,
         label: String,
         /// Shortcut shown next to the label (see [`Keymap::accelerator`]).
         accel: Option<String>,
@@ -25,13 +25,13 @@ pub const CTX_COPY_OUTPUT: &str = "ctx-copy-output";
 pub const CTX_TOGGLE_FOLD: &str = "ctx-toggle-fold";
 pub const CTX_RERUN: &str = "ctx-rerun";
 
-fn item(id: &'static str, label: &str, keys: &Keymap) -> Entry {
+fn item(id: &str, label: &str, keys: &Keymap) -> Entry {
     let accel = match parse_step(id) {
         Ok(Step::Action(a)) => keys.accelerator(a),
         _ => None,
     };
     Entry::Item {
-        id,
+        id: id.to_owned(),
         label: label.to_owned(),
         accel,
         enabled: true,
@@ -45,9 +45,39 @@ fn disabled(mut e: Entry, on: bool) -> Entry {
     e
 }
 
+/// Menu id that opens an SSH tab to a destination.
+pub const SSH_PREFIX: &str = "ssh:";
+
+/// The SSH destination behind a menu id, if it is one.
+pub fn ssh_destination(id: &str) -> Option<&str> {
+    id.strip_prefix(SSH_PREFIX).filter(|d| !d.is_empty())
+}
+
+/// "连接" menu: one item per host alias in `~/.ssh/config`.
+pub fn connections(hosts: &[String]) -> Vec<Entry> {
+    if hosts.is_empty() {
+        return vec![Entry::Item {
+            id: SSH_PREFIX.into(),
+            label: "~/.ssh/config 里还没有主机".into(),
+            accel: None,
+            enabled: false,
+        }];
+    }
+    hosts
+        .iter()
+        .map(|h| Entry::Item {
+            id: format!("{SSH_PREFIX}{h}"),
+            label: h.clone(),
+            accel: None,
+            enabled: true,
+        })
+        .collect()
+}
+
 /// The menu bar (macOS): title and entries of each menu after the app menu.
+/// `hosts` are the SSH aliases for the "连接" menu.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn menubar(keys: &Keymap) -> Vec<(&'static str, Vec<Entry>)> {
+pub fn menubar(keys: &Keymap, hosts: &[String]) -> Vec<(&'static str, Vec<Entry>)> {
     use Entry::Separator;
     vec![
         (
@@ -75,6 +105,7 @@ pub fn menubar(keys: &Keymap) -> Vec<(&'static str, Vec<Entry>)> {
                 item("close", "关闭窗格", keys),
             ],
         ),
+        ("连接", connections(hosts)),
         (
             "显示",
             vec![
@@ -176,22 +207,34 @@ fn keywords(id: &str) -> &'static str {
     }
 }
 
-/// Everything the command palette offers: menu bar commands, then tabs.
-pub fn palette_items(keys: &Keymap, tabs: &[String]) -> Vec<crate::palette::Item> {
+/// Everything the command palette offers: menu bar commands (SSH hosts
+/// from `hosts` included), then tabs.
+pub fn palette_items(
+    keys: &Keymap,
+    tabs: &[String],
+    hosts: &[String],
+) -> Vec<crate::palette::Item> {
     let mut out = Vec::new();
-    for (menu, entries) in menubar(keys) {
+    for (menu, entries) in menubar(keys, hosts) {
         for e in entries {
             if let Entry::Item {
-                id, label, accel, ..
+                id,
+                label,
+                accel,
+                enabled,
             } = e
             {
-                if id == "palette" {
+                if id == "palette" || !enabled {
                     continue;
                 }
+                let words = match ssh_destination(&id) {
+                    Some(host) => format!("ssh connect remote server {host}"),
+                    None => format!("{} {}", id.replace('-', " "), keywords(&id)),
+                };
                 out.push(crate::palette::Item {
-                    id: id.to_owned(),
+                    id,
                     label: format!("{menu}：{label}"),
-                    keywords: format!("{} {}", id.replace('-', " "), keywords(id)),
+                    keywords: words,
                     hint: accel,
                 });
             }
@@ -227,10 +270,13 @@ mod tests {
     #[test]
     fn every_menubar_item_is_an_action_with_its_shortcut() {
         let keys = keys();
-        for (_, entries) in menubar(&keys) {
+        for (_, entries) in menubar(&keys, &["web".into()]) {
             for e in entries {
                 if let Entry::Item { id, accel, .. } = e {
-                    let a = action(id).unwrap_or_else(|| panic!("{id} has no action"));
+                    if ssh_destination(&id).is_some() {
+                        continue;
+                    }
+                    let a = action(&id).unwrap_or_else(|| panic!("{id} has no action"));
                     assert_eq!(accel, keys.accelerator(a), "{id}");
                     assert!(accel.is_some(), "{id} should show a shortcut");
                 }
@@ -240,7 +286,12 @@ mod tests {
 
     #[test]
     fn palette_lists_commands_and_tabs() {
-        let items = palette_items(&keys(), &["~".into(), "vim".into()]);
+        let items = palette_items(&keys(), &["~".into(), "vim".into()], &["web".into()]);
+        let web = items
+            .iter()
+            .find(|i| i.id == "ssh:web")
+            .expect("ssh host in palette");
+        assert!(web.keywords.contains("ssh"));
         assert!(items.iter().all(|i| i.id != "palette"));
         let split = items.iter().find(|i| i.id == "split-right").unwrap();
         assert_eq!(split.label, "Shell：左右分屏");
@@ -249,7 +300,11 @@ mod tests {
         assert_eq!(tab.label, "切换到标签页 2：vim");
         assert_eq!(tab.hint.as_deref(), Some("Cmd+2"));
         for i in &items {
-            assert!(action(&i.id).is_some(), "{} runs nothing", i.id);
+            assert!(
+                action(&i.id).is_some() || ssh_destination(&i.id).is_some(),
+                "{} runs nothing",
+                i.id
+            );
         }
     }
 
@@ -260,7 +315,7 @@ mod tests {
                 .find_map(|e| match e {
                     Entry::Item {
                         id, label, enabled, ..
-                    } if *id == want => Some((label.clone(), *enabled)),
+                    } if id == want => Some((label.clone(), *enabled)),
                     _ => None,
                 })
                 .unwrap()
@@ -283,5 +338,29 @@ mod tests {
             find(&m, CTX_RERUN),
             ("重新运行 “cargo test --workspace”".into(), true)
         );
+    }
+
+    #[test]
+    fn connections_menu_lists_ssh_hosts() {
+        let m = connections(&["web".into(), "db-1".into()]);
+        let ids: Vec<_> = m
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Item { id, enabled, .. } => Some((id.clone(), *enabled)),
+                Entry::Separator => None,
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec![("ssh:web".into(), true), ("ssh:db-1".into(), true)]
+        );
+        assert_eq!(ssh_destination("ssh:db-1"), Some("db-1"));
+        assert_eq!(ssh_destination("ssh:"), None);
+        assert_eq!(ssh_destination("copy"), None);
+        // No hosts: one disabled hint.
+        assert!(matches!(
+            connections(&[]).as_slice(),
+            [Entry::Item { enabled: false, .. }]
+        ));
     }
 }

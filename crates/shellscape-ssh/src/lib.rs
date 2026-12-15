@@ -30,7 +30,7 @@ pub use client::{
     AgentSource, ConnectOptions, ExecOutput, HostKeyPolicy, SshClient, SshError, WeakSshClient,
 };
 pub use config::{HostConfig, SshConfig};
-pub use interactive::connect_in_terminal;
+pub use interactive::{connect_in_terminal, shared_client};
 pub use monitor::{Monitor, MonitorHandle, Snapshot};
 pub use sftp::{EntryKind, Progress, RemoteEntry, RemoteFs};
 pub use shell::SshShell;

@@ -62,7 +62,7 @@ mod native {
                     accel,
                     enabled,
                 } => Built::Item(MenuItem::with_id(
-                    *id,
+                    id.as_str(),
                     label,
                     *enabled,
                     accel.as_deref().and_then(accelerator),
@@ -119,7 +119,7 @@ impl Menus {
             let bar = Menu::new();
             let app = Submenu::new("Shellscape", true);
             let quit = native::build(&[crate::menu_model::Entry::Item {
-                id: "quit",
+                id: "quit".into(),
                 label: "退出 Shellscape".into(),
                 accel: keys.accelerator(crate::shortcuts::Action::Quit),
                 enabled: true,
@@ -143,7 +143,8 @@ impl Menus {
                 quit[0].as_item(),
             ]);
             let _ = bar.append(&app);
-            for (title, entries) in crate::menu_model::menubar(keys) {
+            let hosts = shellscape_ssh::SshConfig::load_user().hosts();
+            for (title, entries) in crate::menu_model::menubar(keys, &hosts) {
                 let sub = native::submenu(title, &entries);
                 if title == "窗口" {
                     let _ = sub.append_items(&[

@@ -18,6 +18,7 @@ mod palette;
 mod script;
 mod search;
 mod shortcuts;
+mod upload;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -53,6 +54,10 @@ enum UserEvent {
     ConfigChanged,
     /// Something timed out (e.g. a notice); redraw.
     Redraw,
+    /// Show a notice (text, is_error) from a background job.
+    Notice(String, bool),
+    /// Type text into a pane, if it still exists.
+    TypeInto(SessionId, String),
     /// A menu item was chosen (id from [`menu_model`]).
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     Menu(String),
@@ -73,15 +78,20 @@ struct Spawner {
     theme: Theme,
     proxy: EventLoopProxy<UserEvent>,
     next_id: u64,
-    /// `shellscape ssh <destination>`: every tab and split connects there.
-    remote: Option<String>,
 }
 
 impl Spawner {
-    fn spawn(&mut self, size: WindowSize, cwd: Option<String>) -> Result<(SessionId, TermSession)> {
+    /// Start a local shell, or an SSH session when `remote` names a
+    /// destination.
+    fn spawn(
+        &mut self,
+        size: WindowSize,
+        cwd: Option<String>,
+        remote: Option<&str>,
+    ) -> Result<(SessionId, TermSession)> {
         let id = SessionId(self.next_id);
         self.next_id += 1;
-        let transport: Box<dyn Transport> = match &self.remote {
+        let transport: Box<dyn Transport> = match remote {
             // Connects in the background; host-key questions and passwords
             // are asked inside the pane.
             Some(dest) => {
@@ -127,6 +137,9 @@ struct Pane {
     view: ScreenSnapshot,
     /// Open find bar, if any.
     search: Option<search::Search>,
+    /// SSH destination this pane is connected to; new tabs and splits
+    /// from it go to the same place.
+    remote: Option<String>,
 }
 
 impl Pane {
@@ -327,8 +340,15 @@ impl Frontend {
             .set_title(if title.is_empty() { APP_NAME } else { &title });
     }
 
-    /// Start a shell in the focused pane's directory, sized like it.
+    /// Start a shell like the focused pane: same directory (local) or the
+    /// same server (SSH), same size.
     fn spawn(&mut self) -> Option<SessionId> {
+        let remote = self.focused().remote.clone();
+        self.spawn_with(remote)
+    }
+
+    /// Start a shell sized like the focused pane; `remote` = SSH destination.
+    fn spawn_with(&mut self, remote: Option<String>) -> Option<SessionId> {
         let (cw, ch) = self.renderer.cell_size();
         let focused = self.focused();
         let size = WindowSize {
@@ -338,7 +358,7 @@ impl Frontend {
             cell_height: ch as u16,
         };
         let cwd = focused.session.cwd();
-        match self.spawner.spawn(size, cwd) {
+        match self.spawner.spawn(size, cwd, remote.as_deref()) {
             Ok((id, session)) => {
                 self.panes.insert(
                     id,
@@ -348,6 +368,7 @@ impl Frontend {
                         rect: Rect::default(),
                         view: ScreenSnapshot::default(),
                         search: None,
+                        remote,
                     },
                 );
                 Some(id)
@@ -499,7 +520,8 @@ impl Frontend {
     }
 
     fn open_palette(&mut self, keys: &Keymap) {
-        let items = menu_model::palette_items(keys, &self.tab_titles());
+        let hosts = shellscape_ssh::SshConfig::load_user().hosts();
+        let items = menu_model::palette_items(keys, &self.tab_titles(), &hosts);
         self.palette = Some(palette::Palette::new(items));
         self.preedit.clear();
         self.window.request_redraw();
@@ -507,7 +529,19 @@ impl Frontend {
 
     /// Type a dropped file's path (shell-quoted) into the focused pane.
     fn drop_file(&self, path: &str) {
-        let session = &self.focused().session;
+        let pane = self.focused();
+        if let Some(dest) = &pane.remote {
+            upload::start(
+                self.workspace.focused(),
+                dest.clone(),
+                pane.session.cwd(),
+                path.into(),
+                self.spawner.proxy.clone(),
+            );
+            self.window.focus_window();
+            return;
+        }
+        let session = &pane.session;
         let _ = session.write(format!("{} ", clipboard::shell_quote(path)).as_bytes());
         self.window.focus_window();
     }
@@ -729,9 +763,8 @@ impl App {
             theme: self.theme,
             proxy: self.proxy.clone(),
             next_id: 0,
-            remote: self.remote.clone(),
         };
-        let (id, session) = spawner.spawn(wsize, None)?;
+        let (id, session) = spawner.spawn(wsize, None, self.remote.as_deref())?;
         let mut panes = HashMap::new();
         panes.insert(
             id,
@@ -741,6 +774,7 @@ impl App {
                 rect: Rect::new(0.0, 0.0, w, h),
                 view: ScreenSnapshot::default(),
                 search: None,
+                remote: self.remote.clone(),
             },
         );
         self.ui = Some(Frontend {
@@ -913,7 +947,9 @@ impl App {
     }
 
     fn menu_item(&mut self, el: &ActiveEventLoop, id: &str) {
-        if id.starts_with("ctx-") {
+        if let Some(dest) = menu_model::ssh_destination(id) {
+            self.open_ssh_tab(dest);
+        } else if id.starts_with("ctx-") {
             if let Some(ui) = &mut self.ui {
                 ui.context_action(id, &mut self.clipboard);
             }
@@ -921,6 +957,16 @@ impl App {
             && !self.run(action)
         {
             el.exit();
+        }
+    }
+
+    /// New tab connected to `dest` (an alias from ~/.ssh/config, or
+    /// `user@host:port`).
+    fn open_ssh_tab(&mut self, dest: &str) {
+        let Some(ui) = &mut self.ui else { return };
+        if let Some(id) = ui.spawn_with(Some(dest.to_owned())) {
+            ui.workspace.add_tab(id);
+            ui.relayout();
         }
     }
 
@@ -955,6 +1001,7 @@ impl App {
                 }
             }
             script::Step::PaletteRun => self.palette_run(el),
+            script::Step::Ssh(dest) => self.open_ssh_tab(&dest),
             script::Step::Wait(_) => {}
             script::Step::Find(text) => {
                 let regex = ui.search_regex;
@@ -1079,6 +1126,15 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Core(e) => e,
             UserEvent::Script(step) => return self.script_step(el, step),
             UserEvent::ConfigChanged => return self.reload_config(),
+            UserEvent::Notice(text, error) => {
+                return self.show_notice(notice::Notice::new(text, error));
+            }
+            UserEvent::TypeInto(id, text) => {
+                if let Some(p) = self.ui.as_ref().and_then(|ui| ui.panes.get(&id)) {
+                    let _ = p.session.write(text.as_bytes());
+                }
+                return;
+            }
             UserEvent::Redraw => {
                 if let Some(ui) = &self.ui {
                     ui.window.request_redraw();
