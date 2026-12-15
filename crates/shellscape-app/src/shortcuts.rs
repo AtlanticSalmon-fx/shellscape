@@ -27,6 +27,8 @@ pub enum Action {
     CycleTab(isize),
     /// Tab by 0-based index.
     SelectTab(usize),
+    /// Show the last recognised command output as a table, or close it.
+    ToggleTable,
     /// Open the find bar (or keep it open).
     Find,
     /// Next match towards older (`true`) or newer output.
@@ -68,6 +70,7 @@ const NAMES: &[(&str, Action)] = &[
     ("tab-8", Action::SelectTab(7)),
     ("tab-9", Action::SelectTab(8)),
     ("find", Action::Find),
+    ("table", Action::ToggleTable),
     ("find-next", Action::FindStep(true)),
     ("find-prev", Action::FindStep(false)),
     ("palette", Action::OpenPalette),
@@ -256,6 +259,7 @@ fn defaults(mac: bool) -> Vec<(String, Action)> {
         (format!("{p}+g"), Action::FindStep(true)),
         (format!("{p}+{x}+g"), Action::FindStep(false)),
         (format!("{p}+t"), Action::NewTab),
+        (format!("{p}+alt+t"), Action::ToggleTable),
         (format!("{p}+w"), Action::ClosePane),
         (format!("{p}+d"), Action::Split(SplitDir::Right)),
         (format!("{p}+{x}+d"), Action::Split(SplitDir::Down)),
@@ -444,6 +448,7 @@ mod tests {
         assert_eq!(a(KeyCode::Equal, CMD), Some(Action::FontSize(1)));
         assert_eq!(a(KeyCode::Minus, CMD), Some(Action::FontSize(-1)));
         assert_eq!(a(KeyCode::Digit0, CMD), Some(Action::FontSize(0)));
+        assert_eq!(a(KeyCode::KeyT, CMD | OPT), Some(Action::ToggleTable));
     }
 
     #[test]
@@ -452,6 +457,7 @@ mod tests {
         let cs = CTRL | SHIFT;
         assert_eq!(a(KeyCode::KeyT, cs), Some(Action::NewTab));
         assert_eq!(a(KeyCode::KeyT, CTRL), None);
+        assert_eq!(a(KeyCode::KeyT, cs | OPT), Some(Action::ToggleTable));
         assert_eq!(a(KeyCode::KeyD, cs), Some(Action::Split(SplitDir::Right)));
         assert_eq!(
             a(KeyCode::KeyD, cs | OPT),

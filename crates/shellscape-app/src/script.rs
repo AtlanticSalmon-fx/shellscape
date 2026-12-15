@@ -46,6 +46,12 @@ pub enum Step {
     PaletteRun,
     /// Open an SSH tab (like the 连接 menu).
     Ssh(String),
+    /// Type into the open table's filter.
+    TableText(String),
+    /// A key in the open table (`down`, `tab`, `enter`, `esc`, …).
+    TableKey(crate::table::TableKey),
+    /// Left click on a cell (`col x row`) of the focused pane.
+    Click(u16, u16),
 }
 
 pub fn parse(script: &str) -> Result<Vec<Step>, String> {
@@ -118,6 +124,15 @@ pub fn parse_step(s: &str) -> Result<Step, String> {
                 .ok_or_else(bad)?
                 .to_owned(),
         ),
+        "table" => Step::Action(Action::ToggleTable),
+        "table-filter" => Step::TableText(arg.ok_or_else(bad)?.to_owned()),
+        "table-key" => Step::TableKey(
+            crate::table::TableKey::parse(arg.ok_or_else(bad)?.trim()).ok_or_else(bad)?,
+        ),
+        "click" => {
+            let (c, r) = arg.and_then(|a| a.trim().split_once('x')).ok_or_else(bad)?;
+            Step::Click(c.parse().map_err(|_| bad())?, r.parse().map_err(|_| bad())?)
+        }
         _ => return Err(bad()),
     })
 }
@@ -162,5 +177,15 @@ mod tests {
             vec![Step::Ssh("me@web:2222".into())]
         );
         assert!(parse("ssh:").is_err());
+        assert_eq!(
+            parse("table; table-filter:vim; table-key:down; click:3x1").unwrap(),
+            vec![
+                Step::Action(Action::ToggleTable),
+                Step::TableText("vim".into()),
+                Step::TableKey(crate::table::TableKey::Down),
+                Step::Click(3, 1),
+            ]
+        );
+        assert!(parse("table-key:fly").is_err());
     }
 }

@@ -24,6 +24,7 @@ pub enum Entry {
 pub const CTX_COPY_OUTPUT: &str = "ctx-copy-output";
 pub const CTX_TOGGLE_FOLD: &str = "ctx-toggle-fold";
 pub const CTX_RERUN: &str = "ctx-rerun";
+pub const CTX_TABLE: &str = "ctx-table";
 
 fn item(id: &str, label: &str, keys: &Keymap) -> Entry {
     let accel = match parse_step(id) {
@@ -120,6 +121,8 @@ pub fn menubar(keys: &Keymap, hosts: &[String]) -> Vec<(&'static str, Vec<Entry>
                 item("action:font-bigger", "放大字体", keys),
                 item("action:font-smaller", "缩小字体", keys),
                 item("action:font-reset", "实际大小", keys),
+                Separator,
+                item("table", "以表格查看上一条命令的输出", keys),
             ],
         ),
         (
@@ -144,6 +147,8 @@ pub struct ContextInfo {
     /// A finished block with output is under the pointer.
     pub block_has_output: bool,
     pub block_folded: bool,
+    /// Its output was recognised as a table.
+    pub block_has_table: bool,
     /// Its command line, if it can be run again.
     pub rerun: Option<String>,
 }
@@ -180,6 +185,9 @@ pub fn context_menu(info: &ContextInfo, keys: &Keymap) -> Vec<Entry> {
         None => disabled(item(CTX_RERUN, "重新运行这条命令", keys), false),
     };
     v.push(rerun);
+    if info.block_has_table {
+        v.push(item(CTX_TABLE, "以表格查看", keys));
+    }
     v.extend([
         Separator,
         item("split-right", "左右分屏", keys),
@@ -203,6 +211,7 @@ fn keywords(id: &str) -> &'static str {
         "palette" => "command search",
         "action:clear" => "clear cls reset scrollback buffer",
         "action:font-bigger" | "action:font-smaller" | "action:font-reset" => "zoom font size",
+        "table" => "table grid sort filter ls ps docker json csv",
         _ => "",
     }
 }
@@ -329,6 +338,7 @@ mod tests {
             has_selection: true,
             block_has_output: true,
             block_folded: true,
+            block_has_table: true,
             rerun: Some("cargo test --workspace".into()),
         };
         let m = context_menu(&info, &keys());
@@ -337,6 +347,13 @@ mod tests {
         assert_eq!(
             find(&m, CTX_RERUN),
             ("重新运行 “cargo test --workspace”".into(), true)
+        );
+        assert_eq!(find(&m, CTX_TABLE), ("以表格查看".into(), true));
+        assert!(
+            !plain
+                .iter()
+                .any(|e| matches!(e, Entry::Item { id, .. } if *id == CTX_TABLE)),
+            "no table item when the output isn't a table"
         );
     }
 

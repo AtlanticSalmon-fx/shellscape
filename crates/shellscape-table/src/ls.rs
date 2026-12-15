@@ -124,9 +124,10 @@ fn parse_entry(line: &str) -> Option<Vec<String>> {
     if mode.starts_with('l')
         && let Some((n, t)) = name.split_once(" -> ")
     {
-        target = t.to_string();
+        target = unquote(t);
         name = n.to_string();
     }
+    let name = unquote(&name);
     let mut cells = vec![String::new(); 9];
     cells[NAME] = name;
     cells[TYPE] = type_of(mode).to_string();
@@ -138,6 +139,95 @@ fn parse_entry(line: &str) -> Option<Vec<String>> {
     cells[LINKS] = tk[1].1.to_string();
     cells[TARGET] = target;
     Some(cells)
+}
+
+/// GNU `ls` quotes names when writing to a terminal
+/// (`QUOTING_STYLE=shell-escape`): `'my dir'`, `'it'\''s'`,
+/// `$'\344\270\255'` (non-UTF-8 locale). Undo that; leave anything that
+/// isn't cleanly quoted as it is.
+pub(crate) fn unquote(name: &str) -> String {
+    if !name.starts_with(['\'', '"', '$']) && !name.contains("'$'") {
+        return name.to_string();
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let b = name.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\'' => {
+                let Some(end) = name[i + 1..].find('\'') else {
+                    return name.to_string();
+                };
+                out.extend_from_slice(&b[i + 1..i + 1 + end]);
+                i += end + 2;
+            }
+            b'"' => {
+                let Some(end) = name[i + 1..].find('"') else {
+                    return name.to_string();
+                };
+                out.extend_from_slice(&b[i + 1..i + 1 + end]);
+                i += end + 2;
+            }
+            b'$' if b.get(i + 1) == Some(&b'\'') => {
+                i += 2;
+                loop {
+                    match b.get(i) {
+                        None => return name.to_string(),
+                        Some(b'\'') => {
+                            i += 1;
+                            break;
+                        }
+                        Some(b'\\') => {
+                            let rest = &b[i + 1..];
+                            let (byte, used) = match rest.first() {
+                                Some(b'n') => (b'\n', 1),
+                                Some(b't') => (b'\t', 1),
+                                Some(b'r') => (b'\r', 1),
+                                Some(b'\\') => (b'\\', 1),
+                                Some(b'\'') => (b'\'', 1),
+                                Some(b'x') => {
+                                    let hex: String =
+                                        rest[1..].iter().take(2).map(|&c| c as char).collect();
+                                    match u8::from_str_radix(&hex, 16) {
+                                        Ok(v) if hex.len() == 2 => (v, 3),
+                                        _ => return name.to_string(),
+                                    }
+                                }
+                                Some(b'0'..=b'7') => {
+                                    let oct: String = rest
+                                        .iter()
+                                        .take(3)
+                                        .take_while(|c| (b'0'..=b'7').contains(c))
+                                        .map(|&c| c as char)
+                                        .collect();
+                                    match u8::from_str_radix(&oct, 8) {
+                                        Ok(v) => (v, oct.len()),
+                                        Err(_) => return name.to_string(),
+                                    }
+                                }
+                                _ => return name.to_string(),
+                            };
+                            out.push(byte);
+                            i += 1 + used;
+                        }
+                        Some(&c) => {
+                            out.push(c);
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            b'\\' if i + 1 < b.len() => {
+                out.push(b[i + 1]);
+                i += 2;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn looks_size(t: &str) -> bool {
@@ -285,7 +375,7 @@ pub(crate) fn parse_names(output: &str) -> Option<Table> {
                 .collect();
             let n = n.trim();
             if !n.is_empty() {
-                names.push(n.to_string());
+                names.push(unquote(n));
             }
         }
     }
@@ -433,6 +523,27 @@ README.md     scripts\n";
         assert_eq!(t.cell(2, 1), "file");
         let t = parse_names("a\nb c\n").unwrap();
         assert_eq!(t.cell(1, 0), "b c");
+    }
+
+    #[test]
+    fn gnu_quoting() {
+        assert_eq!(unquote("'my dir'"), "my dir");
+        assert_eq!(unquote(r"'it'\''s'"), "it's");
+        assert_eq!(
+            unquote(r"''$'\344\270\255\346\226\207'' 文件.md'"),
+            "中文 文件.md"
+        );
+        assert_eq!(unquote(r"$'a\nb'"), "a\nb");
+        assert_eq!(unquote("plain.txt"), "plain.txt");
+        assert_eq!(unquote("'unterminated"), "'unterminated");
+        let out = "-rw-r--r-- 1 jo jo 3 Dec 15 21:55 'my file.txt'\n\
+lrwxrwxrwx 1 jo jo 3 Dec 15 21:55 'a link' -> 'the target'\n";
+        let t = parse_long(out).unwrap();
+        assert_eq!(t.cell(0, NAME), "my file.txt");
+        assert_eq!(t.cell(1, NAME), "a link");
+        assert_eq!(t.cell(1, TARGET), "the target");
+        let t = parse_names("'my dir'   src\n").unwrap();
+        assert_eq!(t.cell(0, 0), "my dir");
     }
 
     #[test]

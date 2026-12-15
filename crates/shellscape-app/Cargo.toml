@@ -18,6 +18,7 @@ shellscape-config.workspace = true
 shellscape-render.workspace = true
 shellscape-plugin.workspace = true
 shellscape-ssh.workspace = true
+shellscape-table.workspace = true
 winit.workspace = true
 pollster.workspace = true
 anyhow.workspace = true

@@ -16,11 +16,32 @@ __shellscape_prompt() {
     printf '\e]133;A\a'
 }
 
+__shellscape_urlencode() {
+    local LC_ALL=C s="$1" out="" c i
+    for (( i = 0; i < ${#s}; i++ )); do
+        c="${s:i:1}"
+        case "$c" in
+            [a-zA-Z0-9._~/-]) out+="$c" ;;
+            *) printf -v c '%%%02X' "'$c"; out+="$c" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
 __shellscape_debug() {
     [[ -n "$__shellscape_in_prompt" || -n "$__shellscape_ran" ]] && return
     [[ -n "$COMP_LINE" ]] && return
     __shellscape_ran=1
-    printf '\e]133;C\a'
+    # The whole command line (for tables, rerun) from history; falls back
+    # to the first simple command when history is off.
+    local cmd
+    cmd=$(HISTTIMEFORMAT= builtin history 1 2>/dev/null)
+    if [[ $cmd =~ ^[[:space:]]*[0-9]+[*]?[[:space:]]+(.*)$ ]]; then
+        cmd=${BASH_REMATCH[1]}
+    else
+        cmd=$BASH_COMMAND
+    fi
+    printf '\e]133;C;cmdline_url=%s\a' "$(__shellscape_urlencode "$cmd")"
 }
 
 PROMPT_COMMAND="__shellscape_prompt${PROMPT_COMMAND:+;$PROMPT_COMMAND};__shellscape_in_prompt="

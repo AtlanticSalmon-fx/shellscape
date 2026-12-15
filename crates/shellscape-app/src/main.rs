@@ -18,6 +18,7 @@ mod palette;
 mod script;
 mod search;
 mod shortcuts;
+mod table;
 mod upload;
 
 use std::collections::HashMap;
@@ -140,6 +141,11 @@ struct Pane {
     /// SSH destination this pane is connected to; new tabs and splits
     /// from it go to the same place.
     remote: Option<String>,
+    /// Finished blocks already checked for tabular output (`None` = not
+    /// a table).
+    tables: HashMap<BlockId, Option<Arc<shellscape_table::Table>>>,
+    /// Open table view, covering the pane.
+    table: Option<table::TableUi>,
 }
 
 impl Pane {
@@ -196,6 +202,124 @@ impl Pane {
         self.search_edited();
     }
 
+    /// Check newly finished blocks for tabular output (once per block).
+    fn scan_tables(&mut self) {
+        for b in self.session.blocks() {
+            if !matches!(b.state, BlockState::Finished { .. }) || self.tables.contains_key(&b.id) {
+                continue;
+            }
+            let found = self
+                .session
+                .block_output(b.id)
+                .and_then(|out| table::detect(&b, &out));
+            if let Some(t) = &found {
+                log::info!(
+                    "block {:?} output is a {:?} table ({} rows)",
+                    b.id,
+                    t.kind,
+                    t.rows.len()
+                );
+            }
+            self.tables.insert(b.id, found);
+        }
+    }
+
+    fn has_table(&self, id: BlockId) -> bool {
+        self.tables.get(&id).is_some_and(Option::is_some)
+    }
+
+    /// Open the table view for a block (or close it if already open).
+    fn toggle_table(&mut self, id: Option<BlockId>) {
+        if self.table.take().is_some() {
+            return;
+        }
+        self.scan_tables();
+        self.search = None;
+        let blocks = self.session.blocks();
+        let id = id.or_else(|| table::last_with_table(&blocks, |id| self.has_table(id)));
+        let Some(id) = id else { return };
+        let (Some(Some(t)), Some(b)) = (self.tables.get(&id), blocks.iter().find(|b| b.id == id))
+        else {
+            return;
+        };
+        self.table = Some(table::TableUi::new(b, t.clone()));
+    }
+
+    /// The shell is waiting at a prompt (safe to type a command).
+    fn at_prompt(&self) -> bool {
+        !self.session.mouse_mode().alt_screen
+            && self
+                .session
+                .blocks()
+                .last()
+                .is_some_and(|b| b.state == BlockState::Prompt)
+    }
+
+    /// Carry out what the table view asked for.
+    fn table_outcome(&mut self, outcome: table::Outcome, clipboard: &mut clipboard::Clipboard) {
+        use shellscape_table::ActionKind;
+        let action = match outcome {
+            table::Outcome::Close => {
+                self.table = None;
+                return;
+            }
+            table::Outcome::Act(a) => a,
+            table::Outcome::Redraw | table::Outcome::Ignored => return,
+        };
+        log::info!("table action: {action:?}");
+        match action.kind {
+            ActionKind::Run(cmd) => {
+                if !self.at_prompt() {
+                    if let Some(t) = &mut self.table {
+                        t.set_flash("命令还在运行，等它结束再试");
+                    }
+                    return;
+                }
+                // Ctrl+U clears anything half-typed at the prompt.
+                self.session.scroll(i32::MIN / 2);
+                let _ = self.session.write(format!("\x15{cmd}\r").as_bytes());
+                self.table = None;
+            }
+            ActionKind::Copy(text) => {
+                clipboard.set_text(&text);
+                if let Some(t) = &mut self.table {
+                    t.set_flash(format!("已复制：{}", text.lines().next().unwrap_or("")));
+                }
+            }
+            ActionKind::Open(name) => {
+                let msg = match self.resolve_path(&name) {
+                    Some(path) => match open_path(&path) {
+                        Ok(()) => format!("已打开：{}", path.display()),
+                        Err(e) => format!("打开失败：{e}"),
+                    },
+                    None => format!("本机找不到 {name}（远程主机上的文件？）"),
+                };
+                if let Some(t) = &mut self.table {
+                    t.set_flash(msg);
+                }
+            }
+        }
+    }
+
+    /// A name from a listing, as a local path: relative to the directory
+    /// `ls` listed (when it listed one) and the shell's directory.
+    fn resolve_path(&self, name: &str) -> Option<std::path::PathBuf> {
+        use std::path::PathBuf;
+        let mut base = self.session.cwd().map(PathBuf::from).unwrap_or_default();
+        if let Some(t) = &self.table {
+            let src = &t.table().source;
+            let dirs: Vec<&String> = src.args.iter().filter(|a| !a.starts_with('-')).collect();
+            if let [dir] = dirs.as_slice() {
+                let dir = expand_home(dir);
+                if dir.is_dir() {
+                    base = base.join(dir);
+                }
+            }
+        }
+        let path = base.join(expand_home(name));
+        path.exists().then_some(path)
+    }
+
     fn toggle_fold(&self, id: BlockId, folded: bool) {
         self.session.set_folded(id, folded);
     }
@@ -232,6 +356,28 @@ impl Pane {
 
 fn dirs_home() -> Option<String> {
     std::env::var("HOME").ok()
+}
+
+fn expand_home(p: &str) -> std::path::PathBuf {
+    match (p.strip_prefix("~/"), dirs_home()) {
+        (Some(rest), Some(home)) => std::path::Path::new(&home).join(rest),
+        _ if p == "~" => dirs_home().unwrap_or_default().into(),
+        _ => p.into(),
+    }
+}
+
+/// Open a file or folder with the system's default app.
+fn open_path(path: &std::path::Path) -> std::io::Result<()> {
+    let mut cmd = if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else if cfg!(windows) {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", ""]);
+        c
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    cmd.arg(path).spawn().map(|_| ())
 }
 
 /// "vim" while `vim notes.md` runs; "~" or "src" at a prompt.
@@ -369,6 +515,8 @@ impl Frontend {
                         view: ScreenSnapshot::default(),
                         search: None,
                         remote,
+                        tables: HashMap::new(),
+                        table: None,
                     },
                 );
                 Some(id)
@@ -420,6 +568,7 @@ impl Frontend {
             has_selection: pane.session.selection_text().is_some(),
             block_has_output: block.is_some_and(|b| b.foldable()),
             block_folded: block.is_some_and(|b| b.folded),
+            block_has_table: block.is_some_and(|b| pane.has_table(b.id)),
             rerun: block
                 .and_then(|b| b.command.clone())
                 .filter(|c| idle && !c.trim().is_empty()),
@@ -443,6 +592,13 @@ impl Frontend {
                 }
             }
             menu_model::CTX_TOGGLE_FOLD => pane.toggle_fold(block.id, !block.folded),
+            menu_model::CTX_TABLE => {
+                let id = block.id;
+                if let Some(pane) = self.panes.get_mut(&target.pane) {
+                    pane.table = None;
+                    pane.toggle_table(Some(id));
+                }
+            }
             menu_model::CTX_RERUN => {
                 if let Some(cmd) = &block.command {
                     pane.session.scroll(i32::MIN / 2);
@@ -573,6 +729,27 @@ impl Frontend {
                     p.session.cwd(),
                     p.label(),
                 );
+                if let Some(t) = &p.table {
+                    let tb = t.table();
+                    let sel = t.selected_row().map(|r| tb.rows[r].cells.join(" | "));
+                    log::info!(
+                        "dump:   table block={:?} kind={:?} columns={:?} rows={}/{} sort={:?} filter={:?} selected={:?} armed={:?}",
+                        t.block.0,
+                        tb.kind,
+                        tb.columns
+                            .iter()
+                            .map(|c| c.name.as_str())
+                            .collect::<Vec<_>>(),
+                        t.visible_rows().len(),
+                        tb.rows.len(),
+                        t.sort(),
+                        t.filter(),
+                        sel,
+                        t.armed().map(|a| &a.kind),
+                    );
+                }
+                let found = p.tables.values().filter(|t| t.is_some()).count();
+                log::info!("dump:   blocks recognised as tables: {found}");
                 if let Some(s) = &p.search {
                     log::info!(
                         "dump:   search query={:?} regex={} matches={} status={:?} focused={:?} top_line={}",
@@ -595,27 +772,33 @@ impl Frontend {
         let focus = self.workspace.focused();
         let mut frames = Vec::new();
         for (id, rect) in self.layout() {
-            let Some(pane) = self.panes.get(&id) else {
+            let Some(pane) = self.panes.get_mut(&id) else {
                 continue;
             };
+            pane.scan_tables();
             let mut snap = pane.session.snapshot();
             // Full-screen programs own the whole screen: no blocks there.
             let decorations = if snap.alt_screen {
                 Vec::new()
+            } else if let Some(t) = &mut pane.table {
+                t.draw(&mut snap);
+                Vec::new()
             } else {
+                let blocks = pane.session.blocks();
                 blocks::label_folds(&mut snap);
-                blocks::decorations(
-                    &pane.session.blocks(),
-                    |l| snap.row_of_line(l),
-                    snap.cursor_line,
-                )
+                table::draw_badges(&mut snap, &blocks, |id| pane.has_table(id));
+                blocks::decorations(&blocks, |l| snap.row_of_line(l), snap.cursor_line)
             };
             if let Some(s) = &pane.search {
                 s.highlight(&mut snap);
                 s.draw_bar(&mut snap);
             }
             // While the palette is open, the IME composes into it.
-            if id == focus && pane.search.is_none() && self.palette.is_none() {
+            if id == focus
+                && pane.search.is_none()
+                && pane.table.is_none()
+                && self.palette.is_none()
+            {
                 ime::overlay(&mut snap, &self.preedit, self.preedit_caret);
             }
             if id == focus
@@ -775,6 +958,8 @@ impl App {
                 view: ScreenSnapshot::default(),
                 search: None,
                 remote: self.remote.clone(),
+                tables: HashMap::new(),
+                table: None,
             },
         );
         self.ui = Some(Frontend {
@@ -801,6 +986,14 @@ impl App {
         let pane = ui.focused();
         match action {
             Action::Paste => pane.paste(&mut self.clipboard),
+            Action::Copy if pane.table.is_some() => {
+                if let Some(text) = pane.table.as_ref().and_then(table::TableUi::copy_text) {
+                    self.clipboard.set_text(&text);
+                }
+            }
+            Action::ToggleTable => {
+                ui.focused_mut().toggle_table(None);
+            }
             Action::Copy => {
                 if let Some(text) = pane.session.selection_text() {
                     self.clipboard.set_text(&text);
@@ -970,6 +1163,57 @@ impl App {
         }
     }
 
+    /// Clicks that the table view (or a block's table badge) takes.
+    /// Returns `true` when the click was used.
+    fn table_click(&mut self, button: mouse::Button, pressed: bool) -> bool {
+        let Some(ui) = &mut self.ui else { return false };
+        let id = ui.workspace.focused();
+        let Some(pane) = ui.panes.get(&id) else {
+            return false;
+        };
+        let (x, y) = self.mouse_pos;
+        if !pane.rect.contains(x as f32, y as f32) {
+            return false;
+        }
+        let (at, _) = ui.pointer_cell(pane, self.mouse_pos);
+        let pane = ui.panes.get_mut(&id).expect("focused pane exists");
+        let left = button == mouse::Button::Left && pressed;
+        if let Some(t) = &mut pane.table {
+            if left {
+                let outcome = t.click(at.col, at.row, pane.view.cols, pane.view.rows);
+                pane.table_outcome(outcome, &mut self.clipboard);
+                ui.window.request_redraw();
+            }
+            return true;
+        }
+        if !left || pane.view.alt_screen {
+            return false;
+        }
+        let blocks = pane.session.blocks();
+        let Some(b) = table::badge_at(&pane.view, &blocks, at.col, at.row, |id| pane.has_table(id))
+        else {
+            return false;
+        };
+        pane.search = None;
+        pane.toggle_table(Some(b));
+        ui.window.request_redraw();
+        true
+    }
+
+    /// A key for the focused pane's table view. Returns `false` when no
+    /// table is open.
+    fn table_key(&mut self, key: table::TableKey) -> bool {
+        let Some(ui) = &mut self.ui else { return false };
+        let pane = ui.focused_mut();
+        let Some(t) = &mut pane.table else {
+            return false;
+        };
+        let outcome = t.key(key);
+        pane.table_outcome(outcome, &mut self.clipboard);
+        ui.window.request_redraw();
+        true
+    }
+
     fn script_step(&mut self, el: &ActiveEventLoop, step: script::Step) {
         let Some(ui) = &mut self.ui else { return };
         match step {
@@ -1015,6 +1259,19 @@ impl App {
             }
             script::Step::FindRegex => ui.search_key(search::KeyOutcome::ToggleRegex),
             script::Step::FindClose => ui.search_key(search::KeyOutcome::Close),
+            script::Step::TableText(text) => {
+                self.table_key(table::TableKey::Text(text));
+            }
+            script::Step::TableKey(key) => {
+                self.table_key(key);
+            }
+            script::Step::Click(col, row) => {
+                let pane = ui.focused();
+                let (x, y) = ui.renderer.cell_origin(pane.rect, col, row);
+                let (cw, ch) = ui.renderer.cell_size();
+                self.mouse_pos = ((x + cw / 2.0) as f64, (y + ch / 2.0) as f64);
+                self.table_click(mouse::Button::Left, true);
+            }
         }
     }
 }
@@ -1193,6 +1450,13 @@ impl ApplicationHandler<UserEvent> for App {
                         ui.preedit = text;
                         ui.preedit_caret = caret.map(|(start, _)| start);
                     }
+                    Ime::Commit(text) if ui.focused().table.is_some() && ui.palette.is_none() => {
+                        ui.preedit.clear();
+                        ui.preedit_caret = None;
+                        if let Some(t) = &mut ui.focused_mut().table {
+                            t.key(table::TableKey::Text(text));
+                        }
+                    }
                     Ime::Commit(text) if ui.focused().search.is_some() => {
                         ui.preedit.clear();
                         ui.preedit_caret = None;
@@ -1255,6 +1519,10 @@ impl ApplicationHandler<UserEvent> for App {
                         ui.window.request_redraw();
                     }
                 }
+                if self.table_click(button, pressed) {
+                    return;
+                }
+                let Some(ui) = &mut self.ui else { return };
                 let pane = ui.focused();
                 let (at, side) = ui.pointer_cell(pane, self.mouse_pos);
                 let mode = pane.session.mouse_mode();
@@ -1402,7 +1670,7 @@ impl ApplicationHandler<UserEvent> for App {
                     _ => None,
                 };
                 if let Some(Bound::Send(text)) = bound {
-                    if ui.focused().search.is_none() {
+                    if ui.focused().search.is_none() && ui.focused().table.is_none() {
                         let session = &ui.focused().session;
                         session.scroll(i32::MIN / 2);
                         let _ = session.write(text.as_bytes());
@@ -1410,7 +1678,14 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 if let Some(Bound::Action(action)) = bound {
-                    // Paste goes into an open find bar.
+                    // Paste goes into an open table filter or find bar.
+                    if action == Action::Paste
+                        && ui.focused().table.is_some()
+                        && let Some(text) = self.clipboard.get_text()
+                    {
+                        self.table_key(table::TableKey::Text(text));
+                        return;
+                    }
                     if action == Action::Paste
                         && let Some(s) = &mut ui.focused_mut().search
                     {
@@ -1422,6 +1697,13 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     if !self.run(action) {
                         el.exit();
+                    }
+                    return;
+                }
+                // An open table takes the keyboard.
+                if ui.focused().table.is_some() {
+                    if let Some(key) = table::TableKey::from_event(&event, self.mods) {
+                        self.table_key(key);
                     }
                     return;
                 }
@@ -1456,6 +1738,11 @@ impl ApplicationHandler<UserEvent> for App {
                 let id = ui
                     .pane_at(self.mouse_pos)
                     .unwrap_or_else(|| ui.workspace.focused());
+                if let Some(t) = ui.panes.get_mut(&id).and_then(|p| p.table.as_mut()) {
+                    t.scroll_by(whole as i32);
+                    ui.window.request_redraw();
+                    return;
+                }
                 let Some(pane) = ui.panes.get(&id) else {
                     return;
                 };

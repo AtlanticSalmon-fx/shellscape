@@ -131,6 +131,23 @@ Shellscape 会自动给 zsh 和 fish 注入 shell 集成，不需要改任何配
 
 折叠后的输出只占一行，滚动时整体跳过；选中跨过折叠行时，复制出来的文字仍包含被折叠的内容。
 
+## 命令输出变表格
+
+`ls -l`、`ps`、`docker ps`、`docker images`、`kubectl get`、`df`、`free`、JSON、CSV 的输出会被自动识别，提示符那一行右侧出现一个淡淡的"⊞ 表格"。点它（或按快捷键打开最近一条）就能把输出当表格用；原始文本一直在，Esc 就回去。
+
+| 操作 | macOS | 其他系统 |
+|---|---|---|
+| 打开 / 关闭最近一条命令的表格 | Cmd+Option+T，或点"⊞ 表格"，或"显示"菜单 | Ctrl+Shift+Alt+T |
+| 以表格查看某条命令 | 右键这条命令 →"以表格查看" | 同左 |
+| 排序（再点反向，第三次恢复原序） | 点表头；或 ←/→ 选列后按 Tab | 同左 |
+| 筛选 | 直接打字：`nginx`、`user:root`、`%cpu>5`、`size>=1G`、`-idle`、`"两个 词"` | 同左 |
+| 选行 | ↑/↓、PageUp/PageDown、Home/End，或点击 | 同左 |
+| 行操作 | 点底栏按钮；Enter 执行第一个 | 同左 |
+| 复制当前单元格 | Cmd+C | Ctrl+Shift+C |
+| 回到原文 | Esc 或点右上角"原文" | 同左 |
+
+行操作按类型给出：进程可以结束 / 强制结束，文件可以打开 / 进入目录，容器可以看日志 / 进入 / 重启 / 停止，镜像可以运行 / 删除，kubectl 资源可以看详情 / 日志，所有表格都能复制。结束、停止、删除这类操作要再按一次确认，确认后命令会在当前 shell 里执行，你能在终端里看到它。
+
 bash 需要手动启用：在 `~/.bashrc` 里加一行 `[[ -n "$SHELLSCAPE_SHELL_DIR" ]] && source "$SHELLSCAPE_SHELL_DIR/shellscape.bash"`。
 
 架构说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
