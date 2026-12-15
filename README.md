@@ -45,6 +45,7 @@ padding = 8
 program = "/bin/zsh"
 
 [colors]                     # 没写的颜色用默认主题
+scheme = "Tokyo Night"       # 可选：先套用内置配色方案（300 多个，如 Dracula、Catppuccin Mocha、Gruvbox Dark、Solarized Dark），下面写的颜色再覆盖它
 foreground = "#d8dbe0"
 background = "#16181d"
 cursor = "#e0e0e0"
@@ -62,7 +63,7 @@ red = "#d54e53"
 
 ### 从其他终端迁移
 
-第一次启动时，如果还没有配置文件，Shellscape 会找你正在用的终端（iTerm2、WezTerm、Alacritty，几个都有时取最近改过配置的那个），把字体、配色、边距、shell、回滚行数和快捷键导入到 `config.toml`，右下角会提示导入了什么；文件开头会注明哪些设置没能导入（比如 WezTerm 的内置配色方案名、Vi 模式快捷键）。一个都没找到时，会写一份所有选项都注释掉的模板。
+第一次启动时，如果还没有配置文件，Shellscape 会找你正在用的终端（iTerm2、WezTerm、Alacritty，几个都有时取最近改过配置的那个），把字体、配色、边距、shell、回滚行数和快捷键导入到 `config.toml`，右下角会提示导入了什么；文件开头会注明哪些设置没能导入（比如 Vi 模式快捷键）；WezTerm 的 `color_scheme` 会换成同名的内置配色方案。一个都没找到时，会写一份所有选项都注释掉的模板。
 
 之后想重新导入：
 

@@ -10,6 +10,7 @@
 //! keeps the last good settings and reports why.
 
 pub mod import;
+pub mod schemes;
 mod watch;
 
 use std::collections::BTreeMap;
@@ -64,6 +65,9 @@ pub struct WindowConfig {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ColorsConfig {
+    /// A built-in scheme to start from (`"Dracula"`, `"Tokyo Night"`, …);
+    /// the colors below override it.
+    pub scheme: Option<String>,
     pub foreground: Option<String>,
     pub background: Option<String>,
     pub cursor: Option<String>,
@@ -164,6 +168,12 @@ impl ColorsConfig {
     /// values are skipped and reported in `warnings`.
     pub fn theme(&self, warnings: &mut Vec<String>) -> Theme {
         let mut t = Theme::default();
+        if let Some(name) = &self.scheme {
+            match crate::schemes::find(name) {
+                Some((_, scheme)) => t = scheme,
+                None => warnings.push(format!("colors.scheme: no built-in scheme \"{name}\"")),
+            }
+        }
         let mut parse = |name: &str, v: &Option<String>| -> Option<Rgb> {
             let s = v.as_ref()?;
             let c = Rgb::parse_hex(s);
@@ -193,6 +203,7 @@ impl ColorsConfig {
     /// The config form of a theme (every color spelled out).
     pub fn from_theme(t: &Theme) -> Self {
         Self {
+            scheme: None,
             foreground: Some(t.foreground.to_hex()),
             background: Some(t.background.to_hex()),
             cursor: t.cursor.map(Rgb::to_hex),
@@ -308,6 +319,26 @@ mod tests {
                 send: "\x1b[A".into()
             }
         );
+    }
+
+    #[test]
+    fn scheme_then_overrides() {
+        let c = Config::parse(
+            r##"
+            [colors]
+            scheme = "Tokyo Night"
+            background = "#000000"
+            "##,
+        )
+        .unwrap();
+        let mut w = Vec::new();
+        let t = c.theme(&mut w);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(t.background, Rgb::new(0, 0, 0));
+        assert_eq!(t.foreground, Rgb::new(0xc0, 0xca, 0xf5));
+        let bad = Config::parse("[colors]\nscheme = \"nope\"").unwrap();
+        bad.theme(&mut w);
+        assert_eq!(w.len(), 1);
     }
 
     #[test]

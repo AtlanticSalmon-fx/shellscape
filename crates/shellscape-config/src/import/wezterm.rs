@@ -468,9 +468,15 @@ pub fn import(src: &str, out: &mut Imported) {
             }
             "color_scheme" => {
                 if let Some(name) = v.str() {
-                    out.skipped.push(format!(
-                        "配色方案 \"{name}\"（WezTerm 内置方案暂不能导入，可在 [colors] 里手动填写）"
-                    ));
+                    match crate::schemes::find(name) {
+                        Some((ours, _)) => {
+                            cfg.colors.scheme = Some(ours.to_owned());
+                            colors = true;
+                        }
+                        None => out.skipped.push(format!(
+                            "配色方案 \"{name}\"（内置方案库里没有同名的，可在 [colors] 里手动填写）"
+                        )),
+                    }
                 }
             }
             "keys" => {
@@ -648,7 +654,8 @@ return config
         assert_eq!(k["cmd+2"], Binding::Action("tab-2".into()));
         // `{` isn't a key we know; LEADER combos don't map.
         assert_eq!(k.len(), 5, "{k:?}");
-        assert!(imp.skipped.iter().any(|s| s.contains("Tokyo Night")));
+        assert_eq!(c.colors.scheme.as_deref(), Some("tokyonight"));
+        assert_eq!(imp.skipped.len(), 1, "{:?}", imp.skipped);
         assert!(
             imp.skipped.iter().any(|s| s.starts_with("2 个快捷键")),
             "{:?}",
