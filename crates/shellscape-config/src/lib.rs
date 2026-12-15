@@ -59,6 +59,8 @@ pub struct WindowConfig {
     pub width: u32,
     pub height: u32,
     pub padding: f32,
+    /// Reopen the last tabs, splits and directories on start.
+    pub restore_session: bool,
 }
 
 /// Colors as `#rrggbb` strings; anything left out keeps the default theme.
@@ -159,6 +161,7 @@ impl Default for WindowConfig {
             width: 960,
             height: 600,
             padding: 8.0,
+            restore_session: true,
         }
     }
 }

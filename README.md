@@ -93,6 +93,14 @@ shellscape --import iterm2      # 或 wezterm、alacritty；原文件备份为 c
 
 新标签页和新窗格会沿用当前窗格的目录（shell 集成通过 OSC 7 上报目录）。有两个以上标签页时，顶部会出现标签栏；没有焦点的窗格，光标显示为空心框。
 
+## 会话恢复
+
+退出时会记下所有标签页、分屏布局、每个窗格的目录和 SSH 连接，以及窗口大小；下次打开时原样恢复（目录里重新启动 shell，SSH 窗格重新连接）。屏幕上的内容不保存。
+- 关掉所有窗格再退出，下次就是一个全新的窗口。
+- 用 `shellscape ssh 主机` 打开的窗口不会覆盖保存的布局。
+- 不想要这个功能：配置里写 `[window]` `restore_session = false`。
+- 保存位置：macOS `~/Library/Application Support/shellscape/session.json`，Linux `~/.local/state/shellscape/session.json`，Windows `%LOCALAPPDATA%\shellscape\session.json`（可用环境变量 `SHELLSCAPE_STATE_DIR` 改）。
+
 ## 链接和文件路径
 
 按住 Cmd（其他系统按 Ctrl），鼠标移到网址或文件路径上，它会加下划线、指针变成手形，点一下就用系统默认程序打开：

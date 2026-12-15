@@ -183,6 +183,93 @@ impl Node {
     }
 }
 
+/// A tab's split tree as plain data, for saving and restoring layouts.
+/// `T` is whatever stands for a pane (a session id, or what's needed to
+/// start one again).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shape<T> {
+    Pane(T),
+    Split {
+        dir: SplitDir,
+        /// Share of the first child, 0..1.
+        ratio: f32,
+        first: Box<Shape<T>>,
+        second: Box<Shape<T>>,
+    },
+}
+
+impl<T> Shape<T> {
+    /// Same tree, each pane replaced by `f(pane)` (in order, left to right).
+    pub fn map<U>(&self, f: &mut impl FnMut(&T) -> U) -> Shape<U> {
+        match self {
+            Shape::Pane(t) => Shape::Pane(f(t)),
+            Shape::Split {
+                dir,
+                ratio,
+                first,
+                second,
+            } => {
+                let first = Box::new(first.map(f));
+                let second = Box::new(second.map(f));
+                Shape::Split {
+                    dir: *dir,
+                    ratio: *ratio,
+                    first,
+                    second,
+                }
+            }
+        }
+    }
+
+    /// The panes, left to right.
+    pub fn panes(&self) -> Vec<&T> {
+        match self {
+            Shape::Pane(t) => vec![t],
+            Shape::Split { first, second, .. } => {
+                let mut v = first.panes();
+                v.extend(second.panes());
+                v
+            }
+        }
+    }
+}
+
+impl Node {
+    fn shape(&self) -> Shape<SessionId> {
+        match self {
+            Node::Leaf(id) => Shape::Pane(*id),
+            Node::Split {
+                dir,
+                ratio,
+                first,
+                second,
+            } => Shape::Split {
+                dir: *dir,
+                ratio: *ratio,
+                first: Box::new(first.shape()),
+                second: Box::new(second.shape()),
+            },
+        }
+    }
+
+    fn from_shape(shape: &Shape<SessionId>) -> Node {
+        match shape {
+            Shape::Pane(id) => Node::Leaf(*id),
+            Shape::Split {
+                dir,
+                ratio,
+                first,
+                second,
+            } => Node::Split {
+                dir: *dir,
+                ratio: ratio.clamp(0.05, 0.95),
+                first: Box::new(Node::from_shape(first)),
+                second: Box::new(Node::from_shape(second)),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tab {
     root: Node,
@@ -206,6 +293,11 @@ impl Tab {
         self.root.leaves(&mut v);
         v
     }
+
+    /// The split tree, for saving.
+    pub fn shape(&self) -> Shape<SessionId> {
+        self.root.shape()
+    }
 }
 
 /// What closing a pane did.
@@ -228,6 +320,30 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    /// Rebuild from saved tabs: each a split tree of started sessions and
+    /// the one to focus (falls back to its first pane). `None` if there
+    /// are no tabs.
+    pub fn from_shapes(
+        tabs: Vec<(Shape<SessionId>, Option<SessionId>)>,
+        active: usize,
+    ) -> Option<Self> {
+        let tabs: Vec<Tab> = tabs
+            .into_iter()
+            .map(|(shape, focus)| {
+                let root = Node::from_shape(&shape);
+                let focus = focus
+                    .filter(|f| root.contains(*f))
+                    .unwrap_or_else(|| root.first_leaf());
+                Tab { root, focus }
+            })
+            .collect();
+        if tabs.is_empty() {
+            return None;
+        }
+        let active = active.min(tabs.len() - 1);
+        Some(Self { tabs, active })
+    }
+
     pub fn new(first: SessionId) -> Self {
         Self {
             tabs: vec![Tab::new(first)],
@@ -388,6 +504,29 @@ fn overlaps_y(a: &Rect, b: &Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shapes_round_trip() {
+        let mut w = Workspace::new(SessionId(1));
+        w.split(SessionId(2), SplitDir::Right);
+        w.split(SessionId(3), SplitDir::Down);
+        w.add_tab(SessionId(4));
+        let shapes: Vec<_> = w
+            .tabs()
+            .iter()
+            .map(|t| (t.shape(), Some(t.focused())))
+            .collect();
+        let back = Workspace::from_shapes(shapes, w.active_index()).unwrap();
+        assert_eq!(back, w);
+        let ids: Vec<_> = w.tabs()[0].shape().panes().into_iter().copied().collect();
+        assert_eq!(ids, vec![SessionId(1), SessionId(2), SessionId(3)]);
+        // Renumbered, as when restoring with new sessions.
+        let renum = w.tabs()[0].shape().map(&mut |id| SessionId(id.0 + 10));
+        let again = Workspace::from_shapes(vec![(renum, None)], 5).unwrap();
+        assert_eq!(again.focused(), SessionId(11));
+        assert_eq!(again.sessions().len(), 3);
+        assert!(Workspace::from_shapes(Vec::new(), 0).is_none());
+    }
 
     const S: fn(u64) -> SessionId = SessionId;
     const AREA: Rect = Rect {

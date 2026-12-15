@@ -3440,6 +3440,8 @@ dependencies = [
  "log",
  "muda",
  "pollster",
+ "serde",
+ "serde_json",
  "shellscape-config",
  "shellscape-core",
  "shellscape-plugin",

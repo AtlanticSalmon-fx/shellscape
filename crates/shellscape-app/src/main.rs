@@ -20,6 +20,7 @@ mod mouse;
 mod notice;
 mod overlay;
 mod palette;
+mod restore;
 mod script;
 mod search;
 mod shortcuts;
@@ -33,8 +34,8 @@ use anyhow::Result;
 use shellscape_config::Config;
 use shellscape_core::{
     BlockId, BlockState, CellSide, Closed, CoreEvent, GridPoint, LinkHit, Rect, RowSource,
-    ScreenSnapshot, SelectionKind, Session, SessionId, SplitDir, Theme, Transport, WindowSize,
-    Workspace,
+    ScreenSnapshot, SelectionKind, Session, SessionId, Shape, SplitDir, Theme, Transport,
+    WindowSize, Workspace,
 };
 use shellscape_plugin::{NullHost, PluginHost};
 use shellscape_pty::{LocalPty, PtyOptions};
@@ -447,6 +448,8 @@ struct Frontend {
     palette: Option<palette::Palette>,
     /// Font size change from Cmd+= / Cmd+- (points), on top of the config.
     font_zoom: f32,
+    /// Every pane was closed (nothing worth restoring next time).
+    empty: bool,
 }
 
 impl Frontend {
@@ -502,6 +505,43 @@ impl Frontend {
         }
         self.update_title();
         self.window.request_redraw();
+    }
+
+    /// The layout to reopen next time.
+    fn saved(&self) -> restore::Saved {
+        let size = self.window.inner_size();
+        let scale = self.window.scale_factor();
+        let window = (
+            (size.width as f64 / scale).round() as u32,
+            (size.height as f64 / scale).round() as u32,
+        );
+        let tabs = self
+            .workspace
+            .tabs()
+            .iter()
+            .map(|tab| {
+                let shape = tab.shape();
+                let focus = shape
+                    .panes()
+                    .iter()
+                    .position(|id| **id == tab.focused())
+                    .unwrap_or(0);
+                let specs = shape.map(&mut |id| {
+                    self.panes
+                        .get(id)
+                        .map(|p| restore::PaneSpec {
+                            cwd: p.session.cwd(),
+                            remote: p.remote.clone(),
+                        })
+                        .unwrap_or_default()
+                });
+                restore::SavedTab {
+                    focus,
+                    layout: restore::Node::from_shape(&specs),
+                }
+            })
+            .collect();
+        restore::Saved::new(Some(window), self.workspace.active_index(), tabs)
     }
 
     fn update_title(&self) {
@@ -594,7 +634,10 @@ impl Frontend {
             pane.session.close();
         }
         match self.workspace.close(id) {
-            Closed::Everything => true,
+            Closed::Everything => {
+                self.empty = true;
+                true
+            }
             Closed::NotFound => false,
             Closed::Pane | Closed::Tab => {
                 self.preedit.clear();
@@ -997,12 +1040,20 @@ struct App {
 
 impl App {
     fn start(&mut self, el: &ActiveEventLoop) -> Result<()> {
+        // `shellscape ssh host` opens just that; otherwise the last layout.
+        let saved = if self.config.window.restore_session && self.remote.is_none() {
+            restore::load()
+        } else {
+            None
+        };
+        let (width, height) = saved
+            .as_ref()
+            .and_then(|s| s.window)
+            .filter(|&(w, h)| w >= 200 && h >= 100)
+            .unwrap_or((self.config.window.width, self.config.window.height));
         let attrs = Window::default_attributes()
             .with_title(APP_NAME)
-            .with_inner_size(LogicalSize::new(
-                self.config.window.width,
-                self.config.window.height,
-            ));
+            .with_inner_size(LogicalSize::new(width, height));
         let window = Arc::new(el.create_window(attrs)?);
         window.set_ime_allowed(true);
         window.set_ime_purpose(ImePurpose::Terminal);
@@ -1042,27 +1093,65 @@ impl App {
             proxy: self.proxy.clone(),
             next_id: 0,
         };
-        let (id, session) = spawner.spawn(wsize, None, self.remote.as_deref())?;
         let mut panes = HashMap::new();
-        panes.insert(
-            id,
-            Pane {
-                session,
-                grid: (cols, rows),
-                rect: Rect::new(0.0, 0.0, w, h),
-                view: ScreenSnapshot::default(),
-                search: None,
-                remote: self.remote.clone(),
-                tables: HashMap::new(),
-                table: None,
-            },
-        );
+        let new_pane = |session: TermSession, remote: Option<String>| Pane {
+            session,
+            grid: (cols, rows),
+            rect: Rect::new(0.0, 0.0, w, h),
+            view: ScreenSnapshot::default(),
+            search: None,
+            remote,
+            tables: HashMap::new(),
+            table: None,
+        };
+        let restored = saved.and_then(|saved| {
+            let mut tabs = Vec::new();
+            for tab in &saved.tabs {
+                let shape = tab.layout.to_shape();
+                let mut ids = Vec::new();
+                let tree = shape.map(&mut |spec: &restore::PaneSpec| {
+                    let started = spawner.spawn(wsize, spec.cwd.clone(), spec.remote.as_deref());
+                    match started {
+                        Ok((id, session)) => {
+                            panes.insert(id, new_pane(session, spec.remote.clone()));
+                            ids.push(Some(id));
+                            Some(id)
+                        }
+                        Err(e) => {
+                            log::warn!("restore: {e:#}");
+                            ids.push(None);
+                            None
+                        }
+                    }
+                });
+                // A pane that failed to start takes its whole tab down
+                // rather than leaving a hole in the tree.
+                let Some(tree) = shape_of(tree) else { continue };
+                let focus = ids.get(tab.focus).copied().flatten();
+                tabs.push((tree, focus));
+            }
+            let n = tabs.len();
+            let ws = Workspace::from_shapes(tabs, saved.active)?;
+            log::info!("restored {n} tab(s), {} pane(s)", panes.len());
+            Some(ws)
+        });
+        let workspace = match restored {
+            Some(ws) => ws,
+            None => {
+                for (_, p) in panes.drain() {
+                    p.session.close();
+                }
+                let (id, session) = spawner.spawn(wsize, None, self.remote.as_deref())?;
+                panes.insert(id, new_pane(session, self.remote.clone()));
+                Workspace::new(id)
+            }
+        };
         self.ui = Some(Frontend {
             window,
             renderer,
             spawner,
             panes,
-            workspace: Workspace::new(id),
+            workspace,
             preedit: String::new(),
             preedit_caret: None,
             search_regex: false,
@@ -1072,7 +1161,11 @@ impl App {
             context: None,
             palette: None,
             font_zoom: 0.0,
+            empty: false,
         });
+        if let Some(ui) = &mut self.ui {
+            ui.relayout();
+        }
         Ok(())
     }
 
@@ -1515,6 +1608,20 @@ fn font_options(config: &Config) -> FontOptions {
 }
 
 impl ApplicationHandler<UserEvent> for App {
+    fn exiting(&mut self, _el: &ActiveEventLoop) {
+        let Some(ui) = &self.ui else { return };
+        // A window opened with `shellscape ssh host` doesn't replace the
+        // saved layout.
+        if self.remote.is_some() {
+            return;
+        }
+        if !self.config.window.restore_session || ui.empty {
+            restore::clear();
+        } else {
+            restore::save(&ui.saved());
+        }
+    }
+
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.ui.is_none() {
             match self.start(el) {
@@ -2032,6 +2139,14 @@ fn main() -> Result<()> {
     };
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+/// A tree whose panes all started, or `None`.
+fn shape_of(tree: Shape<Option<SessionId>>) -> Option<Shape<SessionId>> {
+    if tree.panes().iter().any(|p| p.is_none()) {
+        return None;
+    }
+    Some(tree.map(&mut |p| p.expect("checked above")))
 }
 
 /// `shellscape ssh <dest>` or `shellscape --ssh <dest>`.

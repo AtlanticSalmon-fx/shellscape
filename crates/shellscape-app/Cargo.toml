@@ -26,6 +26,8 @@ log.workspace = true
 env_logger.workspace = true
 unicode-width.workspace = true
 dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 arboard.workspace = true
 
 # Native menu bar and context menus (Linux falls back to none for now).

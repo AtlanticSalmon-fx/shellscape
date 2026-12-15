@@ -19,7 +19,7 @@ pub mod transport;
 
 pub use block::{BlockId, BlockState, CommandBlock};
 pub use event::{CoreEvent, EventSink};
-pub use layout::{Closed, Direction, Rect, SplitDir, Tab, Workspace};
+pub use layout::{Closed, Direction, Rect, Shape, SplitDir, Tab, Workspace};
 pub use links::{LinkHit, LinkTarget, link_at};
 pub use screen::{CellFlags, Cursor, Rgb, RowSource, ScreenCell, ScreenSnapshot};
 pub use search::{LinePoint, SearchError, SearchMatch, SearchQuery};
