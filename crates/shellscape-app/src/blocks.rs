@@ -129,6 +129,7 @@ mod tests {
             end_line: end,
             command: None,
             folded: false,
+            cwd: None,
         }
     }
 

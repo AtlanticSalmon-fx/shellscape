@@ -436,6 +436,7 @@ mod tests {
             end_line: Some(10),
             command: None,
             folded: true,
+            cwd: None,
         };
         assert_eq!(fold_hiding(std::slice::from_ref(&b), 5), Some(BlockId(1)));
         assert_eq!(fold_hiding(std::slice::from_ref(&b), 10), None);

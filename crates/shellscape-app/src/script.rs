@@ -111,6 +111,7 @@ pub fn parse_step(s: &str) -> Result<Step, String> {
         "find-regex" => Step::FindRegex,
         "find-close" => Step::FindClose,
         "palette" => Step::Action(Action::OpenPalette),
+        "history" => Step::Action(Action::History),
         "palette-query" => Step::PaletteQuery(arg.unwrap_or_default().to_owned()),
         "palette-run" => Step::PaletteRun,
         "ctx" => {

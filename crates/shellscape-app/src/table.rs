@@ -875,6 +875,7 @@ mod tests {
             end_line: Some(5),
             command: Some(cmd.into()),
             folded: false,
+            cwd: None,
         }
     }
 

@@ -11,6 +11,7 @@
 mod blocks;
 mod clipboard;
 mod first_run;
+mod history;
 mod ime;
 mod input;
 mod links;
@@ -959,7 +960,7 @@ impl Frontend {
                 palette_query = format!("{}{}", p.query, self.preedit);
                 Some(PaletteView {
                     query: &palette_query,
-                    placeholder: "输入命令名称搜索，例如“分屏”或 split",
+                    placeholder: p.placeholder,
                     rows: &palette_rows,
                     selected,
                 })
@@ -1017,6 +1018,8 @@ struct App {
     /// Theme from `config`, resolved.
     theme: Theme,
     keymap: Keymap,
+    /// Commands from every pane, for the history palette.
+    history: history::History,
     /// Where `config` came from (watched for changes).
     config_path: Option<std::path::PathBuf>,
     _watcher: Option<shellscape_config::Watcher>,
@@ -1276,6 +1279,19 @@ impl App {
                     ui.open_palette(&self.keymap);
                 }
             }
+            Action::History => {
+                if ui.palette.take().is_none() {
+                    let pane = ui.focused();
+                    let items = self
+                        .history
+                        .items(pane.session.cwd().as_deref(), pane.remote.as_deref());
+                    let mut p = palette::Palette::new(items);
+                    p.placeholder = "搜索所有标签页和窗口里运行过的命令（回车填到提示符）";
+                    ui.palette = Some(p);
+                    ui.preedit.clear();
+                    ui.window.request_redraw();
+                }
+            }
             Action::ClearScrollback => {
                 let pane = ui.focused_mut();
                 pane.session.clear_scrollback();
@@ -1336,6 +1352,13 @@ impl App {
         if let Some(item) = p.chosen() {
             log::info!("palette: {}", item.id);
             let id = item.id.clone();
+            if let Some(cmd) = self.history.command(&id) {
+                // Typed at the prompt, not run: the user can still edit it.
+                let pane = ui.focused();
+                pane.session.scroll(i32::MIN / 2);
+                let _ = pane.session.write(cmd.as_bytes());
+                return;
+            }
             self.menu_item(el, &id);
         }
     }
@@ -1679,8 +1702,15 @@ impl ApplicationHandler<UserEvent> for App {
                 ui.update_title();
                 ui.window.request_redraw();
             }
-            CoreEvent::BlockFinished(_, id, code) => {
-                log::info!("command block {id:?} finished with {code:?}")
+            CoreEvent::BlockFinished(sid, id, code) => {
+                log::info!("command block {id:?} finished with {code:?}");
+                if let Some(pane) = ui.panes.get(&sid)
+                    && let Some(b) = pane.session.blocks().into_iter().find(|b| b.id == id)
+                    && let Some(cmd) = b.command.clone()
+                {
+                    let cwd = b.cwd.clone().or_else(|| pane.session.cwd());
+                    self.history.add(&cmd, cwd, pane.remote.clone(), code);
+                }
             }
             CoreEvent::ClipboardStore(_, text) => self.clipboard.set_text(&text),
             CoreEvent::Exited(id, _) if ui.remove(id) => el.exit(),
@@ -2122,6 +2152,7 @@ fn main() -> Result<()> {
         remote: remote_from_args(std::env::args().skip(1)),
         theme,
         keymap,
+        history: history::History::load(),
         config_path,
         _watcher: watcher,
         startup_notice,

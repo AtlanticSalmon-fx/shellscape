@@ -421,6 +421,7 @@ impl State {
                     end_line: None,
                     command: None,
                     folded: false,
+                    cwd: None,
                 };
                 self.blocks.push(b.clone());
                 Some(CoreEvent::BlockStarted(SessionId(0), b))
@@ -439,6 +440,7 @@ impl State {
                 b.state = BlockState::Running;
                 b.output_line = Some(line);
                 b.command = command;
+                b.cwd = self.cwd.clone();
                 Some(CoreEvent::BlockUpdated(SessionId(0), b.clone()))
             }
             Mark::ClearHistory => {

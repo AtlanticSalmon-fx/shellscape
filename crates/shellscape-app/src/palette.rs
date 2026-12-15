@@ -18,6 +18,8 @@ pub const VISIBLE: usize = 10;
 #[derive(Debug, Clone)]
 pub struct Palette {
     pub query: String,
+    /// Shown while the query is empty.
+    pub placeholder: &'static str,
     items: Vec<Item>,
     /// Indices into `items`, best match first.
     matches: Vec<usize>,
@@ -28,6 +30,7 @@ impl Palette {
     pub fn new(items: Vec<Item>) -> Self {
         let mut p = Self {
             query: String::new(),
+            placeholder: "输入命令名称搜索，例如“分屏”或 split",
             matches: Vec::new(),
             items,
             selected: 0,

@@ -131,6 +131,7 @@ pub fn menubar(keys: &Keymap, hosts: &[String]) -> Vec<(&'static str, Vec<Entry>
             "显示",
             vec![
                 item("palette", "命令面板…", keys),
+                item("history", "历史命令…", keys),
                 Separator,
                 item("prev-prompt", "上一个提示符", keys),
                 item("next-prompt", "下一个提示符", keys),

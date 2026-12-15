@@ -30,6 +30,8 @@ pub struct CommandBlock {
     pub end_line: Option<i64>,
     /// Command text, if the shell integration reported it.
     pub command: Option<String>,
+    /// Directory the command started in (from OSC 7), if known.
+    pub cwd: Option<String>,
     /// Output is folded away (only finished blocks with output fold).
     pub folded: bool,
 }

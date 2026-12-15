@@ -36,6 +36,8 @@ pub enum Action {
     /// Next match towards older (`true`) or newer output.
     FindStep(bool),
     OpenPalette,
+    /// Search the shared command history.
+    History,
     /// Clear the scrollback and screen above the cursor line.
     ClearScrollback,
     /// Font size: bigger (1), smaller (-1) or back to the config (0).
@@ -77,6 +79,7 @@ const NAMES: &[(&str, Action)] = &[
     ("find-next", Action::FindStep(true)),
     ("find-prev", Action::FindStep(false)),
     ("palette", Action::OpenPalette),
+    ("history", Action::History),
     ("clear", Action::ClearScrollback),
     ("font-bigger", Action::FontSize(1)),
     ("font-smaller", Action::FontSize(-1)),
@@ -280,6 +283,7 @@ fn defaults(mac: bool) -> Vec<(String, Action)> {
     ];
     if mac {
         v.push(("cmd+p".into(), Action::OpenPalette));
+        v.push(("cmd+r".into(), Action::History));
         v.push(("cmd+shift+p".into(), Action::OpenPalette));
         v.push(("cmd+k".into(), Action::ClearScrollback));
         v.push(("cmd+=".into(), Action::FontSize(1)));
@@ -306,6 +310,7 @@ fn defaults(mac: bool) -> Vec<(String, Action)> {
     }
     if !mac {
         v.push(("ctrl+shift+p".into(), Action::OpenPalette));
+        v.push(("ctrl+shift+r".into(), Action::History));
     }
     for i in 1..=9 {
         v.push((format!("{p}+{i}"), Action::SelectTab(i - 1)));
