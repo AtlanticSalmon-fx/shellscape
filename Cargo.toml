@@ -28,6 +28,8 @@ portable-pty = "0.9"
 wgpu = "30"
 glyphon = "0.12"
 winit = "0.30.13"
+accesskit = "0.25"
+accesskit_winit = { version = "0.34", default-features = false, features = ["rwh_06", "accesskit_unix", "tokio"] }
 pollster = "0.4"
 
 # common

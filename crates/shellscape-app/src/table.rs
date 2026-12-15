@@ -212,6 +212,20 @@ impl TableUi {
         &self.table
     }
 
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// Position of the selected row among the visible (filtered) rows.
+    pub fn selected_index(&self) -> usize {
+        self.selected
+    }
+
+    /// Select the row at `pos` among the visible rows (screen readers).
+    pub fn select_at(&mut self, pos: usize) {
+        self.select(pos.min(isize::MAX as usize) as isize);
+    }
+
     pub fn filter(&self) -> &str {
         self.view.filter()
     }

@@ -26,7 +26,11 @@ enum Kind {
     Scheme,
     /// A global shortcut, or none.
     Hotkey,
+    /// One of fixed values: (TOML string, label).
+    Choice(&'static [(&'static str, &'static str)]),
 }
+
+const FOLLOW: &[(&str, &str)] = &[("auto", "跟随系统"), ("on", "开"), ("off", "关")];
 
 /// Global shortcuts offered for showing the window.
 const HOTKEYS: &[&str] = &["ctrl+`", "alt+space", "ctrl+alt+t", "f12"];
@@ -94,6 +98,12 @@ const SETTINGS: &[Setting] = &[
         keywords: "dropdown quake hotkey top 下拉",
     },
     Setting {
+        key: "accessibility.high_contrast",
+        label: "高对比度配色",
+        kind: Kind::Choice(FOLLOW),
+        keywords: "accessibility high contrast a11y 无障碍 对比度 视力",
+    },
+    Setting {
         key: "scrollback",
         label: "回滚行数",
         kind: Kind::Int(&[1000, 5000, 10_000, 50_000, 100_000]),
@@ -139,9 +149,13 @@ pub fn page(config: &Config) -> Vec<Item> {
             id: format!("{PREFIX}{}", s.key),
             label: s.label.to_owned(),
             keywords: format!("{} {}", s.key, s.keywords),
-            hint: Some(match current(config, s.key) {
-                None if s.kind == Kind::Hotkey => "不使用".to_owned(),
-                v => show(v.as_ref()),
+            hint: Some(match (current(config, s.key), &s.kind) {
+                (None, Kind::Hotkey) => "不使用".to_owned(),
+                (Some(toml::Value::String(v)), Kind::Choice(opts)) => opts
+                    .iter()
+                    .find(|(val, _)| *val == v)
+                    .map_or(v, |(_, label)| (*label).to_owned()),
+                (v, _) => show(v.as_ref()),
             }),
         })
         .collect();
@@ -249,6 +263,19 @@ pub fn options(
                 format!("{}：选一个，或输入数字后回车", s.label),
             )
         }
+        Kind::Choice(opts) => {
+            let items = opts
+                .iter()
+                .map(|(v, label)| {
+                    row(
+                        format!("s:{v}"),
+                        (*label).to_owned(),
+                        now_str.as_deref() == Some(*v),
+                    )
+                })
+                .collect();
+            (items, None, format!("{}：选一个", s.label))
+        }
         Kind::Hotkey => {
             let mut items = vec![row("unset".into(), "不使用".into(), now_str.is_none())];
             items.extend(HOTKEYS.iter().map(|k| {
@@ -307,6 +334,31 @@ mod tests {
         assert_eq!(hint("font.family").as_deref(), Some("默认"));
         assert_eq!(hint("window.restore_session").as_deref(), Some("开"));
         assert!(page.iter().any(|i| i.id == FILE));
+        assert_eq!(
+            hint("accessibility.high_contrast").as_deref(),
+            Some("跟随系统")
+        );
+    }
+
+    #[test]
+    fn high_contrast_choices() {
+        let c = Config::default();
+        assert_eq!(
+            choose("settings:accessibility.high_contrast", &c),
+            Some(Choice::Open("accessibility.high_contrast"))
+        );
+        let (items, free, _) = options("accessibility.high_contrast", &c, &[]);
+        assert!(free.is_none());
+        let labels: Vec<_> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, ["跟随系统", "开", "关"]);
+        assert_eq!(items[0].hint.as_deref(), Some("当前"));
+        assert_eq!(
+            choose(&items[1].id, &c),
+            Some(Choice::Set(
+                "accessibility.high_contrast",
+                Value::Str("on".into())
+            ))
+        );
     }
 
     #[test]

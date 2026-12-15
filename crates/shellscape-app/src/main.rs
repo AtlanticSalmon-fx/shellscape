@@ -8,6 +8,7 @@
 //! side, `shellscape_core::Session`s arranged by a `Workspace` (tabs and
 //! split panes) on the other. All terminal logic lives in the engine crates.
 
+mod a11y;
 mod blocks;
 mod clipboard;
 mod diag;
@@ -29,6 +30,7 @@ mod script;
 mod search;
 mod settings;
 mod shortcuts;
+mod sysprefs;
 mod table;
 mod upload;
 mod welcome;
@@ -77,6 +79,14 @@ enum UserEvent {
     /// A menu item was chosen (id from [`menu_model`]).
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     Menu(String),
+    /// A screen reader asked for the tree or an action.
+    AccessKit(accesskit_winit::Event),
+}
+
+impl From<accesskit_winit::Event> for UserEvent {
+    fn from(e: accesskit_winit::Event) -> Self {
+        UserEvent::AccessKit(e)
+    }
 }
 
 /// The pane and command block a context menu was opened on.
@@ -495,6 +505,10 @@ struct Frontend {
     empty: bool,
     /// Inline history suggestion for a pane: the rest of the command.
     suggestion: Option<(SessionId, String)>,
+    /// Screen reader bridge (`None` only while it is being updated).
+    a11y: Option<accesskit_winit::Adapter>,
+    /// Last thing announced to the screen reader.
+    announcement: String,
 }
 
 impl Frontend {
@@ -1155,6 +1169,86 @@ impl Frontend {
                 pane.view = snap;
             }
         }
+        self.update_a11y();
+    }
+
+    /// Send the screen reader the current tree (only while one is running).
+    fn update_a11y(&mut self) {
+        if let Some(mut adapter) = self.a11y.take() {
+            adapter.update_if_active(|| a11y::build(&self.a11y_model()));
+            self.a11y = Some(adapter);
+        }
+    }
+
+    fn announce(&mut self, text: String) {
+        self.announcement = text;
+        self.update_a11y();
+    }
+
+    /// What is on screen, for [`a11y::build`].
+    fn a11y_model(&self) -> a11y::Model {
+        let cell = self.renderer.cell_size();
+        let focus = self.workspace.focused();
+        let panes = self
+            .layout()
+            .into_iter()
+            .filter_map(|(id, rect)| {
+                let pane = self.panes.get(&id)?;
+                let snap = pane.session.snapshot();
+                let blocks = if snap.alt_screen {
+                    Vec::new()
+                } else {
+                    let all = pane.session.blocks();
+                    let skip = all.len().saturating_sub(50);
+                    all.iter()
+                        .enumerate()
+                        .skip(skip)
+                        .filter(|(_, b)| b.command.is_some() || b.state != BlockState::Prompt)
+                        .map(|(index, b)| a11y::BlockInfo {
+                            index,
+                            label: a11y::block_label(b.command.as_deref(), &b.state),
+                        })
+                        .collect()
+                };
+                let mut label = pane.label();
+                if let Some(remote) = &pane.remote {
+                    label = format!("{label}（{remote}）");
+                }
+                Some(a11y::PaneInfo {
+                    id: id.0,
+                    label,
+                    rect: (rect.x, rect.y, rect.w, rect.h),
+                    cell,
+                    lines: (0..snap.rows).map(|r| snap.row_text(r)).collect(),
+                    cursor: snap
+                        .cursor
+                        .visible
+                        .then_some((snap.cursor.row, snap.cursor.col)),
+                    focused: id == focus,
+                    blocks,
+                    table: pane.table.as_ref().map(a11y::TableInfo::from_ui),
+                })
+            })
+            .collect();
+        let palette = self.palette.as_ref().map(|p| {
+            let (rows, selected) = p.visible();
+            a11y::PaletteInfo {
+                query: format!("{}{}", p.query, self.preedit),
+                placeholder: p.placeholder.to_string(),
+                items: rows
+                    .iter()
+                    .map(|i| (i.label.clone(), i.hint.clone()))
+                    .collect(),
+                selected,
+            }
+        });
+        a11y::Model {
+            tabs: self.tab_titles(),
+            active_tab: self.workspace.active_index(),
+            panes,
+            palette,
+            announcement: self.announcement.clone(),
+        }
     }
 }
 
@@ -1164,6 +1258,8 @@ struct App {
     remote: Option<String>,
     /// Theme from `config`, resolved.
     theme: Theme,
+    /// High-contrast colors are in use (forced, or the system asks).
+    high_contrast: bool,
     keymap: Keymap,
     /// Commands from every pane, for the history palette.
     history: history::History,
@@ -1206,11 +1302,16 @@ impl App {
             .and_then(|s| s.window)
             .filter(|&(w, h)| w >= 200 && h >= 100)
             .unwrap_or((self.config.window.width, self.config.window.height));
+        // Hidden until the screen reader bridge is attached (AccessKit
+        // needs that order).
         let attrs = Window::default_attributes()
             .with_title(APP_NAME)
             .with_window_icon(window_icon())
-            .with_inner_size(LogicalSize::new(width, height));
+            .with_inner_size(LogicalSize::new(width, height))
+            .with_visible(false);
         let window = Arc::new(el.create_window(attrs)?);
+        let a11y = accesskit_winit::Adapter::with_event_loop_proxy(el, &window, self.proxy.clone());
+        window.set_visible(true);
         window.set_ime_allowed(true);
         window.set_ime_purpose(ImePurpose::Terminal);
         let size = window.inner_size();
@@ -1322,6 +1423,8 @@ impl App {
             font_zoom: 0.0,
             empty: false,
             suggestion: None,
+            a11y: Some(a11y),
+            announcement: String::new(),
         });
         if let Some(ui) = &mut self.ui {
             ui.relayout();
@@ -1516,6 +1619,62 @@ impl App {
                 std::thread::sleep(script::STEP_DELAY);
             }
         });
+    }
+
+    /// A screen reader wants the tree, or to act on a node.
+    fn accesskit_event(&mut self, el: &ActiveEventLoop, event: accesskit_winit::WindowEvent) {
+        use a11y::Target;
+        use accesskit::Action as A;
+        let Some(ui) = &mut self.ui else { return };
+        let req = match event {
+            accesskit_winit::WindowEvent::InitialTreeRequested => {
+                log::info!("screen reader attached");
+                return ui.update_a11y();
+            }
+            accesskit_winit::WindowEvent::AccessibilityDeactivated => return,
+            accesskit_winit::WindowEvent::ActionRequested(req) => req,
+        };
+        match (req.action, a11y::target(req.target_node)) {
+            (A::Focus | A::Click, Target::Pane(p)) => ui.workspace.focus(SessionId(p)),
+            (A::Click, Target::Tab(i)) => {
+                ui.workspace.select_tab(i);
+                ui.preedit.clear();
+                ui.relayout();
+            }
+            (A::Click, Target::Block { pane, index }) => {
+                let id = SessionId(pane);
+                if let Some(p) = ui.panes.get(&id)
+                    && let Some(b) = p.session.blocks().get(index).cloned()
+                {
+                    ui.workspace.focus(id);
+                    p.session.scroll_to_line(b.prompt_line);
+                    p.session.select_block_output(b.id);
+                    let name = b.command.unwrap_or_else(|| "命令".into());
+                    ui.announce(format!("已选中 {name} 的输出，可以复制"));
+                }
+            }
+            (A::Click | A::Focus, Target::TableRow { pane, row }) => {
+                if let Some(t) = ui
+                    .panes
+                    .get_mut(&SessionId(pane))
+                    .and_then(|p| p.table.as_mut())
+                    && row > 0
+                {
+                    let first = a11y::TableInfo::from_ui(t).first;
+                    t.select_at(first + row - 1);
+                }
+            }
+            (A::Click, Target::PaletteItem(i)) => {
+                if let Some(p) = &mut ui.palette {
+                    let (_, selected) = p.visible();
+                    p.move_by(i as isize - selected as isize);
+                    self.palette_run(el);
+                    return;
+                }
+            }
+            _ => return,
+        }
+        ui.window.request_redraw();
     }
 
     /// Run the palette's selected command and close it.
@@ -1894,7 +2053,11 @@ impl App {
         let mut problems = Vec::new();
         self.plugins = load_plugins(Some(&path), &mut problems);
         let plugins = self.plugins.clone();
-        self.theme = config.theme_with(&|name| plugin_theme(&plugins, name), &mut problems);
+        self.high_contrast = config
+            .accessibility
+            .high_contrast
+            .resolve(sysprefs::high_contrast);
+        self.theme = resolve_theme(&config, &plugins, self.high_contrast, &mut problems);
         self.keymap = Keymap::new(
             cfg!(target_os = "macos"),
             &config.keybindings,
@@ -1941,6 +2104,28 @@ impl App {
     }
 
     /// Register `[window] hotkey` (or drop it). A message if it failed.
+    /// Switch to or from the high-contrast theme if the system setting
+    /// changed.
+    fn follow_system_contrast(&mut self) {
+        let hc = sysprefs::high_contrast();
+        if hc == self.high_contrast {
+            return;
+        }
+        log::info!("system high contrast: {hc}");
+        self.high_contrast = hc;
+        let mut problems = Vec::new();
+        self.theme = resolve_theme(&self.config, &self.plugins, hc, &mut problems);
+        if let Some(ui) = &mut self.ui {
+            for pane in ui.panes.values() {
+                pane.session.set_theme(self.theme);
+            }
+            ui.renderer
+                .set_colors(self.theme.cursor, self.theme.selection);
+            ui.spawner.theme = self.theme;
+            ui.window.request_redraw();
+        }
+    }
+
     fn apply_hotkey(&mut self) -> Option<String> {
         let spec = self.config.window.hotkey.clone();
         if spec.is_none() && self.hotkey.is_none() {
@@ -2087,6 +2272,7 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
             UserEvent::Menu(id) => return self.menu_item(el, &id),
+            UserEvent::AccessKit(e) => return self.accesskit_event(el, e.window_event),
         };
         let Some(ui) = &mut self.ui else { return };
         match event {
@@ -2111,6 +2297,9 @@ impl ApplicationHandler<UserEvent> for App {
                 {
                     let cwd = b.cwd.clone().or_else(|| pane.session.cwd());
                     self.history.add(&cmd, cwd, pane.remote.clone(), code);
+                    let output = pane.session.block_output(id);
+                    let text = a11y::finished_announcement(&cmd, code, output.as_deref());
+                    ui.announce(text);
                 }
             }
             CoreEvent::ClipboardStore(_, text) => self.clipboard.set_text(&text),
@@ -2122,8 +2311,15 @@ impl ApplicationHandler<UserEvent> for App {
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         if let WindowEvent::Focused(f) = event {
             self.window_focused = f;
+            // The system setting may have changed while we were away.
+            if f && self.config.accessibility.high_contrast == shellscape_config::Follow::Auto {
+                self.follow_system_contrast();
+            }
         }
         let Some(ui) = &mut self.ui else { return };
+        if let Some(adapter) = &mut ui.a11y {
+            adapter.process_event(&ui.window, &event);
+        }
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(size) => {
@@ -2528,6 +2724,21 @@ fn load_plugins(config_path: Option<&std::path::Path>, problems: &mut Vec<String
 }
 
 /// A color scheme contributed by a plugin, by name.
+/// The configured colors, or the high-contrast theme when that is on.
+fn resolve_theme(
+    config: &Config,
+    plugins: &Plugins,
+    high_contrast: bool,
+    problems: &mut Vec<String>,
+) -> Theme {
+    let theme = config.theme_with(&|name| plugin_theme(plugins, name), problems);
+    if high_contrast {
+        Theme::high_contrast()
+    } else {
+        theme
+    }
+}
+
 fn plugin_theme(plugins: &Plugins, name: &str) -> Option<Theme> {
     let t = plugins.theme(name)?;
     let text = std::fs::read_to_string(&t.path)
@@ -2578,7 +2789,14 @@ fn main() -> Result<()> {
         None => (Config::default(), Vec::new()),
     };
     let plugins = load_plugins(config_path.as_deref(), &mut problems);
-    let theme = config.theme_with(&|name| plugin_theme(&plugins, name), &mut problems);
+    let high_contrast = config
+        .accessibility
+        .high_contrast
+        .resolve(sysprefs::high_contrast);
+    let theme = resolve_theme(&config, &plugins, high_contrast, &mut problems);
+    if high_contrast {
+        log::info!("high contrast colors");
+    }
     let keymap = Keymap::new(
         cfg!(target_os = "macos"),
         &config.keybindings,
@@ -2613,6 +2831,7 @@ fn main() -> Result<()> {
         config,
         remote: remote_from_args(std::env::args().skip(1)),
         theme,
+        high_contrast,
         keymap,
         history: history::History::load(),
         hotkey: None,

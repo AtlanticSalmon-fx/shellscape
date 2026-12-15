@@ -33,6 +33,59 @@ pub struct Config {
     /// `"cmd+shift+d" = "split-down"`, `"ctrl+alt+x" = { send = "…" }`, or
     /// `"cmd+k" = "none"` to free a default shortcut.
     pub keybindings: BTreeMap<String, Binding>,
+    pub accessibility: AccessibilityConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccessibilityConfig {
+    /// High-contrast colors: follow the system setting, or always on/off.
+    pub high_contrast: Follow,
+}
+
+/// A setting that follows the operating system unless forced.
+/// Written as `"auto"`, `"on"` or `"off"` (`true`/`false` also work).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Follow {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl Follow {
+    /// Whether it is on, given the system's setting.
+    pub fn resolve(self, system: impl FnOnce() -> bool) -> bool {
+        match self {
+            Follow::Auto => system(),
+            Follow::On => true,
+            Follow::Off => false,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Follow {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Str(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Bool(true) => Ok(Follow::On),
+            Raw::Bool(false) => Ok(Follow::Off),
+            Raw::Str(s) => match s.to_ascii_lowercase().as_str() {
+                "auto" | "system" => Ok(Follow::Auto),
+                "on" | "true" | "yes" => Ok(Follow::On),
+                "off" | "false" | "no" => Ok(Follow::Off),
+                _ => Err(serde::de::Error::custom(format!(
+                    "expected \"auto\", \"on\" or \"off\", got \"{s}\""
+                ))),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -159,6 +212,7 @@ impl Default for Config {
             scrollback: 10_000,
             colors: ColorsConfig::default(),
             keybindings: BTreeMap::new(),
+            accessibility: AccessibilityConfig::default(),
         }
     }
 }
@@ -331,6 +385,24 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn high_contrast_follows_the_system_unless_forced() {
+        let c: Config = toml::from_str("[accessibility]\nhigh_contrast = \"on\"").unwrap();
+        assert_eq!(c.accessibility.high_contrast, Follow::On);
+        let c: Config = toml::from_str("[accessibility]\nhigh_contrast = false").unwrap();
+        assert_eq!(c.accessibility.high_contrast, Follow::Off);
+        let c: Config = toml::from_str("").unwrap();
+        assert!(c.accessibility.high_contrast.resolve(|| true));
+        assert!(!c.accessibility.high_contrast.resolve(|| false));
+        assert!(toml::from_str::<Config>("[accessibility]\nhigh_contrast = \"loud\"").is_err());
+        // Round-trips as a plain string.
+        let mut c = Config::default();
+        c.accessibility.high_contrast = Follow::Off;
+        let text = toml::to_string(&c).unwrap();
+        assert!(text.contains("high_contrast = \"off\""), "{text}");
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), c);
+    }
+
     use super::*;
 
     #[test]

@@ -20,6 +20,8 @@ shellscape-plugin.workspace = true
 shellscape-ssh.workspace = true
 shellscape-table.workspace = true
 winit.workspace = true
+accesskit.workspace = true
+accesskit_winit.workspace = true
 pollster.workspace = true
 anyhow.workspace = true
 log.workspace = true
@@ -35,6 +37,10 @@ global-hotkey.workspace = true
 # Native menu bar and context menus (Linux falls back to none for now).
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 muda.workspace = true
+
+# System high-contrast setting.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
 
 # Clipboard on Wayland sessions too (X11 works without it).
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]

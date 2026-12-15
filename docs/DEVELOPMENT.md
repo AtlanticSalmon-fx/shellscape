@@ -44,8 +44,9 @@ scripts/bundle-macos.sh --install                             # 打成 .app 装�
 2. **在引擎层实现并写测试。** 能不开窗口验证的逻辑都放在 `shellscape-term` / `shellscape-pty` 里，用 `tests/headless.rs` 那样的真实 PTY 测试或单元测试覆盖。
 3. **最后接界面。** `shellscape-app` 只做胶水：把输入翻译成对 `Session` 的调用，把快照交给 render。`main.rs` 只保留事件分发，具体逻辑放到独立模块（参考 `blocks.rs`、`mouse.rs`、`clipboard.rs`）。
 4. **新增配置项** 写进 `shellscape-config` 并给默认值，缺项时程序照常启动；README 的配置示例同步更新。
-5. **用户能看到的变化** 写进 [CHANGELOG.md](../CHANGELOG.md) 的 `Unreleased` 部分，快捷键写进 README 的表格（macOS 和其他系统各一列）。
-6. **跨平台**：快捷键在 macOS 用 Cmd，其他系统用 Ctrl+Shift；路径、换行、shell 默认值不要写死成 Unix 的。
+5. **新的界面元素**（面板、列表、对话框）要在 `shellscape-app/src/a11y.rs` 的模型里加上，读屏软件才能读到；颜色要在高对比度配色下也看得清。
+6. **用户能看到的变化** 写进 [CHANGELOG.md](../CHANGELOG.md) 的 `Unreleased` 部分，快捷键写进 README 的表格（macOS 和其他系统各一列）。
+7. **跨平台**：快捷键在 macOS 用 Cmd，其他系统用 Ctrl+Shift；路径、换行、shell 默认值不要写死成 Unix 的。
 
 ### 测试约定
 
