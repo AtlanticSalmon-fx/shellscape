@@ -12,6 +12,7 @@ mod blocks;
 mod clipboard;
 mod first_run;
 mod history;
+mod hotkey;
 mod ime;
 mod input;
 mod links;
@@ -64,6 +65,8 @@ enum UserEvent {
     ConfigChanged,
     /// Something timed out (e.g. a notice); redraw.
     Redraw,
+    /// The global show/hide shortcut was pressed.
+    Hotkey,
     /// Show a notice (text, is_error) from a background job.
     Notice(String, bool),
     /// Type text into a pane, if it still exists.
@@ -1097,6 +1100,10 @@ struct App {
     keymap: Keymap,
     /// Commands from every pane, for the history palette.
     history: history::History,
+    /// The global show/hide shortcut, once the loop runs.
+    hotkey: Option<hotkey::Hotkey>,
+    /// The window has keyboard focus.
+    window_focused: bool,
     /// Where `config` came from (watched for changes).
     config_path: Option<std::path::PathBuf>,
     _watcher: Option<shellscape_config::Watcher>,
@@ -1246,6 +1253,9 @@ impl App {
         });
         if let Some(ui) = &mut self.ui {
             ui.relayout();
+        }
+        if let Some(msg) = self.apply_hotkey() {
+            self.show_notice(notice::Notice::new(msg, true));
         }
         Ok(())
     }
@@ -1737,11 +1747,31 @@ impl App {
         }
         log::info!("config reloaded");
         self.config = config;
+        if let Some(msg) = self.apply_hotkey() {
+            problems.insert(0, msg);
+        }
         let n = match problems.first() {
             Some(p) => notice::Notice::new(format!("配置已重新加载，但有问题：{p}"), true),
             None => notice::Notice::new("配置已重新加载", false),
         };
         self.show_notice(n);
+    }
+
+    /// Register `[window] hotkey` (or drop it). A message if it failed.
+    fn apply_hotkey(&mut self) -> Option<String> {
+        let spec = self.config.window.hotkey.clone();
+        if spec.is_none() && self.hotkey.is_none() {
+            return None;
+        }
+        let proxy = self.proxy.clone();
+        let hk = self
+            .hotkey
+            .get_or_insert_with(|| hotkey::Hotkey::new(proxy));
+        let msg = hk.set(spec.as_deref());
+        if let Some(m) = &msg {
+            log::warn!("{m}");
+        }
+        msg
     }
 
     fn show_notice(&mut self, n: notice::Notice) {
@@ -1821,6 +1851,18 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 return;
             }
+            UserEvent::Hotkey => {
+                if let Some(ui) = &self.ui {
+                    let shown = hotkey::toggle(
+                        &ui.window,
+                        self.config.window.dropdown,
+                        self.window_focused,
+                        || hide_app(el, &ui.window),
+                    );
+                    log::info!("global hotkey: {}", if shown { "shown" } else { "hidden" });
+                }
+                return;
+            }
             UserEvent::Menu(id) => return self.menu_item(el, &id),
         };
         for action in self.plugins.dispatch(&event) {
@@ -1858,6 +1900,9 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if let WindowEvent::Focused(f) = event {
+            self.window_focused = f;
+        }
         let Some(ui) = &mut self.ui else { return };
         match event {
             WindowEvent::CloseRequested => el.exit(),
@@ -2306,6 +2351,8 @@ fn main() -> Result<()> {
         theme,
         keymap,
         history: history::History::load(),
+        hotkey: None,
+        window_focused: true,
         config_path,
         _watcher: watcher,
         startup_notice,
@@ -2323,6 +2370,22 @@ fn main() -> Result<()> {
     };
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+/// Hide the app so the previously active one comes back (macOS), or just
+/// the window elsewhere.
+fn hide_app(el: &ActiveEventLoop, window: &Window) {
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::ActiveEventLoopExtMacOS;
+        let _ = window;
+        el.hide_application();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = el;
+        window.set_visible(false);
+    }
 }
 
 /// A tree whose panes all started, or `None`.

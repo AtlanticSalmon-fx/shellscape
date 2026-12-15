@@ -74,6 +74,11 @@ pub struct WindowConfig {
     pub padding: f32,
     /// Reopen the last tabs, splits and directories on start.
     pub restore_session: bool,
+    /// System-wide shortcut that shows/hides the window from any app,
+    /// e.g. `"ctrl+`"`. Off when unset.
+    pub hotkey: Option<String>,
+    /// With `hotkey`: drop down from the top of the screen, full width.
+    pub dropdown: bool,
 }
 
 /// Colors as `#rrggbb` strings; anything left out keeps the default theme.
@@ -175,6 +180,8 @@ impl Default for WindowConfig {
             height: 600,
             padding: 8.0,
             restore_session: true,
+            hotkey: None,
+            dropdown: false,
         }
     }
 }

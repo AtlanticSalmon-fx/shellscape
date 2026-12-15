@@ -29,6 +29,7 @@ dirs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 arboard.workspace = true
+global-hotkey.workspace = true
 
 # Native menu bar and context menus (Linux falls back to none for now).
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
