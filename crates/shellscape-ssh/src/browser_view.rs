@@ -41,6 +41,10 @@ pub enum Key {
     ToggleHidden,
     Download,
     Refresh,
+    /// Cancel the running download.
+    Cancel,
+    /// Show the last download in the file manager.
+    Reveal,
     Quit,
 }
 
@@ -78,6 +82,8 @@ pub fn parse_keys(bytes: &[u8]) -> Vec<Key> {
             [b'.', ..] => (Some(Key::ToggleHidden), 1),
             [b'd', ..] => (Some(Key::Download), 1),
             [b'r', ..] => (Some(Key::Refresh), 1),
+            [b'x', ..] => (Some(Key::Cancel), 1),
+            [b'o', ..] => (Some(Key::Reveal), 1),
             [b'q' | b'Q' | 0x03, ..] => (Some(Key::Quit), 1),
             _ => (None, 1),
         };
@@ -214,6 +220,7 @@ impl Browser {
             Key::Download => {
                 return (self.current().map(|e| Job::Download(e.path.clone())), false);
             }
+            Key::Cancel | Key::Reveal => {}
             Key::Quit => return (None, true),
         }
         // Moving clears a preview of another file.
@@ -312,7 +319,8 @@ impl Browser {
             out.push_str("\x1b[0m\x1b[K\r\n");
         }
         let foot = if self.status.is_empty() {
-            " ↑↓ 选择 · Enter 打开 · ← 上一级 · d 下载 · . 隐藏文件 · r 刷新 · q 关闭".to_string()
+            " ↑↓ 选择 · Enter 打开 · ← 上一级 · d 下载 · x 取消 · o 显示下载 · . 隐藏文件 · r 刷新 · q 关闭"
+                .to_string()
         } else {
             format!(" {}", self.status)
         };
@@ -424,6 +432,7 @@ enum Msg {
     Listed(String, Result<Vec<RemoteEntry>, String>),
     Previewed(String, Result<Vec<u8>, String>),
     Status(String),
+    Downloaded(PathBuf, String),
 }
 
 /// See the module docs.
@@ -451,7 +460,9 @@ impl FileBrowserPane {
 
         // I/O worker: one SFTP session, jobs in order.
         let back = tx.clone();
-        std::thread::spawn(move || io_worker(client, start, downloads, job_rx, back));
+        let current: Arc<Mutex<Option<u64>>> = Arc::default();
+        let current_w = current.clone();
+        std::thread::spawn(move || io_worker(client, start, downloads, job_rx, back, current_w));
 
         let exit_w = exit.clone();
         let title = host.clone();
@@ -465,12 +476,30 @@ impl FileBrowserPane {
             let _ =
                 out_tx.send(format!("\x1b[?1049h\x1b[?25l\x1b]0;{title} 文件\x07").into_bytes());
             let _ = out_tx.send(b.render(size).into_bytes());
+            let mut last_download: Option<PathBuf> = None;
             while let Ok(msg) = rx.recv() {
                 match msg {
                     Msg::Keys(bytes) => {
                         let page = size.rows.saturating_sub(3) as usize;
                         let mut quit = false;
                         for k in parse_keys(&bytes) {
+                            if k == Key::Reveal {
+                                b.status = match &last_download {
+                                    Some(p) => match reveal(p) {
+                                        Ok(()) => format!("已在文件管理器中显示 {}", p.display()),
+                                        Err(e) => format!("打不开文件管理器：{e}"),
+                                    },
+                                    None => "还没有下载过文件".into(),
+                                };
+                            }
+                            if k == Key::Cancel {
+                                let running = *current.lock().unwrap();
+                                if let Some(id) = running
+                                    && crate::transfers::cancel(id)
+                                {
+                                    b.status = "正在取消下载…".into();
+                                }
+                            }
                             let (job, q) = b.key(k, page);
                             quit |= q;
                             if let Some(j) = job {
@@ -491,6 +520,10 @@ impl FileBrowserPane {
                         Err(e) => b.status = format!("预览失败：{e}"),
                     },
                     Msg::Status(s) => b.status = s,
+                    Msg::Downloaded(path, s) => {
+                        last_download = Some(path);
+                        b.status = s;
+                    }
                 }
                 if out_tx.send(b.render(size).into_bytes()).is_err() {
                     break;
@@ -513,12 +546,37 @@ impl FileBrowserPane {
     }
 }
 
+/// Select `path` in the system file manager (Finder, Explorer), or open
+/// its folder where selecting is not supported.
+fn reveal(path: &std::path::Path) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    let mut cmd = if cfg!(target_os = "macos") {
+        let mut c = Command::new("open");
+        c.arg("-R").arg(path);
+        c
+    } else if cfg!(windows) {
+        let mut c = Command::new("explorer");
+        c.arg(format!("/select,{}", path.display()));
+        c
+    } else {
+        let mut c = Command::new("xdg-open");
+        c.arg(path.parent().unwrap_or(path));
+        c
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(drop)
+}
+
 fn io_worker(
     client: SshClient,
     start: Option<String>,
     downloads: PathBuf,
     jobs: mpsc::Receiver<Job>,
     back: mpsc::Sender<Msg>,
+    current: Arc<Mutex<Option<u64>>>,
 ) {
     let fs: RemoteFs = match client.sftp() {
         Ok(fs) => fs,
@@ -557,27 +615,39 @@ fn io_worker(
                 let name = crate::sftp::remote_name(&path).to_string();
                 let _ = std::fs::create_dir_all(&downloads);
                 let target = unique_local_path(&downloads, &name);
+                let transfer =
+                    crate::transfers::begin(format!("下载 {name} ← {}", client.host().alias));
+                *current.lock().unwrap() = Some(transfer.id());
                 let mut last = Instant::now();
                 let back_p = back.clone();
                 let r = fs.download(&path, &target, &mut |p| {
-                    if last.elapsed() >= Duration::from_millis(300) {
+                    let go_on = transfer.update(p.done, p.total);
+                    if go_on && last.elapsed() >= Duration::from_millis(300) {
                         last = Instant::now();
-                        let pct = p.total.filter(|t| *t > 0).map_or(100, |t| p.done * 100 / t);
-                        let _ = back_p.send(Msg::Status(format!("正在下载 {name}：{pct}%")));
+                        let _ = back_p.send(Msg::Status(format!(
+                            "下载 {name}（x 取消）：{}",
+                            transfer.progress_text(p.total)
+                        )));
                     }
-                    true
+                    go_on
                 });
-                Msg::Status(match r {
-                    Ok(n) => format!(
-                        "已下载 {}（{}）到 {}",
-                        target
-                            .file_name()
-                            .map_or(name.clone(), |f| f.to_string_lossy().into_owned()),
-                        human_bytes(n as f64),
-                        downloads.display()
+                *current.lock().unwrap() = None;
+                drop(transfer);
+                match r {
+                    Ok(n) => Msg::Downloaded(
+                        target.clone(),
+                        format!(
+                            "已下载 {}（{}，o 显示）到 {}",
+                            target
+                                .file_name()
+                                .map_or(name.clone(), |f| f.to_string_lossy().into_owned()),
+                            human_bytes(n as f64),
+                            downloads.display()
+                        ),
                     ),
-                    Err(e) => format!("下载 {name} 失败：{e}"),
-                })
+                    Err(SshError::Cancelled) => Msg::Status(format!("已取消下载 {name}")),
+                    Err(e) => Msg::Status(format!("下载 {name} 失败：{e}")),
+                }
             }
         };
         if back.send(msg).is_err() {

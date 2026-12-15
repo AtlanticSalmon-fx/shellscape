@@ -27,6 +27,7 @@ pub mod monitor;
 pub mod monitor_view;
 pub mod sftp;
 pub mod shell;
+pub mod transfers;
 
 pub use browser_view::FileBrowserPane;
 pub use client::{

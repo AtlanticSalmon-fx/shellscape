@@ -62,6 +62,18 @@ pub const REMOTE_MONITOR: &str = "remote-monitor";
 /// Opens the file browser for the focused pane's server.
 pub const REMOTE_FILES: &str = "remote-files";
 
+/// Cancels every running upload and download.
+pub const CANCEL_TRANSFERS: &str = "cancel-transfers";
+
+/// Menu ids handled by the remote features rather than by a keymap action.
+#[cfg(test)]
+pub fn is_remote_command(id: &str) -> bool {
+    ssh_destination(id).is_some()
+        || id == REMOTE_MONITOR
+        || id == REMOTE_FILES
+        || id == CANCEL_TRANSFERS
+}
+
 /// "连接" menu: the monitor for the current server, then one item per host
 /// alias in `~/.ssh/config`.
 pub fn connections(hosts: &[String]) -> Vec<Entry> {
@@ -75,6 +87,12 @@ pub fn connections(hosts: &[String]) -> Vec<Entry> {
         Entry::Item {
             id: REMOTE_FILES.into(),
             label: "浏览当前服务器的文件".into(),
+            accel: None,
+            enabled: true,
+        },
+        Entry::Item {
+            id: CANCEL_TRANSFERS.into(),
+            label: "取消所有传输".into(),
             accel: None,
             enabled: true,
         },
@@ -289,6 +307,9 @@ pub fn palette_items(
                     None if id == REMOTE_FILES => {
                         "files browse sftp download preview finder server ssh".into()
                     }
+                    None if id == CANCEL_TRANSFERS => {
+                        "cancel stop upload download transfer sftp 取消 传输 上传 下载".into()
+                    }
                     None => format!("{} {}", id.replace('-', " "), keywords(&id)),
                 };
                 out.push(crate::palette::Item {
@@ -339,8 +360,7 @@ mod tests {
         for (_, entries) in menubar(&keys, &["web".into()]) {
             for e in entries {
                 if let Entry::Item { id, accel, .. } = e {
-                    if ssh_destination(&id).is_some() || id == REMOTE_MONITOR || id == REMOTE_FILES
-                    {
+                    if is_remote_command(&id) {
                         continue;
                     }
                     let a = action(&id).unwrap_or_else(|| panic!("{id} has no action"));
@@ -372,10 +392,7 @@ mod tests {
         assert_eq!(tab.hint.as_deref(), Some("Cmd+2"));
         for i in &items {
             assert!(
-                action(&i.id).is_some()
-                    || ssh_destination(&i.id).is_some()
-                    || i.id == REMOTE_MONITOR
-                    || i.id == REMOTE_FILES,
+                action(&i.id).is_some() || is_remote_command(&i.id),
                 "{} runs nothing",
                 i.id
             );
@@ -448,6 +465,7 @@ mod tests {
             vec![
                 (REMOTE_MONITOR.into(), true),
                 (REMOTE_FILES.into(), true),
+                (CANCEL_TRANSFERS.into(), true),
                 ("ssh:web".into(), true),
                 ("ssh:db-1".into(), true)
             ]

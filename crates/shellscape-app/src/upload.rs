@@ -25,13 +25,6 @@ pub fn target_dir(pane_cwd: Option<&str>, home: impl FnOnce() -> Option<String>)
         .or_else(home)
 }
 
-pub fn percent(done: u64, total: Option<u64>) -> u64 {
-    match total {
-        Some(t) if t > 0 => (done.saturating_mul(100) / t).min(100),
-        _ => 100,
-    }
-}
-
 /// Upload `local` to the server of `pane` in the background.
 pub fn start(
     pane: SessionId,
@@ -67,16 +60,21 @@ pub fn start(
                 target_dir(pane_cwd.as_deref(), || fs.home().ok()).unwrap_or_else(|| ".".into());
             let remote = sftp::remote_join(&dir, &name);
             say(format!("正在上传 {name} → {dest}:{dir}"), false);
+            let transfer = shellscape_ssh::transfers::begin(format!("上传 {name} → {dest}"));
             let mut last = Instant::now();
             fs.upload(&local, &remote, &mut |p| {
-                if last.elapsed() >= PROGRESS_EVERY {
+                let go_on = transfer.update(p.done, p.total);
+                if go_on && last.elapsed() >= PROGRESS_EVERY {
                     last = Instant::now();
                     say(
-                        format!("正在上传 {name}：{}%", percent(p.done, p.total)),
+                        format!(
+                            "正在上传 {name}：{}　（命令面板「取消传输」可停止）",
+                            transfer.progress_text(p.total)
+                        ),
                         false,
                     );
                 }
-                true
+                go_on
             })?;
             Ok::<_, shellscape_ssh::SshError>(remote)
         })();
@@ -88,6 +86,7 @@ pub fn start(
                     format!("{} ", shell_quote(&remote)),
                 ));
             }
+            Err(shellscape_ssh::SshError::Cancelled) => say(format!("已取消上传 {name}"), false),
             Err(e) => say(format!("上传 {name} 失败：{e}"), true),
         }
     });
@@ -104,13 +103,5 @@ mod tests {
         assert_eq!(target_dir(None, home), Some("/home/me".into()));
         // Not an absolute remote path (e.g. unknown): fall back to home.
         assert_eq!(target_dir(Some(""), home), Some("/home/me".into()));
-    }
-
-    #[test]
-    fn progress_percent() {
-        assert_eq!(percent(50, Some(200)), 25);
-        assert_eq!(percent(0, Some(0)), 100);
-        assert_eq!(percent(10, None), 100);
-        assert_eq!(percent(300, Some(200)), 100);
     }
 }

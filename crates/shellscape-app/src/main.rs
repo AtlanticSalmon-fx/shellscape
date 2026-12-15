@@ -1672,6 +1672,14 @@ impl App {
             self.open_ssh_tab(dest);
         } else if id.starts_with(shellscape_plugin::COMMAND_PREFIX) {
             self.run_plugin_command(id);
+        } else if id == menu_model::CANCEL_TRANSFERS {
+            let n = shellscape_ssh::transfers::cancel_all();
+            let text = if n == 0 {
+                "没有进行中的传输".to_string()
+            } else {
+                format!("已取消 {n} 个传输")
+            };
+            self.show_notice(notice::Notice::new(text, false));
         } else if id == menu_model::REMOTE_MONITOR || id == menu_model::REMOTE_FILES {
             let open = if id == menu_model::REMOTE_MONITOR {
                 Frontend::open_monitor
