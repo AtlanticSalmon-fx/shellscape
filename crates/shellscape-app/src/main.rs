@@ -26,6 +26,7 @@ mod remote_open;
 mod restore;
 mod script;
 mod search;
+mod settings;
 mod shortcuts;
 mod table;
 mod upload;
@@ -897,10 +898,35 @@ impl Frontend {
         self.window.request_redraw();
     }
 
+    /// The settings page, with `select`'s row selected.
+    fn open_settings(&mut self, config: &Config, select: Option<&str>) {
+        let mut p = palette::Palette::new(settings::page(config));
+        p.placeholder = settings::PLACEHOLDER.into();
+        if let Some(key) = select {
+            p.select_id(&format!("{}{key}", settings::PREFIX));
+        }
+        self.palette = Some(p);
+        self.preedit.clear();
+        self.window.request_redraw();
+    }
+
+    /// The choices for one setting.
+    fn open_setting(&mut self, key: &str, config: &Config) {
+        let fonts = self.renderer.font_families();
+        let (items, free, placeholder) = settings::options(key, config, &fonts);
+        let mut p = palette::Palette::new(items);
+        p.placeholder = placeholder.into();
+        p.free_input = free;
+        p.select_where(|i| i.hint.is_some());
+        self.palette = Some(p);
+        self.preedit.clear();
+        self.window.request_redraw();
+    }
+
     /// The first-launch tour (see `welcome`).
     fn open_welcome(&mut self, keys: &Keymap) {
         let mut p = palette::Palette::new(welcome::items(keys));
-        p.placeholder = welcome::PLACEHOLDER;
+        p.placeholder = welcome::PLACEHOLDER.into();
         self.palette = Some(p);
         self.preedit.clear();
         self.window.request_redraw();
@@ -1067,7 +1093,7 @@ impl Frontend {
                 palette_query = format!("{}{}", p.query, self.preedit);
                 Some(PaletteView {
                     query: &palette_query,
-                    placeholder: p.placeholder,
+                    placeholder: &p.placeholder,
                     rows: &palette_rows,
                     selected,
                 })
@@ -1409,10 +1435,15 @@ impl App {
                         .history
                         .items(pane.session.cwd().as_deref(), pane.remote.as_deref());
                     let mut p = palette::Palette::new(items);
-                    p.placeholder = "搜索所有标签页和窗口里运行过的命令（回车填到提示符）";
+                    p.placeholder = "搜索所有标签页和窗口里运行过的命令（回车填到提示符）".into();
                     ui.palette = Some(p);
                     ui.preedit.clear();
                     ui.window.request_redraw();
+                }
+            }
+            Action::Settings => {
+                if ui.palette.take().is_none() {
+                    ui.open_settings(&self.config, None);
                 }
             }
             Action::Welcome => {
@@ -1477,9 +1508,12 @@ impl App {
         let Some(ui) = &mut self.ui else { return };
         let Some(p) = ui.palette.take() else { return };
         ui.window.request_redraw();
-        if let Some(item) = p.chosen() {
-            log::info!("palette: {}", item.id);
-            let id = item.id.clone();
+        if let Some(id) = p.chosen_id() {
+            log::info!("palette: {id}");
+            if let Some(choice) = settings::choose(&id, &self.config) {
+                self.settings_choice(choice);
+                return;
+            }
             if let Some(cmd) = self.history.command(&id) {
                 // Typed at the prompt, not run: the user can still edit it.
                 let pane = ui.focused();
@@ -1558,6 +1592,42 @@ impl App {
         pane.session.scroll(i32::MIN / 2);
         let _ = pane.session.write(rest.as_bytes());
         true
+    }
+
+    fn settings_choice(&mut self, choice: settings::Choice) {
+        use settings::Choice;
+        let Some(ui) = &mut self.ui else { return };
+        match choice {
+            Choice::Open(key) => ui.open_setting(key, &self.config),
+            Choice::OpenFile => match &self.config_path {
+                Some(path) => {
+                    if !path.exists()
+                        && let Err(e) = std::fs::write(path, "")
+                    {
+                        log::warn!("{}: {e}", path.display());
+                    }
+                    links::open(&links::Openable::File(path.clone()));
+                }
+                None => self.show_notice(notice::Notice::new("找不到配置目录", true)),
+            },
+            Choice::Invalid(msg) => self.show_notice(notice::Notice::new(msg, true)),
+            Choice::Set(key, value) => {
+                let Some(path) = self.config_path.clone() else {
+                    self.show_notice(notice::Notice::new("找不到配置目录", true));
+                    return;
+                };
+                log::info!("settings: {key} = {value:?}");
+                if let Err(e) = shellscape_config::edit::set(&path, key, &value) {
+                    self.show_notice(notice::Notice::new(format!("没有保存：{e}"), true));
+                    return;
+                }
+                // Apply now rather than waiting for the file watcher.
+                self.reload_config();
+                if let Some(ui) = &mut self.ui {
+                    ui.open_settings(&self.config, Some(key));
+                }
+            }
+        }
     }
 
     /// Track the link under the pointer while the link modifier is held:

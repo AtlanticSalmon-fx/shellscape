@@ -19,7 +19,10 @@ pub const VISIBLE: usize = 10;
 pub struct Palette {
     pub query: String,
     /// Shown while the query is empty.
-    pub placeholder: &'static str,
+    pub placeholder: std::borrow::Cow<'static, str>,
+    /// When nothing matches, Enter takes the typed text: the chosen id is
+    /// this prefix followed by the query (e.g. a font size in settings).
+    pub free_input: Option<String>,
     items: Vec<Item>,
     /// Indices into `items`, best match first.
     matches: Vec<usize>,
@@ -30,7 +33,8 @@ impl Palette {
     pub fn new(items: Vec<Item>) -> Self {
         let mut p = Self {
             query: String::new(),
-            placeholder: "输入命令名称搜索，例如“分屏”或 split",
+            placeholder: "输入命令名称搜索，例如“分屏”或 split".into(),
+            free_input: None,
             matches: Vec::new(),
             items,
             selected: 0,
@@ -64,6 +68,29 @@ impl Palette {
 
     pub fn chosen(&self) -> Option<&Item> {
         self.matches.get(self.selected).map(|&i| &self.items[i])
+    }
+
+    /// The id Enter runs: the selected row, else the typed text if this
+    /// palette takes free input.
+    pub fn chosen_id(&self) -> Option<String> {
+        if let Some(item) = self.chosen() {
+            return Some(item.id.clone());
+        }
+        let prefix = self.free_input.as_ref()?;
+        let q = self.query.trim();
+        (!q.is_empty()).then(|| format!("{prefix}{q}"))
+    }
+
+    /// Select the row with `id`, if it is showing.
+    pub fn select_id(&mut self, id: &str) {
+        self.select_where(|item| item.id == id);
+    }
+
+    /// Select the first showing row that `f` accepts.
+    pub fn select_where(&mut self, f: impl Fn(&Item) -> bool) {
+        if let Some(pos) = self.matches.iter().position(|&i| f(&self.items[i])) {
+            self.selected = pos;
+        }
     }
 
     /// The visible window of matches and which of them is selected.

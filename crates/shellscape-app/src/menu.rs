@@ -124,6 +124,12 @@ impl Menus {
                 accel: keys.accelerator(crate::shortcuts::Action::Quit),
                 enabled: true,
             }]);
+            let prefs = native::build(&[crate::menu_model::Entry::Item {
+                id: "settings".into(),
+                label: "设置…".into(),
+                accel: keys.accelerator(crate::shortcuts::Action::Settings),
+                enabled: true,
+            }]);
             let _ = app.append_items(&[
                 &PredefinedMenuItem::about(
                     Some("关于 Shellscape"),
@@ -133,6 +139,8 @@ impl Menus {
                         ..Default::default()
                     }),
                 ),
+                &PredefinedMenuItem::separator(),
+                prefs[0].as_item(),
                 &PredefinedMenuItem::separator(),
                 &PredefinedMenuItem::services(Some("服务")),
                 &PredefinedMenuItem::separator(),

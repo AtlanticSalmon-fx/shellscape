@@ -351,6 +351,11 @@ impl Renderer {
     }
 
     /// Surface size in physical pixels.
+    /// Installed monospaced families, for the settings page.
+    pub fn font_families(&self) -> Vec<String> {
+        monospace_families(&self.font_system)
+    }
+
     pub fn surface_size(&self) -> (f32, f32) {
         (self.config.width as f32, self.config.height as f32)
     }
@@ -1008,6 +1013,21 @@ pub fn pick_cjk_family(fs: &FontSystem, configured: Option<&str>) -> Option<Stri
         .chain(CJK_FAMILIES.iter().copied())
         .find(|n| installed(n))
         .map(str::to_owned)
+}
+
+/// Installed monospaced font families, sorted and without duplicates
+/// (for the settings page).
+pub fn monospace_families(fs: &FontSystem) -> Vec<String> {
+    let mut out: Vec<String> = fs
+        .db()
+        .faces()
+        .filter(|f| f.monospaced)
+        .filter_map(|f| f.families.first().map(|(n, _)| n.clone()))
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    out.sort_by_key(|n| n.to_lowercase());
+    out.dedup();
+    out
 }
 
 /// An installed family for a configured name: the family itself, or the

@@ -9,6 +9,7 @@
 //! The file is re-read while the app runs (see [`Watcher`]); a broken file
 //! keeps the last good settings and reports why.
 
+pub mod edit;
 pub mod import;
 pub mod schemes;
 mod watch;

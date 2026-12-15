@@ -13,3 +13,4 @@ dirs.workspace = true
 log.workspace = true
 shellscape-core.workspace = true
 plist.workspace = true
+toml_edit.workspace = true

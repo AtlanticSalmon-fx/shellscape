@@ -252,6 +252,7 @@ fn keywords(id: &str) -> &'static str {
         "fold" | "fold-all" => "collapse expand unfold output",
         "prev-prompt" | "next-prompt" => "jump command block",
         "palette" => "command search",
+        "settings" => "settings preferences options font theme 偏好 设置",
         "welcome" => "welcome tour onboarding help tips 欢迎 帮助 入门",
         "action:clear" => "clear cls reset scrollback buffer",
         "action:font-bigger" | "action:font-smaller" | "action:font-reset" => "zoom font size",
@@ -299,6 +300,12 @@ pub fn palette_items(
             }
         }
     }
+    out.push(crate::palette::Item {
+        id: "settings".into(),
+        label: "Shellscape：设置…".into(),
+        keywords: format!("settings {}", keywords("settings")),
+        hint: keys.accelerator(Action::Settings),
+    });
     for (i, title) in tabs.iter().enumerate() {
         out.push(crate::palette::Item {
             id: format!("tab:{}", i + 1),

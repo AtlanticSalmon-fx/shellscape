@@ -38,6 +38,8 @@ pub enum Action {
     OpenPalette,
     /// Search the shared command history.
     History,
+    /// The settings page.
+    Settings,
     /// The first-launch tour.
     Welcome,
     /// Clear the scrollback and screen above the cursor line.
@@ -82,6 +84,7 @@ const NAMES: &[(&str, Action)] = &[
     ("find-prev", Action::FindStep(false)),
     ("palette", Action::OpenPalette),
     ("history", Action::History),
+    ("settings", Action::Settings),
     ("welcome", Action::Welcome),
     ("clear", Action::ClearScrollback),
     ("font-bigger", Action::FontSize(1)),
@@ -281,6 +284,7 @@ fn defaults(mac: bool) -> Vec<(String, Action)> {
         ),
         (format!("{p}+up"), Action::JumpPrompt(true)),
         (format!("{p}+down"), Action::JumpPrompt(false)),
+        (format!("{p}+,"), Action::Settings),
         (format!("{p}+["), Action::CycleTab(-1)),
         (format!("{p}+]"), Action::CycleTab(1)),
     ];
