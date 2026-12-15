@@ -548,7 +548,7 @@ impl FileBrowserPane {
 
 /// Select `path` in the system file manager (Finder, Explorer), or open
 /// its folder where selecting is not supported.
-fn reveal(path: &std::path::Path) -> std::io::Result<()> {
+pub fn reveal(path: &std::path::Path) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
     let mut cmd = if cfg!(target_os = "macos") {
         let mut c = Command::new("open");

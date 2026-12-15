@@ -26,6 +26,8 @@ pub enum Step {
     Wait(Duration),
     /// Log the current layout.
     Dump,
+    /// Panic on purpose (tests the crash report).
+    Crash,
     /// Open the find bar and type into it.
     Find(String),
     /// Toggle regex mode in the find bar.
@@ -106,6 +108,7 @@ pub fn parse_step(s: &str) -> Result<Step, String> {
             Step::Resize(w.parse().map_err(|_| bad())?, h.parse().map_err(|_| bad())?)
         }
         "dump" => Step::Dump,
+        "crash" => Step::Crash,
         "find" => Step::Find(arg.ok_or_else(bad)?.to_owned()),
         "find-open" => Step::Action(Action::Find),
         "find-next" => Step::Action(Action::FindStep(true)),

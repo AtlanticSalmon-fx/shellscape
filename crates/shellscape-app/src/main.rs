@@ -10,6 +10,7 @@
 
 mod blocks;
 mod clipboard;
+mod diag;
 mod first_run;
 mod history;
 mod hotkey;
@@ -1672,6 +1673,19 @@ impl App {
             self.open_ssh_tab(dest);
         } else if id.starts_with(shellscape_plugin::COMMAND_PREFIX) {
             self.run_plugin_command(id);
+        } else if id == menu_model::EXPORT_DIAGNOSTICS {
+            let dest = dirs::download_dir()
+                .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+                .unwrap_or_else(std::env::temp_dir);
+            let n = match diag::export(&dest, self.config_path.as_deref()) {
+                Ok(path) => {
+                    log::info!("diagnostics exported to {}", path.display());
+                    let _ = shellscape_ssh::browser_view::reveal(&path);
+                    notice::Notice::new(format!("诊断日志已导出到 {}", path.display()), false)
+                }
+                Err(e) => notice::Notice::new(format!("导出诊断日志失败：{e}"), true),
+            };
+            self.show_notice(n);
         } else if id == menu_model::CANCEL_TRANSFERS {
             let n = shellscape_ssh::transfers::cancel_all();
             let text = if n == 0 {
@@ -1790,6 +1804,7 @@ impl App {
                     self.suggestion()
                 );
             }
+            script::Step::Crash => panic!("scripted crash (SHELLSCAPE_SCRIPT)"),
             script::Step::Context { row, id } => {
                 let info = ui.context_at(GridPoint { col: 0, row });
                 log::info!("context menu at row {row}: {info:?}");
@@ -2538,7 +2553,7 @@ fn plugin_theme(plugins: &Plugins, name: &str) -> Option<Theme> {
 }
 
 fn main() -> Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    diag::init();
     let config_path = Config::path();
     // `shellscape --import iterm2|wezterm|alacritty`
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -2572,10 +2587,15 @@ fn main() -> Result<()> {
     for p in &problems {
         log::warn!("config: {p}");
     }
-    let startup_notice = match (problems.first(), imported) {
-        (Some(p), _) => Some(notice::Notice::new(format!("配置有误：{p}"), true)),
-        (None, Some(msg)) => Some(notice::Notice::new(msg, false)),
-        (None, None) => None,
+    let crashed = diag::unseen_crash();
+    let startup_notice = match (problems.first(), imported, crashed) {
+        (Some(p), _, _) => Some(notice::Notice::new(format!("配置有误：{p}"), true)),
+        (None, _, Some(_)) => Some(notice::Notice::new(
+            "Shellscape 上次意外退出，已保存崩溃报告。帮助 → 导出诊断日志 可打包发给开发者",
+            true,
+        )),
+        (None, Some(msg), None) => Some(notice::Notice::new(msg, false)),
+        (None, None, None) => None,
     };
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();

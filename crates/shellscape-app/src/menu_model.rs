@@ -62,6 +62,9 @@ pub const REMOTE_MONITOR: &str = "remote-monitor";
 /// Opens the file browser for the focused pane's server.
 pub const REMOTE_FILES: &str = "remote-files";
 
+/// Writes logs and crash reports into one file in Downloads.
+pub const EXPORT_DIAGNOSTICS: &str = "export-diagnostics";
+
 /// Cancels every running upload and download.
 pub const CANCEL_TRANSFERS: &str = "cancel-transfers";
 
@@ -72,6 +75,7 @@ pub fn is_remote_command(id: &str) -> bool {
         || id == REMOTE_MONITOR
         || id == REMOTE_FILES
         || id == CANCEL_TRANSFERS
+        || id == EXPORT_DIAGNOSTICS
 }
 
 /// "连接" menu: the monitor for the current server, then one item per host
@@ -185,6 +189,15 @@ pub fn menubar(keys: &Keymap, hosts: &[String]) -> Vec<(&'static str, Vec<Entry>
                 item("focus-up", "切到上边窗格", keys),
                 item("focus-down", "切到下边窗格", keys),
             ],
+        ),
+        (
+            "帮助",
+            vec![Entry::Item {
+                id: EXPORT_DIAGNOSTICS.into(),
+                label: "导出诊断日志…".into(),
+                accel: None,
+                enabled: true,
+            }],
         ),
     ]
 }
@@ -306,6 +319,9 @@ pub fn palette_items(
                     }
                     None if id == REMOTE_FILES => {
                         "files browse sftp download preview finder server ssh".into()
+                    }
+                    None if id == EXPORT_DIAGNOSTICS => {
+                        "export logs crash report diagnostics bug 日志 崩溃 诊断 导出".into()
                     }
                     None if id == CANCEL_TRANSFERS => {
                         "cancel stop upload download transfer sftp 取消 传输 上传 下载".into()
