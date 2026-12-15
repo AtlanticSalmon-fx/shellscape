@@ -53,6 +53,8 @@ pub enum SshError {
     },
     #[error("cancelled")]
     Cancelled,
+    #[error("not supported: {0}")]
+    Unsupported(String),
 }
 
 impl From<russh::Error> for SshError {
