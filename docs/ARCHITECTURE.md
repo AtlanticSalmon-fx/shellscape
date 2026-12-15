@@ -30,7 +30,7 @@
                  │ 实现 Session          │ 实现 Transport
         ┌────────┴────────┐     ┌───────┴───────┐  ┌───────────────┐
         │ shellscape-term │     │ shellscape-pty│  │ shellscape-ssh│
-        │ alacritty_      │     │ portable-pty  │  │ russh（待接）  │
+        │ alacritty_      │     │ portable-pty  │  │ russh         │
         │ terminal + OSC  │     │ (PTY/ConPTY)  │  └───────────────┘
         │ 133 命令块识别   │     └───────────────┘
         └─────────────────┘
@@ -41,7 +41,7 @@
 | `shellscape-core` | 前后端之间的契约：`Session`、`Transport`、`ScreenSnapshot`、`CommandBlock`、`CoreEvent` | 无（仅 thiserror） |
 | `shellscape-term` | 终端引擎：把字节流喂给 VT 状态机，产出屏幕快照与命令块，处理终端回复（DSR/DA 等） | alacritty_terminal |
 | `shellscape-pty` | 本地 shell 传输层（Unix PTY / Windows ConPTY） | portable-pty |
-| `shellscape-ssh` | SSH 传输层（占位，接口已定） | russh（待接入） |
+| `shellscape-ssh` | SSH：解析 `~/.ssh/config`、连接与认证（agent/密钥/密码，known_hosts 校验）、远程 shell 作为 `Transport`、exec 通道 | russh（ring 后端）, tokio |
 | `shellscape-plugin` | 插件契约：能力（Capability）、命令面板条目、插件动作；当前是空实现 `NullHost` | wasmtime（待接入） |
 | `shellscape-config` | 配置加载，缺项自动用默认值 | serde, toml, dirs |
 | `shellscape-render` | GPU 渲染：单元格背景/光标（自写实例化矩形管线）+ 文字（glyphon） | wgpu 30, glyphon 0.12 |
@@ -100,7 +100,7 @@ shell 集成脚本（bash/zsh/fish/pwsh 均有现成实现）会输出 OSC 133 �
 3. 附带 shell 集成脚本，自动注入 OSC 133；界面上画出命令块边界。
 4. 多标签/分屏：`SessionManager` 放进 core，界面只做布局。
 5. 命令面板：数据来自 `PluginHost::commands()` 与内置命令。
-6. `shellscape-ssh` 接入 russh；SFTP 通道为文件管理器打底。
+6. ~~`shellscape-ssh` 接入 russh~~（已完成）；下一步 SFTP 通道为文件管理器打底，exec 通道读 /proc 做资源监控。
 7. `shellscape-plugin` 接入 wasmtime（Component Model + WIT），WIT 接口与现有 Rust 类型一一对应。
 8. 自研轻量 UI 层（面板、列表、表格），挂在 render 之上，仍只读 core 数据。
 

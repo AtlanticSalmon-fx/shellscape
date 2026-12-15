@@ -1,38 +1,28 @@
-//! SSH transport (planned, built on `russh`).
+//! SSH transport and remote features, built on `russh`.
 //!
 //! An SSH channel with a PTY request is just another [`Transport`], so the
 //! emulator, command blocks, plugins and UI work identically for remote
-//! sessions. Richer remote features (file browser, system monitor) will use
-//! extra SSH channels (SFTP, exec) next to the shell channel, not a separate
-//! agent installed on the server.
+//! sessions. Richer remote features (file browser, system monitor) use extra
+//! channels (SFTP, exec) on the same connection, not an agent installed on
+//! the server.
+//!
+//! ```no_run
+//! use shellscape_ssh::{ConnectOptions, SshClient, SshConfig};
+//! use shellscape_core::WindowSize;
+//!
+//! let cfg = SshConfig::load_user();
+//! let opts = ConnectOptions::new(cfg.resolve("my-server"));
+//! let client = SshClient::connect(&opts)?;
+//! let shell = client.open_shell(WindowSize::cells(80, 24))?; // a Transport
+//! # Ok::<(), shellscape_ssh::SshError>(())
+//! ```
+//!
+//! [`Transport`]: shellscape_core::Transport
 
+pub mod client;
 pub mod config;
+pub mod shell;
 
+pub use client::{AgentSource, ConnectOptions, ExecOutput, HostKeyPolicy, SshClient, SshError};
 pub use config::{HostConfig, SshConfig};
-
-use shellscape_core::{TransportError, WindowSize};
-
-#[derive(Debug, Clone)]
-pub struct SshTarget {
-    pub host: String,
-    pub port: u16,
-    pub user: String,
-}
-
-#[derive(Debug, Clone)]
-pub enum SshAuth {
-    Agent,
-    KeyFile(std::path::PathBuf),
-    Password,
-}
-
-/// Placeholder: returns an error until the russh integration lands.
-pub fn connect(
-    _target: &SshTarget,
-    _auth: SshAuth,
-    _size: WindowSize,
-) -> Result<Box<dyn shellscape_core::Transport>, TransportError> {
-    Err(TransportError::Other(
-        "SSH transport not implemented yet".into(),
-    ))
-}
+pub use shell::SshShell;

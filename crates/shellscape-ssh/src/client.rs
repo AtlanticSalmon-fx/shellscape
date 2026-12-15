@@ -1,0 +1,506 @@
+//! An authenticated SSH connection.
+//!
+//! One [`SshClient`] is one TCP connection. Everything remote runs as a
+//! separate channel on it: the interactive shell ([`SshClient::open_shell`]),
+//! one-off commands ([`SshClient::exec`]) and, later, SFTP. Nothing has to be
+//! installed on the server.
+//!
+//! The API is blocking so frontends can call it from plain threads; the
+//! async russh work runs on a small shared tokio runtime.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use russh::client::{self, Handle};
+use russh::keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::{ChannelMsg, Disconnect};
+use tokio::runtime::Runtime;
+
+use crate::config::HostConfig;
+
+/// Errors from connecting, authenticating or running remote work.
+#[derive(Debug, thiserror::Error)]
+pub enum SshError {
+    #[error("cannot connect to {addr}: {source}")]
+    Connect {
+        addr: String,
+        source: std::io::Error,
+    },
+    #[error("connection to {0} timed out")]
+    Timeout(String),
+    /// The server's key is not in known_hosts. The UI should show the
+    /// fingerprint, ask, and reconnect with [`HostKeyPolicy::AcceptNew`].
+    #[error("unknown host key for {host} ({fingerprint})")]
+    HostKeyUnknown { host: String, fingerprint: String },
+    /// The server's key differs from the one recorded: possible MITM.
+    #[error("HOST KEY CHANGED for {host} (known_hosts line {line}); refusing to connect")]
+    HostKeyChanged { host: String, line: usize },
+    #[error("authentication failed for {user}@{host} (tried: {tried})")]
+    AuthFailed {
+        user: String,
+        host: String,
+        tried: String,
+    },
+    #[error("ssh: {0}")]
+    Protocol(String),
+}
+
+impl From<russh::Error> for SshError {
+    fn from(e: russh::Error) -> Self {
+        SshError::Protocol(e.to_string())
+    }
+}
+
+impl From<SshError> for shellscape_core::TransportError {
+    fn from(e: SshError) -> Self {
+        shellscape_core::TransportError::Other(e.to_string())
+    }
+}
+
+/// What to do with the server's host key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostKeyPolicy {
+    /// Accept only keys already in `known_hosts`; unknown keys fail with
+    /// [`SshError::HostKeyUnknown`].
+    Strict { known_hosts: PathBuf },
+    /// Like `Strict`, but record unknown keys (OpenSSH's
+    /// `StrictHostKeyChecking accept-new`). Changed keys still fail.
+    AcceptNew { known_hosts: PathBuf },
+}
+
+impl HostKeyPolicy {
+    /// `Strict` against `~/.ssh/known_hosts`.
+    pub fn strict_default() -> Self {
+        HostKeyPolicy::Strict {
+            known_hosts: default_ssh_dir().join("known_hosts"),
+        }
+    }
+
+    /// `AcceptNew` against `~/.ssh/known_hosts`.
+    pub fn accept_new_default() -> Self {
+        HostKeyPolicy::AcceptNew {
+            known_hosts: default_ssh_dir().join("known_hosts"),
+        }
+    }
+}
+
+/// How to reach the SSH agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentSource {
+    /// `$SSH_AUTH_SOCK` on Unix, the OpenSSH agent pipe on Windows.
+    Default,
+    /// A specific Unix socket.
+    Socket(PathBuf),
+    /// Don't use an agent.
+    Disabled,
+}
+
+/// Everything needed to open a connection.
+#[derive(Debug, Clone)]
+pub struct ConnectOptions {
+    pub host: HostConfig,
+    pub host_key: HostKeyPolicy,
+    pub agent: AgentSource,
+    /// Tried after keys, if the server allows passwords.
+    pub password: Option<String>,
+    /// For encrypted private key files.
+    pub key_passphrase: Option<String>,
+    pub connect_timeout: Duration,
+    /// Send a keepalive when the link is idle this long.
+    pub keepalive: Option<Duration>,
+}
+
+impl ConnectOptions {
+    pub fn new(host: HostConfig) -> Self {
+        Self {
+            host,
+            host_key: HostKeyPolicy::strict_default(),
+            agent: AgentSource::Default,
+            password: None,
+            key_passphrase: None,
+            connect_timeout: Duration::from_secs(15),
+            keepalive: Some(Duration::from_secs(30)),
+        }
+    }
+}
+
+/// Result of a remote command run with [`SshClient::exec`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// `None` if the server closed the channel without an exit status
+    /// (e.g. the command was killed by a signal).
+    pub status: Option<u32>,
+}
+
+impl ExecOutput {
+    pub fn stdout_str(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+}
+
+/// The tokio runtime all SSH connections share. Two workers are plenty: the
+/// work is I/O bound.
+pub(crate) fn runtime() -> &'static Runtime {
+    static RT: OnceLock<Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("shellscape-ssh")
+            .enable_all()
+            .build()
+            .expect("failed to start the SSH runtime")
+    })
+}
+
+pub(crate) fn default_ssh_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join(".ssh")
+}
+
+/// russh callback object: checks the host key against known_hosts.
+pub(crate) struct ClientHandler {
+    host: String,
+    port: u16,
+    policy: HostKeyPolicy,
+    /// Set when the key check fails, so `connect` can report why.
+    rejection: Arc<std::sync::Mutex<Option<SshError>>>,
+}
+
+impl client::Handler for ClientHandler {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        server_key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let key: PublicKey = match server_key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => key.clone(),
+            // Host certificates: verify the embedded key like a plain one.
+            PublicKeyOrCertificate::Certificate(cert) => {
+                PublicKey::new(cert.public_key().clone(), "")
+            }
+        };
+        let (path, accept_new) = match &self.policy {
+            HostKeyPolicy::Strict { known_hosts } => (known_hosts, false),
+            HostKeyPolicy::AcceptNew { known_hosts } => (known_hosts, true),
+        };
+        let verdict = match keys::check_known_hosts_path(&self.host, self.port, &key, path) {
+            Ok(true) => Ok(()),
+            Ok(false) if accept_new => {
+                if let Err(e) =
+                    keys::known_hosts::learn_known_hosts_path(&self.host, self.port, &key, path)
+                {
+                    log::warn!("could not record host key in {}: {e}", path.display());
+                }
+                Ok(())
+            }
+            Ok(false) => Err(SshError::HostKeyUnknown {
+                host: self.host.clone(),
+                fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+            }),
+            Err(keys::Error::KeyChanged { line }) => Err(SshError::HostKeyChanged {
+                host: self.host.clone(),
+                line,
+            }),
+            // A missing known_hosts file is just "unknown".
+            Err(_) if !path.exists() && accept_new => {
+                if let Err(e) =
+                    keys::known_hosts::learn_known_hosts_path(&self.host, self.port, &key, path)
+                {
+                    log::warn!("could not create {}: {e}", path.display());
+                }
+                Ok(())
+            }
+            Err(_) if !path.exists() => Err(SshError::HostKeyUnknown {
+                host: self.host.clone(),
+                fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+            }),
+            Err(e) => Err(SshError::Protocol(format!("known_hosts: {e}"))),
+        };
+        match verdict {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                *self.rejection.lock().unwrap() = Some(e);
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// An authenticated connection to one server. Cheap to clone; the
+/// connection closes when the last clone is dropped.
+#[derive(Clone)]
+pub struct SshClient {
+    pub(crate) handle: Arc<Handle<ClientHandler>>,
+    host: HostConfig,
+    user: String,
+}
+
+impl std::fmt::Debug for SshClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshClient")
+            .field("host", &self.host.alias)
+            .field("user", &self.user)
+            .finish()
+    }
+}
+
+impl SshClient {
+    /// Connect and authenticate (blocking).
+    pub fn connect(opts: &ConnectOptions) -> Result<Self, SshError> {
+        runtime().block_on(Self::connect_async(opts.clone()))
+    }
+
+    async fn connect_async(opts: ConnectOptions) -> Result<Self, SshError> {
+        let host = opts.host.clone();
+        if host.proxy_jump.is_some() {
+            log::warn!(
+                "ProxyJump for {} is not supported yet; connecting directly",
+                host.alias
+            );
+        }
+        let user = host.user.clone().unwrap_or_else(local_user);
+        let addr = format!("{}:{}", host.hostname, host.port);
+
+        let config = Arc::new(client::Config {
+            keepalive_interval: opts.keepalive,
+            keepalive_max: 3,
+            ..Default::default()
+        });
+        let rejection = Arc::new(std::sync::Mutex::new(None));
+        let handler = ClientHandler {
+            host: host.hostname.clone(),
+            port: host.port,
+            policy: opts.host_key.clone(),
+            rejection: rejection.clone(),
+        };
+
+        let tcp = tokio::time::timeout(
+            opts.connect_timeout,
+            tokio::net::TcpStream::connect((host.hostname.as_str(), host.port)),
+        )
+        .await
+        .map_err(|_| SshError::Timeout(addr.clone()))?
+        .map_err(|source| SshError::Connect {
+            addr: addr.clone(),
+            source,
+        })?;
+        tcp.set_nodelay(true).ok();
+
+        let handshake = client::connect_stream(config, tcp, handler);
+        let mut handle = match tokio::time::timeout(opts.connect_timeout, handshake).await {
+            Err(_) => return Err(SshError::Timeout(addr)),
+            Ok(Ok(h)) => h,
+            Ok(Err(e)) => {
+                return Err(rejection.lock().unwrap().take().unwrap_or(e.into()));
+            }
+        };
+
+        let mut tried = Vec::new();
+        if authenticate(&mut handle, &user, &opts, &mut tried).await? {
+            Ok(Self {
+                handle: Arc::new(handle),
+                host,
+                user,
+            })
+        } else {
+            Err(SshError::AuthFailed {
+                user,
+                host: host.alias,
+                tried: if tried.is_empty() {
+                    "nothing".into()
+                } else {
+                    tried.join(", ")
+                },
+            })
+        }
+    }
+
+    pub fn host(&self) -> &HostConfig {
+        &self.host
+    }
+
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+
+    /// Run `command` on the server (via the user's login shell, like
+    /// `ssh host command`) and collect its output.
+    pub fn exec(&self, command: &str) -> Result<ExecOutput, SshError> {
+        runtime().block_on(self.exec_async(command))
+    }
+
+    pub(crate) async fn exec_async(&self, command: &str) -> Result<ExecOutput, SshError> {
+        let mut ch = self.handle.channel_open_session().await?;
+        ch.exec(true, command).await?;
+        let mut out = ExecOutput::default();
+        while let Some(msg) = ch.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => out.stdout.extend_from_slice(&data),
+                ChannelMsg::ExtendedData { data, ext: 1 } => out.stderr.extend_from_slice(&data),
+                ChannelMsg::ExitStatus { exit_status } => out.status = Some(exit_status),
+                ChannelMsg::Failure => {
+                    return Err(SshError::Protocol("server refused exec".into()));
+                }
+                ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// Close the connection politely. Dropping all clones also closes it.
+    pub fn disconnect(&self) {
+        let h = self.handle.clone();
+        runtime().block_on(async move {
+            let _ = h.disconnect(Disconnect::ByApplication, "", "en").await;
+        });
+    }
+}
+
+fn local_user() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "root".into())
+}
+
+/// Default key files OpenSSH tries when the config names none.
+fn default_identity_files() -> Vec<PathBuf> {
+    let dir = default_ssh_dir();
+    ["id_ed25519", "id_ecdsa", "id_rsa"]
+        .iter()
+        .map(|n| dir.join(n))
+        .collect()
+}
+
+/// Public halves of the configured key files, for `IdentitiesOnly`.
+fn configured_public_keys(files: &[PathBuf]) -> Vec<PublicKey> {
+    files
+        .iter()
+        .filter_map(|f| {
+            let mut pub_path = f.clone().into_os_string();
+            pub_path.push(".pub");
+            keys::load_public_key(Path::new(&pub_path))
+                .ok()
+                .or_else(|| {
+                    keys::load_secret_key(f, None)
+                        .ok()
+                        .map(|k| k.public_key().clone())
+                })
+        })
+        .collect()
+}
+
+/// Try agent keys, then key files, then password. Returns Ok(true) on success.
+async fn authenticate(
+    handle: &mut Handle<ClientHandler>,
+    user: &str,
+    opts: &ConnectOptions,
+    tried: &mut Vec<String>,
+) -> Result<bool, SshError> {
+    let rsa_hash = handle.best_supported_rsa_hash().await?.flatten();
+    let files = if opts.host.identity_files.is_empty() {
+        default_identity_files()
+    } else {
+        opts.host.identity_files.clone()
+    };
+
+    // 1. Agent.
+    if let Some(mut agent) = connect_agent(&opts.agent).await {
+        let only: Option<Vec<PublicKey>> = opts
+            .host
+            .identities_only
+            .then(|| configured_public_keys(&files));
+        let ids = agent.request_identities().await.unwrap_or_default();
+        for id in ids {
+            let key = id.public_key().into_owned();
+            if only
+                .as_ref()
+                .is_some_and(|o| !o.iter().any(|k| k.key_data() == key.key_data()))
+            {
+                continue;
+            }
+            tried.push(format!("agent:{}", key.algorithm()));
+            let hash = if key.algorithm().is_rsa() {
+                rsa_hash
+            } else {
+                None
+            };
+            match handle
+                .authenticate_publickey_with(user, key, hash, &mut agent)
+                .await
+            {
+                Ok(r) if r.success() => return Ok(true),
+                Ok(_) => {}
+                Err(e) => log::debug!("agent signing failed: {e}"),
+            }
+        }
+    }
+
+    // 2. Key files.
+    for f in files.iter().filter(|f| f.exists()) {
+        let key = match keys::load_secret_key(f, opts.key_passphrase.as_deref()) {
+            Ok(k) => k,
+            Err(e) => {
+                tried.push(format!("{} (unreadable: {e})", f.display()));
+                continue;
+            }
+        };
+        tried.push(f.display().to_string());
+        let hash = if key.algorithm().is_rsa() {
+            rsa_hash
+        } else {
+            None
+        };
+        let r = handle
+            .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
+            .await?;
+        if r.success() {
+            return Ok(true);
+        }
+    }
+
+    // 3. Password.
+    if let Some(pw) = &opts.password {
+        tried.push("password".into());
+        if handle.authenticate_password(user, pw).await?.success() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(unix)]
+type Agent = keys::agent::client::AgentClient<tokio::net::UnixStream>;
+#[cfg(windows)]
+type Agent = keys::agent::client::AgentClient<tokio::net::windows::named_pipe::NamedPipeClient>;
+
+#[cfg(unix)]
+async fn connect_agent(src: &AgentSource) -> Option<Agent> {
+    let path = match src {
+        AgentSource::Disabled => return None,
+        AgentSource::Socket(p) => p.clone(),
+        AgentSource::Default => PathBuf::from(std::env::var_os("SSH_AUTH_SOCK")?),
+    };
+    keys::agent::client::AgentClient::connect_uds(path)
+        .await
+        .ok()
+}
+
+#[cfg(windows)]
+async fn connect_agent(src: &AgentSource) -> Option<Agent> {
+    let pipe = match src {
+        AgentSource::Disabled => return None,
+        AgentSource::Socket(p) => p.clone().into_os_string(),
+        AgentSource::Default => r"\\.\pipe\openssh-ssh-agent".into(),
+    };
+    keys::agent::client::AgentClient::connect_named_pipe(pipe)
+        .await
+        .ok()
+}

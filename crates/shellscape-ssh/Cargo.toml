@@ -1,6 +1,6 @@
 [package]
 name = "shellscape-ssh"
-description = "SSH transport. Runtime: russh, not wired yet"
+description = "SSH transport, remote files (SFTP) and remote monitoring, built on russh"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,4 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 shellscape-core.workspace = true
-# russh = { workspace = true }   # added when the transport is implemented
+russh.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+log.workspace = true
