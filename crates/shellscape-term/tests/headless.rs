@@ -521,3 +521,39 @@ fn fold_summary_counts_logical_lines() {
         lines: 2
     }));
 }
+
+#[cfg(unix)]
+#[test]
+fn prompt_input_is_what_follows_the_input_mark() {
+    use shellscape_core::{PromptInput, Session};
+    // Prompt, input mark, then the "typed" text as the shell would echo it.
+    let s = run_to_exit(r"printf '\033]133;A\007~/p $ \033]133;B\007git st'");
+    assert_eq!(
+        s.prompt_input(),
+        Some(PromptInput {
+            text: "git st".into(),
+            at_end: true
+        })
+    );
+    // Cursor moved back into the text.
+    let s = run_to_exit(r"printf '\033]133;A\007$ \033]133;B\007make test\b\b\b\b'");
+    assert_eq!(
+        s.prompt_input(),
+        Some(PromptInput {
+            text: "make test".into(),
+            at_end: false
+        })
+    );
+    // Long input wraps (40 columns).
+    let long = "x".repeat(50);
+    let s = run_to_exit(&format!(
+        r"printf '\033]133;A\007$ \033]133;B\007echo {long}'"
+    ));
+    assert_eq!(s.prompt_input().unwrap().text, format!("echo {long}"));
+    // Running a command: nothing to suggest for.
+    let s = run_to_exit(r"printf '\033]133;A\007$ \033]133;B\007ls\r\n\033]133;C\007'");
+    assert_eq!(s.prompt_input(), None);
+    // No input mark from the shell: unknown.
+    let s = run_to_exit(r"printf '\033]133;A\007$ ls'");
+    assert_eq!(s.prompt_input(), None);
+}

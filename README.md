@@ -117,6 +117,13 @@ shellscape --import iterm2      # 或 wezterm、alacritty；原文件备份为 c
 - 以空格开头的命令不记录。
 - 存放在会话恢复同一个目录的 `history.jsonl`。
 
+## 输入提示
+
+在提示符后打字时，如果历史里有以它开头的命令，后半截会以灰字显示在光标后面，按 → 一次补全（不会执行）。当前目录跑过的命令优先，其次是同一台机器上最近的。
+- 需要 shell 标出"从哪里开始输入"（OSC 133 B）：zsh 和 bash 的集成脚本已经带上，PowerShell 本来就有。
+- 已经装了 zsh-autosuggestions 之类插件时，光标后面有它的灰字，我们的提示就不出现，不会叠在一起。
+- 不想要：配置里 `[shell]` `suggestions = false`。
+
 ## 搜索
 
 | 操作 | macOS | 其他系统 |

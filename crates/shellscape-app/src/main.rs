@@ -35,9 +35,9 @@ use std::sync::Arc;
 use anyhow::Result;
 use shellscape_config::Config;
 use shellscape_core::{
-    BlockId, BlockState, CellSide, Closed, CoreEvent, GridPoint, LinkHit, Rect, RowSource,
-    ScreenSnapshot, SelectionKind, Session, SessionId, Shape, SplitDir, Theme, Transport,
-    WindowSize, Workspace,
+    BlockId, BlockState, CellFlags, CellSide, Closed, CoreEvent, GridPoint, LinkHit, Rect,
+    RowSource, ScreenSnapshot, SelectionKind, Session, SessionId, Shape, SplitDir, Theme,
+    Transport, WindowSize, Workspace,
 };
 use shellscape_plugin::{NullHost, PluginHost};
 use shellscape_pty::{LocalPty, PtyOptions};
@@ -49,7 +49,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
-use winit::keyboard::{ModifiersState, PhysicalKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, ImePurpose, Window, WindowId};
 
 const APP_NAME: &str = "shellscape";
@@ -483,6 +483,8 @@ struct Frontend {
     font_zoom: f32,
     /// Every pane was closed (nothing worth restoring next time).
     empty: bool,
+    /// Inline history suggestion for a pane: the rest of the command.
+    suggestion: Option<(SessionId, String)>,
 }
 
 impl Frontend {
@@ -996,6 +998,17 @@ impl Frontend {
                 s.highlight(&mut snap);
                 s.draw_bar(&mut snap);
             }
+            // History suggestion: the rest of the command in gray after
+            // the cursor (→ accepts it).
+            if let Some((sid, rest)) = &self.suggestion
+                && *sid == id
+                && self.preedit.is_empty()
+                && snap.cursor.visible
+            {
+                let fg = overlay::mix(snap.default_fg, snap.default_bg);
+                let (row, col) = (snap.cursor.row, snap.cursor.col);
+                overlay::put_text(&mut snap, row, col, rest, fg, CellFlags::default());
+            }
             // While the palette is open, the IME composes into it.
             if id == focus
                 && pane.search.is_none()
@@ -1229,6 +1242,7 @@ impl App {
             palette: None,
             font_zoom: 0.0,
             empty: false,
+            suggestion: None,
         });
         if let Some(ui) = &mut self.ui {
             ui.relayout();
@@ -1427,6 +1441,49 @@ impl App {
         }
     }
 
+    /// The inline suggestion for the focused pane: the rest of a command
+    /// from history that starts with what is typed at the prompt.
+    fn suggestion(&self) -> Option<(SessionId, String)> {
+        if !self.config.shell.suggestions {
+            return None;
+        }
+        let ui = self.ui.as_ref()?;
+        if ui.palette.is_some() {
+            return None;
+        }
+        let id = ui.workspace.focused();
+        let pane = ui.panes.get(&id)?;
+        if pane.search.is_some()
+            || pane.table.is_some()
+            || pane.view.top_line() > pane.view.cursor_line
+        {
+            return None;
+        }
+        let input = pane.session.prompt_input()?;
+        if !input.at_end {
+            return None;
+        }
+        let rest = self.history.suggest(
+            &input.text,
+            pane.session.cwd().as_deref(),
+            pane.remote.as_deref(),
+        )?;
+        Some((id, rest.to_owned()))
+    }
+
+    /// Type the rest of the suggested command. `false` if there is none.
+    fn accept_suggestion(&mut self) -> bool {
+        let Some((id, rest)) = self.suggestion() else {
+            return false;
+        };
+        let Some(pane) = self.ui.as_ref().and_then(|ui| ui.panes.get(&id)) else {
+            return false;
+        };
+        pane.session.scroll(i32::MIN / 2);
+        let _ = pane.session.write(rest.as_bytes());
+        true
+    }
+
     /// Track the link under the pointer while the link modifier is held:
     /// underline it and show a hand cursor.
     fn update_hover(&mut self) {
@@ -1551,7 +1608,18 @@ impl App {
             script::Step::Resize(w, h) => {
                 let _ = ui.window.request_inner_size(LogicalSize::new(w, h));
             }
-            script::Step::Dump => ui.dump(),
+            script::Step::AcceptSuggestion => {
+                let ok = self.accept_suggestion();
+                log::info!("accept suggestion: {ok}");
+            }
+            script::Step::Dump => {
+                ui.dump();
+                let input = ui.focused().session.prompt_input();
+                log::info!(
+                    "dump:   prompt input {input:?}, suggestion {:?}",
+                    self.suggestion()
+                );
+            }
             script::Step::Context { row, id } => {
                 let info = ui.context_at(GridPoint { col: 0, row });
                 log::info!("context menu at row {row}: {info:?}");
@@ -2097,6 +2165,14 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.keymap.swallow(self.mods) {
                     return;
                 }
+                // → at the end of the line takes the history suggestion.
+                if event.logical_key == Key::Named(NamedKey::ArrowRight)
+                    && self.mods.is_empty()
+                    && self.accept_suggestion()
+                {
+                    return;
+                }
+                let Some(ui) = &mut self.ui else { return };
                 let session = &ui.focused().session;
                 if let Some(bytes) = input::encode(&event, self.mods, session.app_cursor_mode()) {
                     session.scroll(i32::MIN / 2); // jump back to the bottom on input
@@ -2161,7 +2237,13 @@ impl ApplicationHandler<UserEvent> for App {
             }
             // Files dropped on the window: insert their paths.
             WindowEvent::DroppedFile(path) => ui.drop_file(&path.to_string_lossy()),
-            WindowEvent::RedrawRequested => ui.redraw(),
+            WindowEvent::RedrawRequested => {
+                let suggestion = self.suggestion();
+                if let Some(ui) = &mut self.ui {
+                    ui.suggestion = suggestion;
+                    ui.redraw();
+                }
+            }
             _ => {}
         }
     }

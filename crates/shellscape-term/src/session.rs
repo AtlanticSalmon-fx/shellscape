@@ -15,8 +15,9 @@ use alacritty_terminal::vte::ansi::{self, Color, CursorShape, NamedColor};
 
 use shellscape_core::{
     BlockId, BlockState, CellFlags, CellSide, CommandBlock, CoreEvent, Cursor, EventSink,
-    GridPoint, MouseMode, RowSource, ScreenCell, ScreenSnapshot, SearchError, SearchMatch,
-    SearchQuery, SelectionKind, Session, SessionId, Theme, Transport, TransportError, WindowSize,
+    GridPoint, MouseMode, PromptInput, RowSource, ScreenCell, ScreenSnapshot, SearchError,
+    SearchMatch, SearchQuery, SelectionKind, Session, SessionId, Theme, Transport, TransportError,
+    WindowSize,
 };
 
 use crate::osc133::{Mark, Scanner};
@@ -117,6 +118,9 @@ struct State {
     alt_anchors: Option<Anchors>,
     /// The window was resized while the alternate screen was up.
     alt_resized: bool,
+    /// Where typing starts at the current prompt (absolute line, column),
+    /// from OSC 133 B.
+    input_start: Option<(i64, usize)>,
 }
 
 /// Where a block mark sits in terms that survive reflow: the logical
@@ -304,12 +308,62 @@ impl State {
             return;
         }
         let reflows = cols != self.term.columns();
+        if reflows {
+            // The input start moves with the rewrap; the shell redraws
+            // its prompt and marks it again.
+            self.input_start = None;
+        }
         let anchors = reflows.then(|| self.anchors());
         self.term.resize(Dims { cols, rows });
         if let Some(a) = anchors {
             self.place(&a);
         }
         self.trim();
+    }
+
+    fn prompt_input(&self) -> Option<PromptInput> {
+        if self.term.mode().contains(TermMode::ALT_SCREEN)
+            || !self
+                .blocks
+                .last()
+                .is_some_and(|b| b.state == BlockState::Prompt)
+        {
+            return None;
+        }
+        let (line, col) = self.input_start?;
+        let cursor = self.term.grid().cursor.point;
+        let cursor_line = cursor.line.0 as i64 + self.live_top();
+        if cursor_line < line || cursor_line - line > 32 || line < self.evicted {
+            return None;
+        }
+        let cols = self.term.columns();
+        let grid = self.term.grid();
+        let mut chars: Vec<char> = Vec::new();
+        let mut cursor_at = None;
+        let mut l = line;
+        let mut c = col.min(cols);
+        loop {
+            let row = &grid[self.line_of(l)];
+            for x in c..cols {
+                if l == cursor_line && x == cursor.column.0 {
+                    cursor_at = Some(chars.len());
+                }
+                let cell = &row[Column(x)];
+                if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    chars.push(cell.c);
+                }
+            }
+            let wraps = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            if l >= self.max_line() || (l >= cursor_line && !wraps) {
+                break;
+            }
+            l += 1;
+            c = 0;
+        }
+        let at = cursor_at.unwrap_or(chars.len());
+        let text: String = chars.iter().collect::<String>().trim_end().to_owned();
+        let at_end = chars[at.min(chars.len())..].iter().all(|c| *c == ' ');
+        Some(PromptInput { text, at_end })
     }
 
     /// Last absolute line of the live screen.
@@ -411,6 +465,7 @@ impl State {
         let clearing = std::mem::take(&mut self.clearing);
         match mark {
             Mark::PromptStart => {
+                self.input_start = None;
                 let id = BlockId(self.next_block);
                 self.next_block += 1;
                 let b = CommandBlock {
@@ -426,7 +481,17 @@ impl State {
                 self.blocks.push(b.clone());
                 Some(CoreEvent::BlockStarted(SessionId(0), b))
             }
-            Mark::CommandStart => None,
+            Mark::CommandStart => {
+                if self
+                    .blocks
+                    .last()
+                    .is_some_and(|b| b.state == BlockState::Prompt)
+                {
+                    let col = self.term.grid().cursor.point.column.0;
+                    self.input_start = Some((line, col));
+                }
+                None
+            }
             Mark::OutputStart(command) => {
                 // Shells that mark the start before the newline after the
                 // command (PowerShell's Enter handler) leave the cursor on
@@ -467,6 +532,14 @@ impl State {
                 if clearing {
                     self.evicted += self.term.grid().history_size() as i64;
                     self.term.grid_mut().clear_history();
+                }
+                // Ctrl+L at a prompt: the shell redraws the prompt at the
+                // top without marking input again; it is as tall as before.
+                if let Some((l, c)) = self.input_start
+                    && let Some(b) = self.blocks.last()
+                    && b.state == BlockState::Prompt
+                {
+                    self.input_start = Some((line + (l - b.prompt_line).max(0), c));
                 }
                 None
             }
@@ -539,6 +612,7 @@ impl TermSession {
             theme: config.theme,
             alt_anchors: None,
             alt_resized: false,
+            input_start: None,
         }));
         let alive = Arc::new(AtomicBool::new(true));
         let transport = Arc::new(Mutex::new(transport));
@@ -984,6 +1058,10 @@ impl Session for TermSession {
 
     fn is_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
+    }
+
+    fn prompt_input(&self) -> Option<PromptInput> {
+        self.state.lock().unwrap().prompt_input()
     }
 
     fn cwd(&self) -> Option<String> {

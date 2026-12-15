@@ -60,6 +60,14 @@ impl MouseMode {
     }
 }
 
+/// The command line being typed (see [`Session::prompt_input`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptInput {
+    pub text: String,
+    /// Nothing but blanks after the cursor.
+    pub at_end: bool,
+}
+
 /// What a frontend can do with a session. Implemented by the engine
 /// (`shellscape-term`); frontends depend only on this trait.
 pub trait Session: Send {
@@ -125,6 +133,10 @@ pub trait Session: Send {
 
     /// Working directory the shell last reported (OSC 7), if any.
     fn cwd(&self) -> Option<String>;
+
+    /// What is typed at an idle shell prompt, when the shell marks where
+    /// input starts (OSC 133 B) and the cursor is in it.
+    fn prompt_input(&self) -> Option<PromptInput>;
 
     /// End the program; an `Exited` event follows.
     fn close(&self);

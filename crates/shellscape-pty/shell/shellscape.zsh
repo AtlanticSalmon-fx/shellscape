@@ -33,7 +33,23 @@ __shellscape_preexec() {
     printf '\e]133;C;cmdline_url=%s\a' "$(__shellscape_urlencode "$1")"
 }
 
+# Where typing starts (OSC 133 B): zle has drawn the prompt by now, so the
+# cursor is right after it. Used for inline suggestions.
+__shellscape_line_init() {
+    builtin print -rn -- $'\e]133;B\a' >"${TTY:-/dev/tty}"
+}
+# Hooked in from the first prompt, not now: this file loads before
+# ~/.zshrc, and frameworks there (oh-my-zsh's key-bindings) replace
+# zle-line-init outright. Added afterwards, add-zle-hook-widget keeps
+# their widget and calls ours too.
+__shellscape_hook_line_init() {
+    precmd_functions=(${precmd_functions:#__shellscape_hook_line_init})
+    autoload -Uz add-zle-hook-widget 2>/dev/null || return 0
+    add-zle-hook-widget line-init __shellscape_line_init
+}
+
 # Run first so $? is still the command's exit status.
 typeset -ga precmd_functions preexec_functions
 precmd_functions=(__shellscape_precmd ${precmd_functions:#__shellscape_precmd})
 preexec_functions+=(__shellscape_preexec)
+precmd_functions+=(__shellscape_hook_line_init)

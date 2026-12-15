@@ -44,5 +44,12 @@ __shellscape_debug() {
     printf '\e]133;C;cmdline_url=%s\a' "$(__shellscape_urlencode "$cmd")"
 }
 
-PROMPT_COMMAND="__shellscape_prompt${PROMPT_COMMAND:+;$PROMPT_COMMAND};__shellscape_in_prompt="
+# Where typing starts (OSC 133 B), at the very end of the prompt; added
+# after the other prompt commands since some (starship, …) rewrite PS1.
+__shellscape_prompt_end() {
+    __shellscape_in_prompt=
+    [[ $PS1 == *'133;B'* ]] || PS1+=$'\\[\e]133;B\a\\]'
+}
+
+PROMPT_COMMAND="__shellscape_prompt${PROMPT_COMMAND:+;$PROMPT_COMMAND};__shellscape_prompt_end"
 trap '__shellscape_debug' DEBUG

@@ -23,6 +23,6 @@ pub use layout::{Closed, Direction, Rect, Shape, SplitDir, Tab, Workspace};
 pub use links::{LinkHit, LinkTarget, link_at};
 pub use screen::{CellFlags, Cursor, Rgb, RowSource, ScreenCell, ScreenSnapshot};
 pub use search::{LinePoint, SearchError, SearchMatch, SearchQuery};
-pub use session::{CellSide, GridPoint, MouseMode, SelectionKind, Session, SessionId};
+pub use session::{CellSide, GridPoint, MouseMode, PromptInput, SelectionKind, Session, SessionId};
 pub use theme::Theme;
 pub use transport::{Transport, TransportError, TransportKind, WindowSize};

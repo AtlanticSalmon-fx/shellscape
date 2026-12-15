@@ -45,12 +45,25 @@ pub struct FontConfig {
     pub line_height: f32,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShellConfig {
     /// Program to launch; `None` = login shell from the environment.
     pub program: Option<String>,
     pub args: Vec<String>,
+    /// Suggest the rest of the command from history as you type (gray
+    /// text after the cursor; → accepts it).
+    pub suggestions: bool,
+}
+
+impl Default for ShellConfig {
+    fn default() -> Self {
+        Self {
+            program: None,
+            args: Vec::new(),
+            suggestions: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

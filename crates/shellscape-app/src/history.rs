@@ -198,6 +198,23 @@ impl History {
             .collect()
     }
 
+    /// The rest of the newest command that starts with `typed` (one line,
+    /// longer than it): first among commands run in `cwd` on the same host,
+    /// then any. For inline suggestions.
+    pub fn suggest(&self, typed: &str, cwd: Option<&str>, host: Option<&str>) -> Option<&str> {
+        if typed.trim().is_empty() {
+            return None;
+        }
+        let fits = |e: &&Entry| {
+            e.cmd.len() > typed.len() && e.cmd.starts_with(typed) && !e.cmd.contains('\n')
+        };
+        let newest = || self.entries.iter().rev().filter(fits);
+        let here = newest()
+            .find(|e| e.host.as_deref() == host && cwd.is_some() && e.cwd.as_deref() == cwd);
+        let entry = here.or_else(|| newest().find(|e| e.host.as_deref() == host))?;
+        Some(&entry.cmd[typed.len()..])
+    }
+
     /// The command behind a palette id.
     pub fn command(&self, id: &str) -> Option<&str> {
         let i: usize = id.strip_prefix("hist:")?.parse().ok()?;
@@ -310,6 +327,27 @@ mod tests {
             "{:?}",
             items[1].hint
         );
+    }
+
+    #[test]
+    fn suggests_the_rest_of_a_matching_command() {
+        let text = [
+            entry("git status", "/proj", None, 1),
+            entry("git stash pop", "/other", None, 2),
+            entry("git stash list", "/proj", Some("web"), 3),
+        ]
+        .join("\n");
+        let h = History::from_lines(&text);
+        assert_eq!(h.suggest("git st", Some("/proj"), None), Some("atus"));
+        assert_eq!(h.suggest("git st", Some("/tmp"), None), Some("ash pop"));
+        assert_eq!(h.suggest("git st", None, Some("web")), Some("ash list"));
+        assert_eq!(
+            h.suggest("git status", Some("/proj"), None),
+            None,
+            "nothing left"
+        );
+        assert_eq!(h.suggest("", Some("/proj"), None), None);
+        assert_eq!(h.suggest("ls", Some("/proj"), None), None);
     }
 
     #[test]

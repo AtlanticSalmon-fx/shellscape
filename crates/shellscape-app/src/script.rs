@@ -44,6 +44,8 @@ pub enum Step {
     PaletteQuery(String),
     /// Run the palette's selected command.
     PaletteRun,
+    /// Take the inline history suggestion (as → does).
+    AcceptSuggestion,
     /// Open an SSH tab (like the 连接 menu).
     Ssh(String),
     /// Type into the open table's filter.
@@ -114,6 +116,7 @@ pub fn parse_step(s: &str) -> Result<Step, String> {
         "history" => Step::Action(Action::History),
         "palette-query" => Step::PaletteQuery(arg.unwrap_or_default().to_owned()),
         "palette-run" => Step::PaletteRun,
+        "accept-suggestion" => Step::AcceptSuggestion,
         "ctx" => {
             let (row, id) = arg.and_then(|a| a.split_once(':')).ok_or_else(bad)?;
             Step::Context {
