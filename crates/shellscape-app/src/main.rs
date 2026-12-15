@@ -1207,6 +1207,7 @@ impl App {
             .unwrap_or((self.config.window.width, self.config.window.height));
         let attrs = Window::default_attributes()
             .with_title(APP_NAME)
+            .with_window_icon(window_icon())
             .with_inner_size(LogicalSize::new(width, height));
         let window = Arc::new(el.create_window(attrs)?);
         window.set_ime_allowed(true);
@@ -2621,6 +2622,15 @@ fn hide_app(el: &ActiveEventLoop, window: &Window) {
         let _ = el;
         window.set_visible(false);
     }
+}
+
+/// The title bar / taskbar icon on Windows and Linux (macOS takes the
+/// bundle's .icns). Made by scripts/make-icons.py.
+fn window_icon() -> Option<winit::window::Icon> {
+    const RGBA: &[u8] = include_bytes!("../assets/icon-64.rgba");
+    winit::window::Icon::from_rgba(RGBA.to_vec(), 64, 64)
+        .map_err(|e| log::warn!("window icon: {e}"))
+        .ok()
 }
 
 /// A tree whose panes all started, or `None`.

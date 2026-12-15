@@ -29,6 +29,9 @@ Linux 额外依赖：一个可用的 Vulkan 或 OpenGL 驱动，以及 X11/Wayla
 
 - **Windows**：默认 shell 是 PowerShell 7（`pwsh.exe`），没装就用系统自带的 Windows PowerShell；通过 ConPTY 运行。命令块、当前目录、退出码同样可用（自动加载 PowerShell 集成脚本）。`Ctrl+C` 有选中文字时复制、否则中断命令，`Ctrl+V` 粘贴。默认字体依次尝试 Cascadia Mono、Consolas。Release 版不弹出控制台窗口。
 - **Linux**：默认字体依次尝试 DejaVu Sans Mono、Noto Sans Mono、Liberation Mono；剪贴板在 X11 和 Wayland 下都能用。
+- **桌面图标（Linux）**：把 `packaging/linux/shellscape.desktop` 复制到 `~/.local/share/applications/`，把 `packaging/icons/shellscape-256.png` 复制为 `~/.local/share/icons/hicolor/256x256/apps/shellscape.png`。
+
+应用图标由 `scripts/make-icons.py`（需要 Pillow）生成到 `packaging/icons/`（安装包用）、`packaging/macos/`（`bundle-macos.sh` 用）和窗口标题栏图标。
 
 ## 配置
 

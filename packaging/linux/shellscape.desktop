@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Shellscape
+GenericName=Terminal
+Comment=A terminal where commands drive and graphics enhance
+Exec=shellscape
+Icon=shellscape
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;terminal;ssh;command;prompt;
+StartupWMClass=shellscape

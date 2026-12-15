@@ -64,4 +64,4 @@ cd crates/shellscape-app && cargo packager --release --target <目标三元组> 
 
 - **代码签名**：macOS 安装包目前只有临时签名，首次打开需要在"系统设置 → 隐私与安全性"里点"仍要打开"；正式分发需要 Apple Developer ID 签名和公证（notarization），Windows 需要代码签名证书。证书准备好后放进仓库 Secrets，在 `release.yml` 里加签名步骤。
 - **应用内自动更新**：cargo-packager 自带更新签名（`cargo packager signer`），等有正式用户后再接。
-- 应用图标：现在是占位图标（`packaging/icons/`），设计好正式图标后替换同名文件即可。
+- 应用图标：`scripts/make-icons.py` 生成 `packaging/icons/` 下的全部文件，改图标就改这个脚本再运行一次。

@@ -49,7 +49,7 @@ publisher = "Shellscape"
 homepage = "https://github.com/AtlanticSalmon-fx/shellscape"
 category = "DeveloperTool"
 binaries = [{ path = "shellscape", main = true }]
-# Placeholder icon until a real one is designed.
+# Drawn by scripts/make-icons.py.
 icons = [
     "../../packaging/icons/shellscape-32.png",
     "../../packaging/icons/shellscape-128.png",
