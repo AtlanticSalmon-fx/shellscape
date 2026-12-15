@@ -31,6 +31,7 @@ pub enum Action {
     Find,
     /// Next match towards older (`true`) or newer output.
     FindStep(bool),
+    OpenPalette,
 }
 
 /// Config names of the actions, for `[keybindings]`.
@@ -65,6 +66,7 @@ const NAMES: &[(&str, Action)] = &[
     ("find", Action::Find),
     ("find-next", Action::FindStep(true)),
     ("find-prev", Action::FindStep(false)),
+    ("palette", Action::OpenPalette),
 ];
 
 pub fn action_by_name(name: &str) -> Option<Action> {
@@ -262,11 +264,16 @@ fn defaults(mac: bool) -> Vec<(String, Action)> {
         (format!("{p}+]"), Action::CycleTab(1)),
     ];
     if mac {
+        v.push(("cmd+p".into(), Action::OpenPalette));
+        v.push(("cmd+shift+p".into(), Action::OpenPalette));
         v.push(("cmd+q".into(), Action::Quit));
         v.push(("cmd+alt+shift+f".into(), Action::ToggleFoldAll));
         // Cmd+Shift+[ / ] is the macOS habit (Safari, iTerm2, Terminal).
         v.push(("cmd+shift+[".into(), Action::CycleTab(-1)));
         v.push(("cmd+shift+]".into(), Action::CycleTab(1)));
+    }
+    if !mac {
+        v.push(("ctrl+shift+p".into(), Action::OpenPalette));
     }
     for i in 1..=9 {
         v.push((format!("{p}+{i}"), Action::SelectTab(i - 1)));
@@ -506,6 +513,14 @@ mod tests {
             Some("Ctrl+Alt+Shift+G")
         );
         assert_eq!(other.accelerator(Action::Quit), None);
+        assert_eq!(
+            mac.accelerator(Action::OpenPalette).as_deref(),
+            Some("Cmd+Shift+P")
+        );
+        assert_eq!(
+            other.accelerator(Action::OpenPalette).as_deref(),
+            Some("Ctrl+Shift+P")
+        );
         let mut user = BTreeMap::new();
         user.insert("cmd+d".into(), Binding::Action("none".into()));
         user.insert("ctrl+alt+s".into(), Binding::Action("split-right".into()));

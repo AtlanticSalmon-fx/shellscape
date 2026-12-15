@@ -13,6 +13,7 @@ mod menu_model;
 mod mouse;
 mod notice;
 mod overlay;
+mod palette;
 mod script;
 mod search;
 mod shortcuts;
@@ -28,7 +29,7 @@ use shellscape_core::{
 };
 use shellscape_plugin::{NullHost, PluginHost};
 use shellscape_pty::{LocalPty, PtyOptions};
-use shellscape_render::{FontOptions, Frame, PaneView, Renderer, TabBar};
+use shellscape_render::{FontOptions, Frame, PaletteView, PaneView, Renderer, TabBar};
 use shellscape_ssh::{ConnectOptions, SshConfig};
 use shellscape_term::{SessionConfig, TermSession};
 use shortcuts::{Action, Bound, Keymap};
@@ -261,6 +262,8 @@ struct Frontend {
     menus: menu::Menus,
     /// What the open (or last) context menu applies to.
     context: Option<ContextTarget>,
+    /// The command palette, while open.
+    palette: Option<palette::Palette>,
 }
 
 impl Frontend {
@@ -483,6 +486,25 @@ impl Frontend {
         self.window.request_redraw();
     }
 
+    fn tab_titles(&self) -> Vec<String> {
+        self.workspace
+            .tabs()
+            .iter()
+            .map(|t| {
+                self.panes
+                    .get(&t.focused())
+                    .map_or_else(String::new, Pane::label)
+            })
+            .collect()
+    }
+
+    fn open_palette(&mut self, keys: &Keymap) {
+        let items = menu_model::palette_items(keys, &self.tab_titles());
+        self.palette = Some(palette::Palette::new(items));
+        self.preedit.clear();
+        self.window.request_redraw();
+    }
+
     /// Type a dropped file's path (shell-quoted) into the focused pane.
     fn drop_file(&self, path: &str) {
         let session = &self.focused().session;
@@ -558,7 +580,8 @@ impl Frontend {
                 s.highlight(&mut snap);
                 s.draw_bar(&mut snap);
             }
-            if id == focus && pane.search.is_none() {
+            // While the palette is open, the IME composes into it.
+            if id == focus && pane.search.is_none() && self.palette.is_none() {
                 ime::overlay(&mut snap, &self.preedit, self.preedit_caret);
             }
             if id == focus
@@ -568,16 +591,26 @@ impl Frontend {
             }
             frames.push((id, rect, snap, decorations));
         }
-        let titles: Vec<String> = self
-            .workspace
-            .tabs()
-            .iter()
-            .map(|t| {
-                self.panes
-                    .get(&t.focused())
-                    .map_or_else(String::new, Pane::label)
-            })
-            .collect();
+        let titles = self.tab_titles();
+        let palette_rows: Vec<(String, Option<String>)>;
+        let palette_query: String;
+        let palette_view = match &self.palette {
+            Some(p) => {
+                let (rows, selected) = p.visible();
+                palette_rows = rows
+                    .iter()
+                    .map(|i| (i.label.clone(), i.hint.clone()))
+                    .collect();
+                palette_query = format!("{}{}", p.query, self.preedit);
+                Some(PaletteView {
+                    query: &palette_query,
+                    placeholder: "输入命令名称搜索，例如“分屏”或 split",
+                    rows: &palette_rows,
+                    selected,
+                })
+            }
+            None => None,
+        };
         let tab_bar = (titles.len() > 1).then(|| TabBar {
             titles: &titles,
             active: self.workspace.active_index(),
@@ -592,7 +625,10 @@ impl Frontend {
                 focused: *id == focus,
             })
             .collect();
-        match self.renderer.render(&views, tab_bar.as_ref()) {
+        match self
+            .renderer
+            .render(&views, tab_bar.as_ref(), palette_view.as_ref())
+        {
             // Not drawn: try again now, or when the window shows again
             // (see the Occluded/Focused events).
             Ok(Frame::Retry) => self.window.request_redraw(),
@@ -719,6 +755,7 @@ impl App {
             notice: None,
             menus: menu::Menus::install(self.proxy.clone(), &self.keymap),
             context: None,
+            palette: None,
         });
         Ok(())
     }
@@ -805,6 +842,11 @@ impl App {
                     pane.search_step(older);
                 }
             }
+            Action::OpenPalette => {
+                if ui.palette.take().is_none() {
+                    ui.open_palette(&self.keymap);
+                }
+            }
         }
         ui.window.request_redraw();
         true
@@ -841,6 +883,18 @@ impl App {
         });
     }
 
+    /// Run the palette's selected command and close it.
+    fn palette_run(&mut self, el: &ActiveEventLoop) {
+        let Some(ui) = &mut self.ui else { return };
+        let Some(p) = ui.palette.take() else { return };
+        ui.window.request_redraw();
+        if let Some(item) = p.chosen() {
+            log::info!("palette: {}", item.id);
+            let id = item.id.clone();
+            self.menu_item(el, &id);
+        }
+    }
+
     fn menu_item(&mut self, el: &ActiveEventLoop, id: &str) {
         if id.starts_with("ctx-") {
             if let Some(ui) = &mut self.ui {
@@ -874,6 +928,16 @@ impl App {
                 self.menu_item(el, &id);
             }
             script::Step::Drop(path) => ui.drop_file(&path),
+            script::Step::PaletteQuery(q) => {
+                if let Some(p) = &mut ui.palette {
+                    p.set_query(&q);
+                    let (rows, sel) = p.visible();
+                    let ids: Vec<&str> = rows.iter().map(|i| i.id.as_str()).collect();
+                    log::info!("palette {q:?}: {ids:?} selected {sel}");
+                    ui.window.request_redraw();
+                }
+            }
+            script::Step::PaletteRun => self.palette_run(el),
             script::Step::Wait(_) => {}
             script::Step::Find(text) => {
                 let regex = ui.search_regex;
@@ -1062,6 +1126,13 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                         ui.search_key(search::KeyOutcome::Edited);
                     }
+                    Ime::Commit(text) if ui.palette.is_some() => {
+                        ui.preedit.clear();
+                        ui.preedit_caret = None;
+                        if let Some(p) = &mut ui.palette {
+                            p.push_str(&text);
+                        }
+                    }
                     Ime::Commit(text) => {
                         ui.preedit.clear();
                         ui.preedit_caret = None;
@@ -1087,6 +1158,11 @@ impl ApplicationHandler<UserEvent> for App {
                 let pressed = state == ElementState::Pressed;
                 self.held = pressed.then_some(button);
 
+                if pressed && ui.palette.take().is_some() {
+                    // Clicking outside the palette closes it.
+                    ui.window.request_redraw();
+                    return;
+                }
                 if pressed {
                     if let Some(tab) = ui.tab_at(self.mouse_pos) {
                         ui.workspace.select_tab(tab);
@@ -1211,6 +1287,38 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             // While composing, keys belong to the IME, not the program.
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed
+                    && ui.preedit.is_empty()
+                    && ui.palette.is_some() =>
+            {
+                use winit::keyboard::{Key, NamedKey};
+                let toggle = matches!(
+                    event.physical_key,
+                    PhysicalKey::Code(code)
+                        if self.keymap.lookup(code, self.mods)
+                            == Some(&Bound::Action(Action::OpenPalette))
+                );
+                let Some(p) = &mut ui.palette else { return };
+                match &event.logical_key {
+                    Key::Named(NamedKey::Escape) => ui.palette = None,
+                    Key::Named(NamedKey::Enter) => return self.palette_run(el),
+                    Key::Named(NamedKey::ArrowUp) => p.move_by(-1),
+                    Key::Named(NamedKey::ArrowDown) => p.move_by(1),
+                    Key::Named(NamedKey::Backspace) => p.backspace(),
+                    // The palette shortcut again closes it.
+                    _ if toggle => ui.palette = None,
+                    _ => {
+                        if let Some(text) = &event.text
+                            && !self.mods.super_key()
+                            && !self.mods.control_key()
+                        {
+                            p.push_str(text);
+                        }
+                    }
+                }
+                ui.window.request_redraw();
+            }
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && ui.preedit.is_empty() =>
             {

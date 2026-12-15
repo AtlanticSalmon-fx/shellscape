@@ -40,6 +40,10 @@ pub enum Step {
     },
     /// Pretend a file was dropped on the window.
     Drop(String),
+    /// Type into the open command palette.
+    PaletteQuery(String),
+    /// Run the palette's selected command.
+    PaletteRun,
 }
 
 pub fn parse(script: &str) -> Result<Vec<Step>, String> {
@@ -91,6 +95,9 @@ pub fn parse_step(s: &str) -> Result<Step, String> {
         "find-prev" => Step::Action(Action::FindStep(false)),
         "find-regex" => Step::FindRegex,
         "find-close" => Step::FindClose,
+        "palette" => Step::Action(Action::OpenPalette),
+        "palette-query" => Step::PaletteQuery(arg.unwrap_or_default().to_owned()),
+        "palette-run" => Step::PaletteRun,
         "ctx" => {
             let (row, id) = arg.and_then(|a| a.split_once(':')).ok_or_else(bad)?;
             Step::Context {

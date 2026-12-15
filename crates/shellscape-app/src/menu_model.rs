@@ -76,6 +76,8 @@ pub fn menubar(keys: &Keymap) -> Vec<(&'static str, Vec<Entry>)> {
         (
             "显示",
             vec![
+                item("palette", "命令面板…", keys),
+                Separator,
                 item("prev-prompt", "上一个提示符", keys),
                 item("next-prompt", "下一个提示符", keys),
                 Separator,
@@ -152,6 +154,52 @@ pub fn context_menu(info: &ContextInfo, keys: &Keymap) -> Vec<Entry> {
     v
 }
 
+/// English words to search each command by, beyond its id.
+fn keywords(id: &str) -> &'static str {
+    match id {
+        "copy-last-output" => "output result",
+        "split-right" => "vertical pane",
+        "split-down" => "horizontal pane",
+        "close" => "pane tab exit kill",
+        "fold" | "fold-all" => "collapse expand unfold output",
+        "prev-prompt" | "next-prompt" => "jump command block",
+        "palette" => "command search",
+        _ => "",
+    }
+}
+
+/// Everything the command palette offers: menu bar commands, then tabs.
+pub fn palette_items(keys: &Keymap, tabs: &[String]) -> Vec<crate::palette::Item> {
+    let mut out = Vec::new();
+    for (menu, entries) in menubar(keys) {
+        for e in entries {
+            if let Entry::Item {
+                id, label, accel, ..
+            } = e
+            {
+                if id == "palette" {
+                    continue;
+                }
+                out.push(crate::palette::Item {
+                    id: id.to_owned(),
+                    label: format!("{menu}：{label}"),
+                    keywords: format!("{} {}", id.replace('-', " "), keywords(id)),
+                    hint: accel,
+                });
+            }
+        }
+    }
+    for (i, title) in tabs.iter().enumerate() {
+        out.push(crate::palette::Item {
+            id: format!("tab:{}", i + 1),
+            label: format!("切换到标签页 {}：{title}", i + 1),
+            keywords: format!("tab {title}"),
+            hint: keys.accelerator(Action::SelectTab(i)),
+        });
+    }
+    out
+}
+
 /// The action behind a (non-context) menu id.
 pub fn action(id: &str) -> Option<Action> {
     match parse_step(id) {
@@ -179,6 +227,21 @@ mod tests {
                     assert!(accel.is_some(), "{id} should show a shortcut");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn palette_lists_commands_and_tabs() {
+        let items = palette_items(&keys(), &["~".into(), "vim".into()]);
+        assert!(items.iter().all(|i| i.id != "palette"));
+        let split = items.iter().find(|i| i.id == "split-right").unwrap();
+        assert_eq!(split.label, "Shell：左右分屏");
+        assert_eq!(split.hint.as_deref(), Some("Cmd+D"));
+        let tab = items.iter().find(|i| i.id == "tab:2").unwrap();
+        assert_eq!(tab.label, "切换到标签页 2：vim");
+        assert_eq!(tab.hint.as_deref(), Some("Cmd+2"));
+        for i in &items {
+            assert!(action(&i.id).is_some(), "{} runs nothing", i.id);
         }
     }
 

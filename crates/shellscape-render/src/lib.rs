@@ -56,6 +56,17 @@ pub struct TabBar<'a> {
     pub active: usize,
 }
 
+/// A floating list with a search field (the command palette), drawn above
+/// everything else.
+pub struct PaletteView<'a> {
+    pub query: &'a str,
+    /// Shown while the query is empty.
+    pub placeholder: &'a str,
+    /// Label and right-aligned hint (shortcut) of each visible row.
+    pub rows: &'a [(String, Option<String>)],
+    pub selected: usize,
+}
+
 /// What happened to a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Frame {
@@ -119,6 +130,11 @@ pub struct Renderer {
     viewport: Viewport,
     atlas: TextAtlas,
     text: TextRenderer,
+    /// Second layer, above the terminal text (command palette).
+    overlay_rects: RectPipeline,
+    overlay_text: TextRenderer,
+    /// Shaped palette text for the current frame.
+    palette_text: Vec<(Buffer, f32, f32)>,
     /// Shaped rows per pane id.
     rows: HashMap<u64, Vec<RowCache>>,
     /// Shaped tab titles for the current frame: (buffer, left, top).
@@ -196,6 +212,9 @@ impl Renderer {
         let mut atlas = TextAtlas::new(&device, &queue, &cache, format);
         let text = TextRenderer::new(&mut atlas, &device, wgpu::MultisampleState::default(), None);
         let rects = RectPipeline::new(&device, format);
+        let overlay_rects = RectPipeline::new(&device, format);
+        let overlay_text =
+            TextRenderer::new(&mut atlas, &device, wgpu::MultisampleState::default(), None);
 
         let mut r = Self {
             surface,
@@ -207,6 +226,9 @@ impl Renderer {
             viewport,
             atlas,
             text,
+            overlay_rects,
+            overlay_text,
+            palette_text: Vec::new(),
             rows: HashMap::new(),
             tab_text: Vec::new(),
             rects,
@@ -565,8 +587,118 @@ impl Renderer {
         }
     }
 
-    /// Draw a frame: optional tab bar, then each pane in its rectangle.
-    pub fn render(&mut self, panes: &[PaneView], tab_bar: Option<&TabBar>) -> Result<Frame> {
+    fn shape_line(&mut self, text: &str, color: Rgb, width: f32) -> Buffer {
+        let metrics = self.metrics();
+        let family = match &self.font.family {
+            Some(f) => Family::Name(f),
+            None => Family::Monospace,
+        };
+        let mut attrs = Attrs::new().family(family).color(to_gcolor(color));
+        if let Some(cjk) = &self.cjk_family
+            && text.chars().any(is_cjk)
+        {
+            attrs = attrs.family(Family::Name(cjk));
+        }
+        let mut buffer = Buffer::new(&mut self.font_system, metrics);
+        buffer.set_wrap(Wrap::None);
+        buffer.set_size(Some(width), Some(metrics.line_height));
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut self.font_system, false);
+        buffer
+    }
+
+    /// Lay out the palette: rects into `rects`, text into `palette_text`.
+    fn palette(&mut self, p: &PaletteView, fg: Rgb, bg: Rgb, rects: &mut Vec<Rect>) {
+        self.palette_text.clear();
+        let (w, h) = self.surface_size();
+        let (cw, ch) = (self.cell_w, self.cell_h);
+        let pw = (cw * 70.0).min(w - 4.0 * cw).max(cw * 10.0).round();
+        let row_h = (ch * 1.5).round();
+        let x = ((w - pw) / 2.0).round();
+        let y = (h * 0.12).round().min(ch * 6.0);
+        let ph = row_h * (p.rows.len() as f32 + 1.0) + ch * 0.5;
+        let border = self.scale.round().max(1.0);
+        let panel = mix(fg, bg, 0.1);
+        // Shadow, border, panel, search field.
+        rects.push(Rect {
+            x: x - 6.0 * border,
+            y: y - 2.0 * border,
+            w: pw + 12.0 * border,
+            h: ph + 12.0 * border,
+            color: Rgb::new(0, 0, 0),
+            alpha: 0.35,
+        });
+        rects.push(Rect {
+            x: x - border,
+            y: y - border,
+            w: pw + 2.0 * border,
+            h: ph + 2.0 * border,
+            color: mix(fg, bg, 0.3),
+            alpha: 1.0,
+        });
+        rects.push(Rect {
+            x,
+            y,
+            w: pw,
+            h: ph,
+            color: panel,
+            alpha: 1.0,
+        });
+        rects.push(Rect {
+            x,
+            y: y + row_h,
+            w: pw,
+            h: border,
+            color: mix(fg, bg, 0.3),
+            alpha: 1.0,
+        });
+        let pad_x = cw;
+        let text_y = |row: f32| y + row * row_h + ((row_h - ch) / 2.0).round();
+        let (query, qcolor) = if p.query.is_empty() {
+            (p.placeholder.to_owned(), mix(fg, bg, 0.45))
+        } else {
+            (format!("{}▏", p.query), fg)
+        };
+        let buf = self.shape_line(&query, qcolor, pw - 2.0 * pad_x);
+        self.palette_text.push((buf, x + pad_x, text_y(0.0)));
+        for (i, (label, hint)) in p.rows.iter().enumerate() {
+            let row = i as f32 + 1.0;
+            if i == p.selected {
+                rects.push(Rect {
+                    x: x + border * 2.0,
+                    y: y + row * row_h + ch * 0.25,
+                    w: pw - border * 4.0,
+                    h: row_h,
+                    color: ACCENT,
+                    alpha: 0.35,
+                });
+            }
+            let hint_cells = hint.as_deref().map_or(0, |h| h.chars().count() + 2);
+            let max = ((pw - 2.0 * pad_x) / cw) as usize;
+            let label = truncate(label, max.saturating_sub(hint_cells));
+            let buf = self.shape_line(&label, fg, pw - 2.0 * pad_x);
+            self.palette_text
+                .push((buf, x + pad_x, text_y(row) + ch * 0.25));
+            if let Some(hint) = hint {
+                let hw = hint.chars().count() as f32 * cw;
+                // Dimmed, but less so on the highlighted row so it stays
+                // readable against the accent.
+                let dim = if i == p.selected { 0.85 } else { 0.55 };
+                let buf = self.shape_line(hint, mix(fg, bg, dim), hw + cw);
+                self.palette_text
+                    .push((buf, x + pw - pad_x - hw, text_y(row) + ch * 0.25));
+            }
+        }
+    }
+
+    /// Draw a frame: optional tab bar, then each pane in its rectangle,
+    /// then the palette on top.
+    pub fn render(
+        &mut self,
+        panes: &[PaneView],
+        tab_bar: Option<&TabBar>,
+        palette: Option<&PaletteView>,
+    ) -> Result<Frame> {
         let Some(first) = panes.first() else {
             return Ok(Frame::Drawn);
         };
@@ -590,6 +722,11 @@ impl Renderer {
         match tab_bar {
             Some(bar) => self.tab_bar(bar, fg, bg, &mut rects),
             None => self.tab_text.clear(),
+        }
+        let mut overlay = Vec::new();
+        match palette {
+            Some(p) => self.palette(p, fg, bg, &mut overlay),
+            None => self.palette_text.clear(),
         }
 
         // --- text: per-row segments, re-shaped only when the row changes
@@ -655,6 +792,37 @@ impl Renderer {
             .context("prepare text")?;
         self.rects
             .prepare(&self.device, &self.queue, width, height, &rects);
+        let full = TextBounds {
+            left: 0,
+            top: 0,
+            right: width as i32,
+            bottom: height as i32,
+        };
+        let palette_areas = self
+            .palette_text
+            .iter()
+            .map(|(buffer, left, top)| TextArea {
+                buffer,
+                left: *left,
+                top: *top,
+                scale: 1.0,
+                bounds: full,
+                default_color: to_gcolor(fg),
+                custom_glyphs: &[],
+            });
+        self.overlay_text
+            .prepare(
+                &self.device,
+                &self.queue,
+                &mut self.font_system,
+                &mut self.atlas,
+                &self.viewport,
+                palette_areas,
+                &mut self.swash_cache,
+            )
+            .context("prepare overlay text")?;
+        self.overlay_rects
+            .prepare(&self.device, &self.queue, width, height, &overlay);
 
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) => f,
@@ -701,6 +869,10 @@ impl Renderer {
             self.text
                 .render(&self.atlas, &self.viewport, &mut pass)
                 .context("render text")?;
+            self.overlay_rects.render(&mut pass);
+            self.overlay_text
+                .render(&self.atlas, &self.viewport, &mut pass)
+                .context("render overlay text")?;
         }
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(frame);
