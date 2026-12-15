@@ -28,7 +28,7 @@ use anyhow::Result;
 use shellscape_config::Config;
 use shellscape_core::{
     BlockId, BlockState, CellSide, Closed, CoreEvent, GridPoint, Rect, RowSource, ScreenSnapshot,
-    SelectionKind, Session, SessionId, Theme, Transport, WindowSize, Workspace,
+    SelectionKind, Session, SessionId, SplitDir, Theme, Transport, WindowSize, Workspace,
 };
 use shellscape_plugin::{NullHost, PluginHost};
 use shellscape_pty::{LocalPty, PtyOptions};
@@ -90,8 +90,6 @@ impl Spawner {
         cwd: Option<String>,
         remote: Option<&str>,
     ) -> Result<(SessionId, TermSession)> {
-        let id = SessionId(self.next_id);
-        self.next_id += 1;
         let transport: Box<dyn Transport> = match remote {
             // Connects in the background; host-key questions and passwords
             // are asked inside the pane.
@@ -110,6 +108,17 @@ impl Spawner {
                 size,
             )?),
         };
+        self.start(size, transport)
+    }
+
+    /// Run a session on any transport (shell, SSH, monitor dashboard, …).
+    fn start(
+        &mut self,
+        size: WindowSize,
+        transport: Box<dyn Transport>,
+    ) -> Result<(SessionId, TermSession)> {
+        let id = SessionId(self.next_id);
+        self.next_id += 1;
         let proxy = self.proxy.clone();
         let session = TermSession::spawn(
             id,
@@ -493,18 +502,54 @@ impl Frontend {
         self.spawn_with(remote)
     }
 
-    /// Start a shell sized like the focused pane; `remote` = SSH destination.
-    fn spawn_with(&mut self, remote: Option<String>) -> Option<SessionId> {
+    /// Size of the focused pane, for a new one.
+    fn focused_size(&self) -> WindowSize {
         let (cw, ch) = self.renderer.cell_size();
         let focused = self.focused();
-        let size = WindowSize {
+        WindowSize {
             cols: focused.grid.0,
             rows: focused.grid.1,
             cell_width: cw as u16,
             cell_height: ch as u16,
+        }
+    }
+
+    /// Start a shell sized like the focused pane; `remote` = SSH destination.
+    fn spawn_with(&mut self, remote: Option<String>) -> Option<SessionId> {
+        let size = self.focused_size();
+        let cwd = self.focused().session.cwd();
+        let started = self.spawner.spawn(size, cwd, remote.as_deref());
+        self.add_pane(started, size, remote)
+    }
+
+    /// Open the resource monitor for the focused pane's server as a split.
+    /// `Err` explains why it can't (not a remote pane, not connected).
+    fn open_monitor(&mut self) -> std::result::Result<(), String> {
+        let Some(dest) = self.focused().remote.clone() else {
+            return Err("资源监控需要先连上服务器（当前是本地窗格）".into());
         };
-        let cwd = focused.session.cwd();
-        match self.spawner.spawn(size, cwd, remote.as_deref()) {
+        let opts = ConnectOptions::for_destination(&SshConfig::load_user(), &dest);
+        let Some(client) = shellscape_ssh::shared_client(&opts) else {
+            return Err(format!("还没连上 {dest}"));
+        };
+        let size = self.focused_size();
+        let pane = shellscape_ssh::MonitorPane::open(client, size);
+        let started = self.spawner.start(size, Box::new(pane));
+        let id = self
+            .add_pane(started, size, Some(dest))
+            .ok_or("资源监控没能打开")?;
+        self.workspace.split(id, SplitDir::Right);
+        self.relayout();
+        Ok(())
+    }
+
+    fn add_pane(
+        &mut self,
+        started: Result<(SessionId, TermSession)>,
+        size: WindowSize,
+        remote: Option<String>,
+    ) -> Option<SessionId> {
+        match started {
             Ok((id, session)) => {
                 self.panes.insert(
                     id,
@@ -1142,6 +1187,11 @@ impl App {
     fn menu_item(&mut self, el: &ActiveEventLoop, id: &str) {
         if let Some(dest) = menu_model::ssh_destination(id) {
             self.open_ssh_tab(dest);
+        } else if id == menu_model::REMOTE_MONITOR {
+            let r = self.ui.as_mut().map(Frontend::open_monitor);
+            if let Some(Err(msg)) = r {
+                self.show_notice(notice::Notice::new(msg, true));
+            }
         } else if id.starts_with("ctx-") {
             if let Some(ui) = &mut self.ui {
                 ui.context_action(id, &mut self.clipboard);

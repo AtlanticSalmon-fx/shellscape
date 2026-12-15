@@ -23,6 +23,7 @@ pub mod client;
 pub mod config;
 pub mod interactive;
 pub mod monitor;
+pub mod monitor_view;
 pub mod sftp;
 pub mod shell;
 
@@ -32,5 +33,6 @@ pub use client::{
 pub use config::{HostConfig, SshConfig};
 pub use interactive::{connect_in_terminal, shared_client};
 pub use monitor::{Monitor, MonitorHandle, Snapshot};
+pub use monitor_view::MonitorPane;
 pub use sftp::{EntryKind, Progress, RemoteEntry, RemoteFs};
 pub use shell::SshShell;

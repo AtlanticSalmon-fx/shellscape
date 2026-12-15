@@ -58,7 +58,7 @@ pub enum SshError {
     },
     #[error("cancelled")]
     Cancelled,
-    #[error("not supported: {0}")]
+    #[error("{0}")]
     Unsupported(String),
 }
 

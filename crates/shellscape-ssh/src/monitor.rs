@@ -472,9 +472,9 @@ impl Monitor {
         let raw = parse_sample(&out.stdout_str());
         if raw.os != "Linux" {
             return Err(SshError::Unsupported(format!(
-                "resource monitor needs Linux /proc (server is {})",
+                "资源监控目前只支持 Linux 服务器（这台是 {}）",
                 if raw.os.is_empty() {
-                    "unknown"
+                    "未知系统"
                 } else {
                     &raw.os
                 }

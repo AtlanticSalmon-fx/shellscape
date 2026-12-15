@@ -54,8 +54,26 @@ pub fn ssh_destination(id: &str) -> Option<&str> {
     id.strip_prefix(SSH_PREFIX).filter(|d| !d.is_empty())
 }
 
-/// "连接" menu: one item per host alias in `~/.ssh/config`.
+/// Opens the resource monitor for the focused pane's server.
+pub const REMOTE_MONITOR: &str = "remote-monitor";
+
+/// "连接" menu: the monitor for the current server, then one item per host
+/// alias in `~/.ssh/config`.
 pub fn connections(hosts: &[String]) -> Vec<Entry> {
+    let mut v = vec![
+        Entry::Item {
+            id: REMOTE_MONITOR.into(),
+            label: "当前服务器的资源监控".into(),
+            accel: None,
+            enabled: true,
+        },
+        Entry::Separator,
+    ];
+    v.extend(host_entries(hosts));
+    v
+}
+
+fn host_entries(hosts: &[String]) -> Vec<Entry> {
     if hosts.is_empty() {
         return vec![Entry::Item {
             id: SSH_PREFIX.into(),
@@ -238,6 +256,9 @@ pub fn palette_items(
                 }
                 let words = match ssh_destination(&id) {
                     Some(host) => format!("ssh connect remote server {host}"),
+                    None if id == REMOTE_MONITOR => {
+                        "monitor cpu memory disk network top process server ssh".into()
+                    }
                     None => format!("{} {}", id.replace('-', " "), keywords(&id)),
                 };
                 out.push(crate::palette::Item {
@@ -282,7 +303,7 @@ mod tests {
         for (_, entries) in menubar(&keys, &["web".into()]) {
             for e in entries {
                 if let Entry::Item { id, accel, .. } = e {
-                    if ssh_destination(&id).is_some() {
+                    if ssh_destination(&id).is_some() || id == REMOTE_MONITOR {
                         continue;
                     }
                     let a = action(&id).unwrap_or_else(|| panic!("{id} has no action"));
@@ -310,7 +331,9 @@ mod tests {
         assert_eq!(tab.hint.as_deref(), Some("Cmd+2"));
         for i in &items {
             assert!(
-                action(&i.id).is_some() || ssh_destination(&i.id).is_some(),
+                action(&i.id).is_some()
+                    || ssh_destination(&i.id).is_some()
+                    || i.id == REMOTE_MONITOR,
                 "{} runs nothing",
                 i.id
             );
@@ -360,6 +383,7 @@ mod tests {
     #[test]
     fn connections_menu_lists_ssh_hosts() {
         let m = connections(&["web".into(), "db-1".into()]);
+        assert!(matches!(&m[0], Entry::Item { id, .. } if id == REMOTE_MONITOR));
         let ids: Vec<_> = m
             .iter()
             .filter_map(|e| match e {
@@ -369,14 +393,18 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            vec![("ssh:web".into(), true), ("ssh:db-1".into(), true)]
+            vec![
+                (REMOTE_MONITOR.into(), true),
+                ("ssh:web".into(), true),
+                ("ssh:db-1".into(), true)
+            ]
         );
         assert_eq!(ssh_destination("ssh:db-1"), Some("db-1"));
         assert_eq!(ssh_destination("ssh:"), None);
         assert_eq!(ssh_destination("copy"), None);
         // No hosts: one disabled hint.
         assert!(matches!(
-            connections(&[]).as_slice(),
+            host_entries(&[]).as_slice(),
             [Entry::Item { enabled: false, .. }]
         ));
     }
