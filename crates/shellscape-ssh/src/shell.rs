@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 
 use crate::client::{SshClient, SshError, runtime};
 
-enum Cmd {
+pub(crate) enum Cmd {
     Data(Vec<u8>),
     Resize(WindowSize),
 }
@@ -24,9 +24,124 @@ pub struct SshShell {
     host: String,
     cmd_tx: mpsc::UnboundedSender<Cmd>,
     reader: Option<ChannelReader>,
-    exit: Arc<Mutex<Option<i32>>>,
+    exit: ExitSlot,
     // Keeps the connection alive as long as the shell is.
-    _client: SshClient,
+    _client: Option<SshClient>,
+}
+
+pub(crate) type Output = std_mpsc::Sender<Vec<u8>>;
+pub(crate) type Input = mpsc::UnboundedReceiver<Cmd>;
+pub(crate) type ExitSlot = Arc<Mutex<Option<i32>>>;
+
+/// Plumbing shared by [`SshShell`] variants: the std side the terminal
+/// engine uses, and the async side the pump tasks use.
+pub(crate) fn pipes() -> (SshShellParts, Output, Input) {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Cmd>();
+    let (data_tx, data_rx) = std_mpsc::channel::<Vec<u8>>();
+    let parts = SshShellParts {
+        cmd_tx,
+        reader: ChannelReader {
+            rx: data_rx,
+            pending: Vec::new(),
+            pos: 0,
+        },
+        exit: Arc::new(Mutex::new(None)),
+    };
+    (parts, data_tx, cmd_rx)
+}
+
+pub(crate) struct SshShellParts {
+    cmd_tx: mpsc::UnboundedSender<Cmd>,
+    reader: ChannelReader,
+    pub(crate) exit: ExitSlot,
+}
+
+impl SshShellParts {
+    pub(crate) fn into_shell(self, host: String, client: Option<SshClient>) -> SshShell {
+        SshShell {
+            host,
+            cmd_tx: self.cmd_tx,
+            reader: Some(self.reader),
+            exit: self.exit,
+            _client: client,
+        }
+    }
+}
+
+/// Open a PTY shell on `client` and pump it between `output` and `input`
+/// until it closes. Returns once the shell is running.
+pub(crate) async fn attach_shell(
+    client: &SshClient,
+    size: WindowSize,
+    output: Output,
+    mut input: Input,
+    exit: ExitSlot,
+) -> Result<(), SshError> {
+    let ch = client.handle.channel_open_session().await?;
+    // Best effort: many servers only accept LANG/LC_* (AcceptEnv).
+    let _ = ch.set_env(false, "COLORTERM", "truecolor").await;
+    ch.request_pty(
+        true,
+        "xterm-256color",
+        size.cols.into(),
+        size.rows.into(),
+        pixels(size.cols, size.cell_width),
+        pixels(size.rows, size.cell_height),
+        &[],
+    )
+    .await?;
+    ch.request_shell(true).await?;
+
+    let (mut read_half, write_half) = ch.split();
+
+    // Writer: keystrokes and resizes, in order.
+    tokio::spawn(async move {
+        while let Some(cmd) = input.recv().await {
+            let r = match cmd {
+                Cmd::Data(bytes) => write_half.data_bytes(bytes).await,
+                Cmd::Resize(s) => {
+                    write_half
+                        .window_change(
+                            s.cols.into(),
+                            s.rows.into(),
+                            pixels(s.cols, s.cell_width),
+                            pixels(s.rows, s.cell_height),
+                        )
+                        .await
+                }
+            };
+            if r.is_err() {
+                break;
+            }
+        }
+        let _ = write_half.eof().await;
+    });
+
+    // Reader: output (stdout and stderr both go to the screen). It also
+    // keeps the connection alive for as long as the shell runs.
+    let keep_alive = client.clone();
+    tokio::spawn(async move {
+        let _keep_alive = keep_alive;
+        while let Some(msg) = read_half.wait().await {
+            match msg {
+                ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+                    if output.send(data.to_vec()).is_err() {
+                        break;
+                    }
+                }
+                ChannelMsg::ExitStatus { exit_status } => {
+                    *exit.lock().unwrap() = Some(exit_status as i32);
+                }
+                ChannelMsg::ExitSignal { .. } => {
+                    exit.lock().unwrap().get_or_insert(-1);
+                }
+                ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        // Dropping `output` makes the reader see EOF.
+    });
+    Ok(())
 }
 
 impl SshClient {
@@ -34,83 +149,9 @@ impl SshClient {
     pub fn open_shell(&self, size: WindowSize) -> Result<SshShell, SshError> {
         let client = self.clone();
         runtime().block_on(async move {
-            let ch = client.handle.channel_open_session().await?;
-            // Best effort: many servers only accept LANG/LC_* (AcceptEnv).
-            let _ = ch.set_env(false, "COLORTERM", "truecolor").await;
-            ch.request_pty(
-                true,
-                "xterm-256color",
-                size.cols.into(),
-                size.rows.into(),
-                pixels(size.cols, size.cell_width),
-                pixels(size.rows, size.cell_height),
-                &[],
-            )
-            .await?;
-            ch.request_shell(true).await?;
-
-            let (mut read_half, write_half) = ch.split();
-            let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Cmd>();
-            let (data_tx, data_rx) = std_mpsc::channel::<Vec<u8>>();
-            let exit = Arc::new(Mutex::new(None));
-
-            // Writer: keystrokes and resizes, in order.
-            tokio::spawn(async move {
-                while let Some(cmd) = cmd_rx.recv().await {
-                    let r = match cmd {
-                        Cmd::Data(bytes) => write_half.data_bytes(bytes).await,
-                        Cmd::Resize(s) => {
-                            write_half
-                                .window_change(
-                                    s.cols.into(),
-                                    s.rows.into(),
-                                    pixels(s.cols, s.cell_width),
-                                    pixels(s.rows, s.cell_height),
-                                )
-                                .await
-                        }
-                    };
-                    if r.is_err() {
-                        break;
-                    }
-                }
-                let _ = write_half.eof().await;
-            });
-
-            // Reader: output (stdout and stderr both go to the screen).
-            let exit_w = exit.clone();
-            tokio::spawn(async move {
-                while let Some(msg) = read_half.wait().await {
-                    match msg {
-                        ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
-                            if data_tx.send(data.to_vec()).is_err() {
-                                break;
-                            }
-                        }
-                        ChannelMsg::ExitStatus { exit_status } => {
-                            *exit_w.lock().unwrap() = Some(exit_status as i32);
-                        }
-                        ChannelMsg::ExitSignal { .. } => {
-                            exit_w.lock().unwrap().get_or_insert(-1);
-                        }
-                        ChannelMsg::Close => break,
-                        _ => {}
-                    }
-                }
-                // Dropping data_tx makes the reader see EOF.
-            });
-
-            Ok(SshShell {
-                host: client.host().alias.clone(),
-                cmd_tx,
-                reader: Some(ChannelReader {
-                    rx: data_rx,
-                    pending: Vec::new(),
-                    pos: 0,
-                }),
-                exit,
-                _client: client,
-            })
+            let (parts, output, input) = pipes();
+            attach_shell(&client, size, output, input, parts.exit.clone()).await?;
+            Ok(parts.into_shell(client.host().alias.clone(), Some(client)))
         })
     }
 }

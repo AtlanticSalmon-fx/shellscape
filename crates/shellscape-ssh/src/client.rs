@@ -12,9 +12,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use russh::client::{self, Handle};
+use russh::client::AuthResult;
+use russh::client::{self, Handle, KeyboardInteractiveAuthResponse};
 use russh::keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{ChannelMsg, Disconnect};
+use russh::{MethodKind, MethodSet};
 use tokio::runtime::Runtime;
 
 use crate::config::HostConfig;
@@ -41,6 +43,9 @@ pub enum SshError {
         user: String,
         host: String,
         tried: String,
+        /// The server accepts passwords (directly or keyboard-interactive),
+        /// so asking the user for one may help.
+        password_allowed: bool,
     },
     #[error("ssh: {0}")]
     Protocol(String),
@@ -268,7 +273,7 @@ impl SshClient {
         runtime().block_on(Self::connect_async(opts.clone()))
     }
 
-    async fn connect_async(opts: ConnectOptions) -> Result<Self, SshError> {
+    pub(crate) async fn connect_async(opts: ConnectOptions) -> Result<Self, SshError> {
         let host = opts.host.clone();
         if host.proxy_jump.is_some() {
             log::warn!(
@@ -314,16 +319,21 @@ impl SshClient {
         };
 
         let mut tried = Vec::new();
-        if authenticate(&mut handle, &user, &opts, &mut tried).await? {
+        let mut methods = None;
+        if authenticate(&mut handle, &user, &opts, &mut tried, &mut methods).await? {
             Ok(Self {
                 handle: Arc::new(handle),
                 host,
                 user,
             })
         } else {
+            let password_allowed = methods.as_ref().is_none_or(|m: &MethodSet| {
+                m.contains(&MethodKind::Password) || m.contains(&MethodKind::KeyboardInteractive)
+            });
             Err(SshError::AuthFailed {
                 user,
                 host: host.alias,
+                password_allowed,
                 tried: if tried.is_empty() {
                     "nothing".into()
                 } else {
@@ -375,7 +385,7 @@ impl SshClient {
     }
 }
 
-fn local_user() -> String {
+pub(crate) fn local_user() -> String {
     std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_else(|_| "root".into())
@@ -414,7 +424,17 @@ async fn authenticate(
     user: &str,
     opts: &ConnectOptions,
     tried: &mut Vec<String>,
+    methods: &mut Option<MethodSet>,
 ) -> Result<bool, SshError> {
+    // Like OpenSSH, ask with "none" first: it tells us which methods the
+    // server accepts (and a few servers let us straight in).
+    match handle.authenticate_none(user).await? {
+        AuthResult::Success => return Ok(true),
+        AuthResult::Failure {
+            remaining_methods, ..
+        } => *methods = Some(remaining_methods),
+    }
+    let allows = |m: &Option<MethodSet>, k: MethodKind| m.as_ref().is_none_or(|s| s.contains(&k));
     let rsa_hash = handle.best_supported_rsa_hash().await?.flatten();
     let files = if opts.host.identity_files.is_empty() {
         default_identity_files()
@@ -423,7 +443,12 @@ async fn authenticate(
     };
 
     // 1. Agent.
-    if let Some(mut agent) = connect_agent(&opts.agent).await {
+    let agent = if allows(methods, MethodKind::PublicKey) {
+        connect_agent(&opts.agent).await
+    } else {
+        None
+    };
+    if let Some(mut agent) = agent {
         let only: Option<Vec<PublicKey>> = opts
             .host
             .identities_only
@@ -447,8 +472,10 @@ async fn authenticate(
                 .authenticate_publickey_with(user, key, hash, &mut agent)
                 .await
             {
-                Ok(r) if r.success() => return Ok(true),
-                Ok(_) => {}
+                Ok(AuthResult::Success) => return Ok(true),
+                Ok(AuthResult::Failure {
+                    remaining_methods, ..
+                }) => *methods = Some(remaining_methods),
                 Err(e) => log::debug!("agent signing failed: {e}"),
             }
         }
@@ -456,6 +483,9 @@ async fn authenticate(
 
     // 2. Key files.
     for f in files.iter().filter(|f| f.exists()) {
+        if !allows(methods, MethodKind::PublicKey) {
+            break;
+        }
         let key = match keys::load_secret_key(f, opts.key_passphrase.as_deref()) {
             Ok(k) => k,
             Err(e) => {
@@ -469,19 +499,55 @@ async fn authenticate(
         } else {
             None
         };
-        let r = handle
+        match handle
             .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
-            .await?;
-        if r.success() {
-            return Ok(true);
+            .await?
+        {
+            AuthResult::Success => return Ok(true),
+            AuthResult::Failure {
+                remaining_methods, ..
+            } => *methods = Some(remaining_methods),
         }
     }
 
-    // 3. Password.
-    if let Some(pw) = &opts.password {
+    // 3. Password, directly or through keyboard-interactive (what PAM
+    // setups often offer instead).
+    let Some(pw) = &opts.password else {
+        return Ok(false);
+    };
+    if allows(methods, MethodKind::Password) {
         tried.push("password".into());
-        if handle.authenticate_password(user, pw).await?.success() {
-            return Ok(true);
+        match handle.authenticate_password(user, pw).await? {
+            AuthResult::Success => return Ok(true),
+            AuthResult::Failure {
+                remaining_methods, ..
+            } => *methods = Some(remaining_methods),
+        }
+    } else if allows(methods, MethodKind::KeyboardInteractive) {
+        tried.push("keyboard-interactive".into());
+        let mut reply = handle
+            .authenticate_keyboard_interactive_start(user, None)
+            .await?;
+        // A server may send a few rounds (e.g. an empty info request).
+        for _ in 0..5 {
+            match reply {
+                KeyboardInteractiveAuthResponse::Success => return Ok(true),
+                KeyboardInteractiveAuthResponse::Failure {
+                    remaining_methods, ..
+                } => {
+                    *methods = Some(remaining_methods);
+                    break;
+                }
+                KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                    let answers = prompts
+                        .iter()
+                        .map(|p| if p.echo { String::new() } else { pw.clone() })
+                        .collect();
+                    reply = handle
+                        .authenticate_keyboard_interactive_respond(answers)
+                        .await?;
+                }
+            }
         }
     }
     Ok(false)

@@ -24,11 +24,12 @@ use anyhow::Result;
 use shellscape_config::Config;
 use shellscape_core::{
     BlockId, BlockState, CellSide, Closed, CoreEvent, GridPoint, Rect, RowSource, ScreenSnapshot,
-    SelectionKind, Session, SessionId, Theme, WindowSize, Workspace,
+    SelectionKind, Session, SessionId, Theme, Transport, WindowSize, Workspace,
 };
 use shellscape_plugin::{NullHost, PluginHost};
 use shellscape_pty::{LocalPty, PtyOptions};
 use shellscape_render::{FontOptions, Frame, PaneView, Renderer, TabBar};
+use shellscape_ssh::{ConnectOptions, SshConfig};
 use shellscape_term::{SessionConfig, TermSession};
 use shortcuts::{Action, Bound, Keymap};
 use winit::application::ApplicationHandler;
@@ -70,26 +71,39 @@ struct Spawner {
     theme: Theme,
     proxy: EventLoopProxy<UserEvent>,
     next_id: u64,
+    /// `shellscape ssh <destination>`: every tab and split connects there.
+    remote: Option<String>,
 }
 
 impl Spawner {
     fn spawn(&mut self, size: WindowSize, cwd: Option<String>) -> Result<(SessionId, TermSession)> {
         let id = SessionId(self.next_id);
         self.next_id += 1;
-        let pty = LocalPty::spawn(
-            PtyOptions {
-                program: self.program.clone(),
-                args: self.args.clone(),
-                cwd: cwd.map(Into::into),
-                env: vec![("TERM_PROGRAM".into(), APP_NAME.into())],
-                shell_integration: true,
-            },
-            size,
-        )?;
+        let transport: Box<dyn Transport> = match &self.remote {
+            // Connects in the background; host-key questions and passwords
+            // are asked inside the pane.
+            Some(dest) => {
+                let host = SshConfig::load_user().resolve_destination(dest);
+                Box::new(shellscape_ssh::connect_in_terminal(
+                    ConnectOptions::new(host),
+                    size,
+                ))
+            }
+            None => Box::new(LocalPty::spawn(
+                PtyOptions {
+                    program: self.program.clone(),
+                    args: self.args.clone(),
+                    cwd: cwd.map(Into::into),
+                    env: vec![("TERM_PROGRAM".into(), APP_NAME.into())],
+                    shell_integration: true,
+                },
+                size,
+            )?),
+        };
         let proxy = self.proxy.clone();
         let session = TermSession::spawn(
             id,
-            Box::new(pty),
+            transport,
             SessionConfig {
                 scrollback: self.scrollback,
                 size,
@@ -607,6 +621,8 @@ impl Frontend {
 
 struct App {
     config: Config,
+    /// SSH destination from the command line, if any.
+    remote: Option<String>,
     /// Theme from `config`, resolved.
     theme: Theme,
     keymap: Keymap,
@@ -677,6 +693,7 @@ impl App {
             theme: self.theme,
             proxy: self.proxy.clone(),
             next_id: 0,
+            remote: self.remote.clone(),
         };
         let (id, session) = spawner.spawn(wsize, None)?;
         let mut panes = HashMap::new();
@@ -1333,6 +1350,7 @@ fn main() -> Result<()> {
     }
     let mut app = App {
         config,
+        remote: remote_from_args(std::env::args().skip(1)),
         theme,
         keymap,
         config_path,
@@ -1354,9 +1372,32 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// `shellscape ssh <dest>` or `shellscape --ssh <dest>`.
+fn remote_from_args(mut args: impl Iterator<Item = String>) -> Option<String> {
+    while let Some(a) = args.next() {
+        if a == "ssh" || a == "--ssh" {
+            return args.next();
+        }
+        if let Some(d) = a.strip_prefix("--ssh=") {
+            return Some(d.to_string());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::tab_label;
+    use super::{remote_from_args, tab_label};
+
+    #[test]
+    fn ssh_destination_from_args() {
+        let a = |v: &[&str]| remote_from_args(v.iter().map(|s| s.to_string()));
+        assert_eq!(a(&[]), None);
+        assert_eq!(a(&["ssh", "web"]), Some("web".into()));
+        assert_eq!(a(&["--ssh", "me@host:22"]), Some("me@host:22".into()));
+        assert_eq!(a(&["--ssh=web"]), Some("web".into()));
+        assert_eq!(a(&["-psn_0_123"]), None);
+    }
 
     #[test]
     fn tab_labels_are_short() {

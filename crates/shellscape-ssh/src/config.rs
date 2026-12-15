@@ -222,6 +222,43 @@ impl SshConfig {
     }
 }
 
+impl SshConfig {
+    /// Settings for what a user would type after `ssh`: an alias from the
+    /// config, `host`, `user@host`, `user@host:port` or
+    /// `ssh://user@host:port`. An explicit user or port wins over the
+    /// config, like on the `ssh` command line.
+    pub fn resolve_destination(&self, dest: &str) -> HostConfig {
+        let d = dest.strip_prefix("ssh://").unwrap_or(dest);
+        let (user, rest) = match d.rsplit_once('@') {
+            Some((u, r)) if !u.is_empty() => (Some(u.to_string()), r),
+            _ => (None, d),
+        };
+        // `host:port`, but not a bare IPv6 address; `[v6]:port` is allowed.
+        let (host, port) = if let Some(r) = rest.strip_prefix('[') {
+            match r.split_once(']') {
+                Some((h, p)) => (h, p.strip_prefix(':').and_then(|p| p.parse().ok())),
+                None => (rest, None),
+            }
+        } else {
+            match rest.rsplit_once(':') {
+                Some((h, p)) if !h.contains(':') => match p.parse::<u16>() {
+                    Ok(p) => (h, Some(p)),
+                    Err(_) => (rest, None),
+                },
+                _ => (rest, None),
+            }
+        };
+        let mut h = self.resolve(host);
+        if user.is_some() {
+            h.user = user;
+        }
+        if let Some(p) = port {
+            h.port = p;
+        }
+        h
+    }
+}
+
 fn is_yes(v: &str) -> bool {
     v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true")
 }
@@ -429,6 +466,22 @@ Host *
     fn hostname_token_expansion() {
         let c = SshConfig::parse("Host *.lan\n  HostName %h.example.com\n", None);
         assert_eq!(c.resolve("nas.lan").hostname, "nas.lan.example.com");
+    }
+
+    #[test]
+    fn destinations_like_the_ssh_command() {
+        let c = SshConfig::parse(SAMPLE, None);
+        let h = c.resolve_destination("web");
+        assert_eq!((h.hostname.as_str(), h.port), ("10.0.0.5", 2222));
+        let h = c.resolve_destination("root@web:2200");
+        assert_eq!(h.user.as_deref(), Some("root"));
+        assert_eq!((h.hostname.as_str(), h.port), ("10.0.0.5", 2200));
+        let h = c.resolve_destination("ssh://me@example.net:2022");
+        assert_eq!(h.alias, "example.net");
+        assert_eq!((h.user.as_deref(), h.port), (Some("me"), 2022));
+        let h = c.resolve_destination("[::1]:2222");
+        assert_eq!((h.hostname.as_str(), h.port), ("::1", 2222));
+        assert_eq!(c.resolve_destination("fe80::1").hostname, "fe80::1");
     }
 
     #[test]

@@ -3346,6 +3346,7 @@ dependencies = [
  "shellscape-plugin",
  "shellscape-pty",
  "shellscape-render",
+ "shellscape-ssh",
  "shellscape-term",
  "unicode-width",
  "winit",

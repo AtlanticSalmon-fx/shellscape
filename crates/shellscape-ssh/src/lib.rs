@@ -21,12 +21,14 @@
 
 pub mod client;
 pub mod config;
+pub mod interactive;
 pub mod monitor;
 pub mod sftp;
 pub mod shell;
 
 pub use client::{AgentSource, ConnectOptions, ExecOutput, HostKeyPolicy, SshClient, SshError};
 pub use config::{HostConfig, SshConfig};
+pub use interactive::connect_in_terminal;
 pub use monitor::{Monitor, MonitorHandle, Snapshot};
 pub use sftp::{EntryKind, Progress, RemoteEntry, RemoteFs};
 pub use shell::SshShell;
