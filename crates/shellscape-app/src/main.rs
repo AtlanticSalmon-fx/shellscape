@@ -978,6 +978,17 @@ impl Frontend {
                     p.session.cwd(),
                     p.label(),
                 );
+                for img in p.session.snapshot().images {
+                    log::info!(
+                        "dump:   image {}x{} px at row {} col {} size {}x{} cells",
+                        img.image.width,
+                        img.image.height,
+                        img.row,
+                        img.col,
+                        img.cols,
+                        img.rows,
+                    );
+                }
                 if let Some(t) = &p.table {
                     let tb = t.table();
                     let sel = t.selected_row().map(|r| tb.rows[r].cells.join(" | "));
@@ -1030,6 +1041,8 @@ impl Frontend {
             let decorations = if snap.alt_screen {
                 Vec::new()
             } else if let Some(t) = &mut pane.table {
+                // The table covers the output; images would show through.
+                snap.images.clear();
                 t.draw(&mut snap);
                 Vec::new()
             } else {

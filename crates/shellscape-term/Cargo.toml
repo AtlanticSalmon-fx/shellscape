@@ -8,9 +8,11 @@ rust-version.workspace = true
 
 [dependencies]
 shellscape-core.workspace = true
+shellscape-graphics.workspace = true
 alacritty_terminal.workspace = true
 log.workspace = true
 regex.workspace = true
 
 [dev-dependencies]
+base64 = "0.22"
 shellscape-pty.workspace = true

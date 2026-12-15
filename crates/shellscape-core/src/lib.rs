@@ -21,7 +21,9 @@ pub use block::{BlockId, BlockState, CommandBlock};
 pub use event::{CoreEvent, EventSink};
 pub use layout::{Closed, Direction, Rect, Shape, SplitDir, Tab, Workspace};
 pub use links::{LinkHit, LinkTarget, link_at};
-pub use screen::{CellFlags, Cursor, Rgb, RowSource, ScreenCell, ScreenSnapshot};
+pub use screen::{
+    CellFlags, Cursor, Image, ImagePlacement, Rgb, RowSource, ScreenCell, ScreenSnapshot,
+};
 pub use search::{LinePoint, SearchError, SearchMatch, SearchQuery};
 pub use session::{CellSide, GridPoint, MouseMode, PromptInput, SelectionKind, Session, SessionId};
 pub use theme::Theme;

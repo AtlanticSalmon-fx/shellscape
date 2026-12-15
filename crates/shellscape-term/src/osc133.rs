@@ -8,6 +8,10 @@
 //! It also spots the sequences that wipe scrollback (`CSI 3 J`, `ESC c`),
 //! reported at the offset of their *final* byte, i.e. just before they take
 //! effect, so the engine can account for the lines that disappear.
+//!
+//! And it collects inline images, which the VT parser drops: kitty graphics
+//! (`APC G … ST`), iTerm2 files (`OSC 1337;File=… ST`) and sixel
+//! (`DCS … q … ST`).
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mark {
@@ -27,6 +31,18 @@ pub enum Mark {
     /// (`CSI ? 1049 h`, `? 1047 h`, `? 47 h`); reported just before it
     /// applies, while the main screen can still be read.
     EnterAlt,
+    /// An inline-image sequence, still encoded.
+    Graphic(Graphic),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Graphic {
+    /// Body of a kitty graphics APC, starting with `G`.
+    Kitty(Vec<u8>),
+    /// Whole OSC body, starting with `1337;File=`.
+    Iterm(Vec<u8>),
+    /// DCS parameters (before `q`) and the sixel data.
+    Sixel { params: Vec<u8>, data: Vec<u8> },
 }
 
 #[derive(Default)]
@@ -40,6 +56,16 @@ enum State {
     OscEsc,
     /// Inside a CSI sequence; collecting parameter bytes.
     Csi,
+    /// Inside an APC (`ESC _`) or DCS (`ESC P`) string.
+    Str(StrKind),
+    /// Saw ESC inside an APC or DCS string.
+    StrEsc(StrKind),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StrKind {
+    Apc,
+    Dcs,
 }
 
 #[derive(Default)]
@@ -49,8 +75,92 @@ pub struct Scanner {
 }
 
 const MAX_OSC: usize = 4096;
+/// Encoded images can be large; anything bigger is dropped.
+const MAX_IMAGE: usize = 64 * 1024 * 1024;
 
 impl Scanner {
+    /// Room left in the buffer for the string being collected: images get
+    /// [`MAX_IMAGE`], everything else [`MAX_OSC`] (and APC/DCS strings that
+    /// aren't images nothing).
+    fn keep(&self, kind: Option<StrKind>) -> bool {
+        let limit = match kind {
+            None if self.buf.len() < MAX_OSC => return true,
+            None => {
+                if is_iterm_file(&self.buf) {
+                    MAX_IMAGE
+                } else {
+                    MAX_OSC
+                }
+            }
+            Some(StrKind::Apc) => {
+                if self.buf.is_empty() || self.buf[0] == b'G' {
+                    MAX_IMAGE
+                } else {
+                    0
+                }
+            }
+            Some(StrKind::Dcs) => {
+                // Parameters, then `q` for sixel.
+                let sixel = self
+                    .buf
+                    .iter()
+                    .position(|b| !matches!(b, b'0'..=b'9' | b';'))
+                    .is_none_or(|i| self.buf[i] == b'q');
+                if sixel { MAX_IMAGE } else { 0 }
+            }
+        };
+        self.buf.len() < limit
+    }
+}
+
+fn is_iterm_file(body: &[u8]) -> bool {
+    body.starts_with(b"1337;File=")
+}
+
+/// The image a finished APC or DCS string carries, if any.
+fn graphic(kind: StrKind, body: &[u8]) -> Option<Graphic> {
+    match kind {
+        StrKind::Apc => body
+            .starts_with(b"G")
+            .then(|| Graphic::Kitty(body.to_vec())),
+        StrKind::Dcs => {
+            let q = body.iter().position(|&b| b == b'q')?;
+            body[..q]
+                .iter()
+                .all(|b| matches!(b, b'0'..=b'9' | b';'))
+                .then(|| Graphic::Sixel {
+                    params: body[..q].to_vec(),
+                    data: body[q + 1..].to_vec(),
+                })
+        }
+    }
+}
+
+impl Scanner {
+    /// The state after `ESC b`.
+    fn after_esc(&mut self, i: usize, b: u8, out: &mut Vec<(usize, Mark)>) -> State {
+        if b == b']' {
+            self.buf.clear();
+            State::Osc
+        } else if b == b'[' {
+            self.buf.clear();
+            State::Csi
+        } else if b == b'_' {
+            self.buf.clear();
+            State::Str(StrKind::Apc)
+        } else if b == b'P' {
+            self.buf.clear();
+            State::Str(StrKind::Dcs)
+        } else if b == b'c' {
+            out.push((i, Mark::ClearHistory));
+            State::Ground
+        } else if b == 0x1b {
+            State::Esc
+        } else {
+            State::Ground
+        }
+    }
+
     /// Returns `(offset_after_sequence, mark)` for every mark completed in
     /// `bytes`.
     pub fn scan(&mut self, bytes: &[u8]) -> Vec<(usize, Mark)> {
@@ -64,37 +174,55 @@ impl Scanner {
                         State::Ground
                     }
                 }
-                State::Esc => {
-                    if b == b']' {
-                        self.buf.clear();
-                        State::Osc
-                    } else if b == b'[' {
-                        self.buf.clear();
-                        State::Csi
-                    } else if b == b'c' {
-                        out.push((i, Mark::ClearHistory));
-                        State::Ground
-                    } else if b == 0x1b {
-                        State::Esc
-                    } else {
-                        State::Ground
-                    }
-                }
+                State::Esc => self.after_esc(i, b, &mut out),
                 State::Osc => match b {
                     0x07 => {
-                        if let Some(m) = parse(&self.buf) {
+                        if is_iterm_file(&self.buf) {
+                            out.push((
+                                i + 1,
+                                Mark::Graphic(Graphic::Iterm(std::mem::take(&mut self.buf))),
+                            ));
+                        } else if let Some(m) = parse(&self.buf) {
                             out.push((i + 1, m));
                         }
                         State::Ground
                     }
                     0x1b => State::OscEsc,
                     _ => {
-                        if self.buf.len() < MAX_OSC {
+                        if self.keep(None) {
                             self.buf.push(b);
                         }
                         State::Osc
                     }
                 },
+                State::Str(kind) => match b {
+                    0x1b => State::StrEsc(kind),
+                    // BEL doesn't end these, but CAN/SUB abort them.
+                    0x18 | 0x1a => State::Ground,
+                    _ => {
+                        if self.keep(Some(kind)) {
+                            self.buf.push(b);
+                        } else if self.buf.len() >= MAX_IMAGE {
+                            // Too big: forget it, but keep skipping to ST.
+                            self.buf.clear();
+                            self.buf.push(0);
+                        }
+                        State::Str(kind)
+                    }
+                },
+                State::StrEsc(kind) => {
+                    if b == b'\\' {
+                        if let Some(g) = graphic(kind, &self.buf) {
+                            out.push((i + 1, Mark::Graphic(g)));
+                        }
+                        self.buf = Vec::new();
+                        State::Ground
+                    } else {
+                        // ESC inside the string aborts it; this ESC starts
+                        // the next sequence.
+                        self.after_esc(i, b, &mut out)
+                    }
+                }
                 State::Csi => match b {
                     0x1b => State::Esc,
                     0x20..=0x3f => {
@@ -116,7 +244,12 @@ impl Scanner {
                 },
                 State::OscEsc => {
                     if b == b'\\' {
-                        if let Some(m) = parse(&self.buf) {
+                        if is_iterm_file(&self.buf) {
+                            out.push((
+                                i + 1,
+                                Mark::Graphic(Graphic::Iterm(std::mem::take(&mut self.buf))),
+                            ));
+                        } else if let Some(m) = parse(&self.buf) {
                             out.push((i + 1, m));
                         }
                         State::Ground
@@ -239,6 +372,39 @@ mod tests {
         assert!(b.is_empty());
         let c = s.scan(b"2\x1b\\x");
         assert_eq!(c, vec![(3, Mark::CommandEnd(Some(2)))]);
+    }
+
+    #[test]
+    fn collects_images_across_chunks() {
+        let mut s = Scanner::default();
+        assert!(s.scan(b"a\x1b_Ga=T;AA").is_empty());
+        let m = s.scan(b"AA\x1b\\b\x1bP0;1q#1~\x1b\\");
+        assert_eq!(
+            m[0],
+            (4, Mark::Graphic(Graphic::Kitty(b"Ga=T;AAAA".to_vec())))
+        );
+        assert_eq!(
+            m[1].1,
+            Mark::Graphic(Graphic::Sixel {
+                params: b"0;1".to_vec(),
+                data: b"#1~".to_vec()
+            })
+        );
+        let big = format!("\x1b]1337;File=inline=1:{}\x07", "A".repeat(10_000));
+        let m = s.scan(big.as_bytes());
+        let Mark::Graphic(Graphic::Iterm(body)) = &m[0].1 else {
+            panic!()
+        };
+        assert_eq!(body.len(), 10_000 + 19, "image OSCs aren't cut at 4 KiB");
+    }
+
+    #[test]
+    fn other_apc_and_dcs_are_skipped() {
+        let mut s = Scanner::default();
+        // DECRQSS, a non-kitty APC, an aborted APC; marks after them still count.
+        let m = s.scan(b"\x1bP$qm\x1b\\\x1b_Xyz\x1b\\\x1b_Ga=T\x1b]133;A\x07");
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].1, Mark::PromptStart);
     }
 
     #[test]

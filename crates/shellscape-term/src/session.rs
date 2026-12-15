@@ -15,11 +15,12 @@ use alacritty_terminal::vte::ansi::{self, Color, CursorShape, NamedColor};
 
 use shellscape_core::{
     BlockId, BlockState, CellFlags, CellSide, CommandBlock, CoreEvent, Cursor, EventSink,
-    GridPoint, MouseMode, PromptInput, RowSource, ScreenCell, ScreenSnapshot, SearchError,
-    SearchMatch, SearchQuery, SelectionKind, Session, SessionId, Theme, Transport, TransportError,
-    WindowSize,
+    GridPoint, Image, ImagePlacement, MouseMode, PromptInput, RowSource, ScreenCell,
+    ScreenSnapshot, SearchError, SearchMatch, SearchQuery, SelectionKind, Session, SessionId,
+    Theme, Transport, TransportError, TransportKind, WindowSize,
 };
 
+use crate::images::{Advance, Graphics, Op, Place};
 use crate::osc133::{Mark, Scanner};
 use crate::palette;
 
@@ -121,6 +122,25 @@ struct State {
     /// Where typing starts at the current prompt (absolute line, column),
     /// from OSC 133 B.
     input_start: Option<(i64, usize)>,
+    /// Inline images, oldest first.
+    images: Vec<Placed>,
+    /// Pixel size of one cell (for sizing images given in pixels).
+    cell: (u32, u32),
+}
+
+/// An image placed on the grid.
+#[derive(Debug, Clone)]
+struct Placed {
+    image: Arc<Image>,
+    /// Absolute line of its top row.
+    line: i64,
+    col: u16,
+    cols: u16,
+    rows: u16,
+    /// Placed on the alternate screen (gone when it is left).
+    alt: bool,
+    kitty_id: u32,
+    keep_aspect: bool,
 }
 
 /// Where a block mark sits in terms that survive reflow: the logical
@@ -136,6 +156,8 @@ struct Anchor {
 struct Anchors {
     /// Per block id: prompt, output and end lines.
     marks: Vec<(BlockId, [Option<Anchor>; 3])>,
+    /// Per main-screen image (same order as `State::images`): its top.
+    images: Vec<Option<Anchor>>,
     /// Logical lines in the main screen and scrollback at the time.
     total: usize,
 }
@@ -192,6 +214,9 @@ impl State {
         {
             self.place(&anchors);
         }
+        if !self.term.mode().contains(TermMode::ALT_SCREEN) && self.images.iter().any(|i| i.alt) {
+            self.images.retain(|i| !i.alt);
+        }
         self.trim();
     }
 
@@ -204,6 +229,102 @@ impl State {
             grid.update_history(self.scrollback + SLACK);
             self.evicted += (history - self.scrollback) as i64;
         }
+        self.prune_images();
+    }
+
+    /// Forget images whose lines have all left the scrollback.
+    fn prune_images(&mut self) {
+        let top = self.evicted;
+        self.images
+            .retain(|i| i.alt || i.line + i.rows as i64 > top);
+    }
+
+    /// Put a decoded image at the cursor and move the cursor past it.
+    fn place_image(&mut self, p: Place) {
+        let (cols, rows) = (self.term.columns() as u32, self.term.screen_lines() as u32);
+        let (w, h) = shellscape_graphics::cells_for(
+            (p.image.width, p.image.height),
+            p.size,
+            p.keep_aspect,
+            self.cell,
+            (cols, rows),
+        );
+        let point = self.term.grid().cursor.point;
+        let col = point.column.0 as u16;
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        // Make room: new lines scroll the screen like text would, and the
+        // image (anchored to its absolute line) scrolls with them.
+        let h = h.min(4096);
+        let mut moves = "\n".repeat(h.saturating_sub(1) as usize);
+        match p.advance {
+            Advance::NextLine => moves.push_str("\r\n"),
+            Advance::Right => moves.push_str(&format!("\x1b[{w}C")),
+            Advance::Stay => moves.clear(),
+        }
+        self.parser.advance(&mut self.term, moves.as_bytes());
+        let down = match p.advance {
+            Advance::NextLine => h as i64,
+            Advance::Right => h as i64 - 1,
+            Advance::Stay => 0,
+        };
+        // Absolute lines don't move when the main screen scrolls, but the
+        // alternate screen has no history: there the image's top moves up
+        // with the content. Measuring back from the cursor covers both.
+        let line = self.cursor_abs_line() - down;
+        self.images.push(Placed {
+            image: p.image,
+            line,
+            col,
+            cols: w as u16,
+            rows: h as u16,
+            alt,
+            kitty_id: p.kitty_id,
+            keep_aspect: p.keep_aspect,
+        });
+        // Keep memory bounded: at most 256 placements.
+        if self.images.len() > 256 {
+            self.images.remove(0);
+        }
+        self.trim();
+    }
+
+    fn apply_graphic(&mut self, op: Op) {
+        match op {
+            Op::Place(p) => self.place_image(p),
+            Op::Delete(target) => {
+                let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+                self.images
+                    .retain(|i| i.alt != alt || target.is_some_and(|t| t != i.kitty_id));
+            }
+        }
+    }
+
+    /// Images that show in the current view, with their viewport rows.
+    fn image_placements(&self, sources: &[RowSource]) -> Vec<ImagePlacement> {
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        self.images
+            .iter()
+            .filter(|i| i.alt == alt)
+            .filter_map(|i| {
+                let end = i.line + i.rows as i64;
+                let (r, src) = sources
+                    .iter()
+                    .enumerate()
+                    .find(|(_, s)| (i.line..end).any(|l| s.covers(l)))?;
+                // Folded away: don't draw it over the summary row.
+                let RowSource::Line(l) = *src else {
+                    return None;
+                };
+                Some(ImagePlacement {
+                    image: i.image.clone(),
+                    row: r as i32 - (l - i.line) as i32,
+                    col: i.col,
+                    cols: i.cols,
+                    rows: i.rows,
+                    keep_aspect: i.keep_aspect,
+                })
+            })
+            .collect()
     }
 
     /// First absolute line of each logical (unwrapped) line of the main
@@ -257,6 +378,11 @@ impl State {
                     )
                 })
                 .collect(),
+            images: self
+                .images
+                .iter()
+                .map(|i| (!i.alt).then(|| anchor(Some(i.line))).flatten())
+                .collect(),
             total: starts.len(),
         }
     }
@@ -295,6 +421,14 @@ impl State {
             }
             if let (Some(a), Some(_)) = (end, b.end_line) {
                 b.end_line = Some(line(*a));
+            }
+        }
+        if anchors.images.len() == self.images.len() {
+            let lines: Vec<Option<i64>> = anchors.images.iter().map(|a| a.map(line)).collect();
+            for (img, l) in self.images.iter_mut().zip(lines) {
+                if let Some(l) = l {
+                    img.line = l;
+                }
             }
         }
     }
@@ -522,6 +656,7 @@ impl State {
                 if !self.term.mode().contains(TermMode::ALT_SCREEN) {
                     self.alt_anchors = Some(self.anchors());
                     self.alt_resized = false;
+                    self.images.retain(|i| !i.alt);
                 }
                 None
             }
@@ -543,6 +678,8 @@ impl State {
                 }
                 None
             }
+            // Decoded and applied by the reader loop.
+            Mark::Graphic(_) => None,
             Mark::CommandEnd(code) => {
                 let b = self.blocks.last_mut()?;
                 match b.state {
@@ -613,8 +750,12 @@ impl TermSession {
             alt_anchors: None,
             alt_resized: false,
             input_start: None,
+            images: Vec::new(),
+            cell: cell_px(config.size),
         }));
         let alive = Arc::new(AtomicBool::new(true));
+        // Kitty may name image files; only trust that from local programs.
+        let graphics = Graphics::new(transport.kind() == TransportKind::LocalPty);
         let transport = Arc::new(Mutex::new(transport));
 
         {
@@ -625,7 +766,18 @@ impl TermSession {
                 .name(format!("session-{}-reader", id.0))
                 .spawn({
                     let sink = sink.clone();
-                    move || reader_loop(id, reader, state, sink, alive, transport)
+                    let writer = writer.clone();
+                    move || {
+                        reader_loop(
+                            id,
+                            reader,
+                            state,
+                            sink,
+                            alive,
+                            transport,
+                            (writer, graphics),
+                        )
+                    }
                 })
                 .map_err(TransportError::Io)?;
         }
@@ -656,6 +808,7 @@ fn reader_loop(
     sink: Arc<dyn EventSink>,
     alive: Arc<AtomicBool>,
     transport: Arc<Mutex<Box<dyn Transport>>>,
+    (writer, mut graphics): (SharedWriter, Graphics),
 ) {
     let mut scanner = Scanner::default();
     let mut buf = vec![0u8; 64 * 1024];
@@ -665,7 +818,24 @@ fn reader_loop(
             Ok(n) => n,
         };
         let bytes = &buf[..n];
-        let marks = scanner.scan(bytes);
+        let mut marks = scanner.scan(bytes);
+        // Decode images before taking the lock, so drawing isn't held up.
+        let mut ops: Vec<Option<Op>> = Vec::new();
+        if marks.iter().any(|(_, m)| matches!(m, Mark::Graphic(_))) {
+            let bg = state.lock().unwrap().theme.background;
+            for (_, m) in &mut marks {
+                if let Mark::Graphic(g) = m {
+                    let g = std::mem::replace(g, crate::osc133::Graphic::Kitty(Vec::new()));
+                    let (op, reply) = graphics.process(g, [bg.r, bg.g, bg.b]);
+                    if let Some(r) = reply {
+                        let mut w = writer.lock().unwrap();
+                        let _ = w.write_all(&r).and_then(|_| w.flush());
+                    }
+                    ops.push(op);
+                }
+            }
+        }
+        let mut ops = ops.into_iter();
         let mut events = Vec::new();
         {
             let mut guard = state.lock().unwrap();
@@ -674,6 +844,12 @@ fn reader_loop(
             for (end, mark) in marks {
                 st.advance(&bytes[pos..end]);
                 pos = end;
+                if matches!(mark, Mark::Graphic(_)) {
+                    if let Some(op) = ops.next().flatten() {
+                        st.apply_graphic(op);
+                    }
+                    continue;
+                }
                 if let Some(ev) = st.apply_mark(mark) {
                     events.push(with_id(ev, id));
                 }
@@ -717,6 +893,15 @@ fn sync_watchdog(
     }
 }
 
+/// Cell size in pixels, guessing when the frontend didn't say.
+fn cell_px(size: WindowSize) -> (u32, u32) {
+    if size.cell_width > 0 && size.cell_height > 0 {
+        (size.cell_width as u32, size.cell_height as u32)
+    } else {
+        (8, 16)
+    }
+}
+
 fn with_id(ev: CoreEvent, id: SessionId) -> CoreEvent {
     match ev {
         CoreEvent::BlockStarted(_, b) => CoreEvent::BlockStarted(id, b),
@@ -746,10 +931,11 @@ impl Session for TermSession {
         if size.cols == 0 || size.rows == 0 {
             return Ok(());
         }
-        self.state
-            .lock()
-            .unwrap()
-            .resize(size.cols as usize, size.rows as usize);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.cell = cell_px(size);
+            st.resize(size.cols as usize, size.rows as usize);
+        }
         self.transport.lock().unwrap().resize(size)
     }
 
@@ -854,6 +1040,7 @@ impl Session for TermSession {
             visible: cursor_shape != CursorShape::Hidden && cursor_row.is_some(),
         };
 
+        let images = st.image_placements(&sources);
         ScreenSnapshot {
             sources,
             live_top,
@@ -866,6 +1053,7 @@ impl Session for TermSession {
             default_bg: palette::resolve(Color::Named(NamedColor::Background), colors, &st.theme),
             default_fg: palette::resolve(Color::Named(NamedColor::Foreground), colors, &st.theme),
             links,
+            images,
         }
     }
 

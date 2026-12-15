@@ -286,6 +286,7 @@ mod tests {
             default_bg: Rgb::default(),
             default_fg: Rgb::default(),
             links: Vec::new(),
+            images: Vec::new(),
         }
     }
 

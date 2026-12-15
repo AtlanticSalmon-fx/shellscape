@@ -208,6 +208,18 @@ Shellscape 会自动给 zsh 和 fish 注入 shell 集成，不需要改任何配
 
 bash 需要手动启用：在 `~/.bashrc` 里加一行 `[[ -n "$SHELLSCAPE_SHELL_DIR" ]] && source "$SHELLSCAPE_SHELL_DIR/shellscape.bash"`。
 
+## 终端里显示图片
+
+支持三种常见的图片协议，`imgcat`、`kitten icat`、`viu`、`chafa`、`timg`、`img2sixel`、yazi 之类会输出图片的工具可以直接用：
+
+- **iTerm2 内联图片**（`OSC 1337;File=…`，`inline=1`）：支持 `width`/`height`（单元格、`px`、`%`、`auto`）和 `preserveAspectRatio`。
+- **kitty 图形协议**（`APC G …`）：传输（可分块、zlib 压缩）、显示、按 id 重复显示、删除、查询；PNG、RGB、RGBA。直接传数据最通用；传文件路径（`t=f`/`t=t`）只对本机会话开放，SSH 里的程序读不到你电脑上的文件。动画和共享内存暂不支持（会回 `ENOTSUP`）。
+- **sixel**（`DCS … q … ST`）：含颜色定义、透明背景、尺寸声明。
+
+图片跟着文字一起滚动、随窗口变宽变窄重新排版，`clear` 后消失；全屏程序（vim、yazi）里显示的图片在退出后清掉。SSH 远程窗格同样能显示，服务器上不需要装任何东西。
+
+架构说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
 ## 插件
 
 插件可以往命令面板里加命令、把某个程序的输出解析成表格、提供配色方案。命令和解析器是 WebAssembly 模块，在沙箱里运行（不能读写文件、不能联网），用到时才加载。插件往命令行里填的文字不会自动回车。写法和安装见 [docs/PLUGINS.md](docs/PLUGINS.md)，示例在 `examples/plugins/hello`。

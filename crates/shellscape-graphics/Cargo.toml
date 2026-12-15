@@ -1,0 +1,12 @@
+[package]
+name = "shellscape-graphics"
+description = "Terminal image protocols (kitty graphics, iTerm2 inline images, sixel): parsing and decoding, UI-agnostic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+base64 = "0.22"
+flate2 = "1"

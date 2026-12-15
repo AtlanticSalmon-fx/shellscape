@@ -44,8 +44,9 @@
 | `shellscape-ssh` | SSH：解析 `~/.ssh/config`、连接与认证（agent/密钥/密码，known_hosts 校验）、远程 shell 作为 `Transport`、exec 通道；SFTP 远程文件（列目录、预览、上传下载整个目录，带进度和取消）；远程资源监控（每次采样一条 exec 读 /proc 和 df，算 CPU/内存/网络/磁盘/进程） | russh（ring 后端）, russh-sftp, tokio |
 | `shellscape-plugin` | 插件：读 `plugin.toml` 清单，命令面板条目、表格解析器、配色；用到时才启动 wasmtime 编译模块，每次调用新建沙箱实例（无 WASI、限燃料和内存）。见 [PLUGINS.md](PLUGINS.md) | wasmtime 47 |
 | `shellscape-table` | 把命令块输出识别成表格（ls、ps、docker ps、kubectl、df、JSON、CSV），排序、筛选、行操作；纯数据，不依赖界面 | serde_json |
+| `shellscape-graphics` | 终端图片协议的解析和解码：kitty 图形协议（分块、压缩、文件传输）、iTerm2 内联图片、sixel；输出 RGBA 位图，不依赖界面 | image, base64, flate2 |
 | `shellscape-config` | 配置加载，缺项自动用默认值 | serde, toml, dirs |
-| `shellscape-render` | GPU 渲染：单元格背景/光标（自写实例化矩形管线）+ 文字（glyphon） | wgpu 30, glyphon 0.12 |
+| `shellscape-render` | GPU 渲染：单元格背景/光标（自写实例化矩形管线）+ 内联图片（贴图管线，按图片 id 缓存纹理）+ 文字（glyphon） | wgpu 30, glyphon 0.12 |
 | `shellscape-app` | 桌面前端：窗口、输入编码、把一切连起来 | winit 0.30 |
 
 ## 数据流
@@ -97,6 +98,12 @@ shell 集成脚本（bash/zsh/fish/pwsh 均有现成实现）会输出 OSC 133 �
 - 原始输出始终留在终端里，表格只是它的另一种视图。
 - 界面（`shellscape-app/src/table.rs`）：命令块结束后（重绘时按块懒计算一次并缓存）识别输出，提示符行右侧空着时画"⊞ 表格"标记；表格视图像查找栏一样直接画进快照的单元格，盖住整个窗格（标题栏 + 表头 + 行 + 操作栏）。行操作里的命令写回 shell（先 Ctrl+U 清掉半截输入），只在提示符状态下执行；打开文件用系统默认程序，路径相对 `ls` 列出的目录和 shell 当前目录。
 - 脚本测试步骤：`table`、`table-filter:<文字>`、`table-key:<down|tab|enter|esc…>`、`click:<列>x<行>`，`dump` 会打印表格状态。
+
+## 终端内图片
+
+VT 解析器会丢掉图片序列，所以 `shellscape-term` 的扫描器（`osc133.rs`，和 OSC 133 同一个）顺带收集 `APC G`、`OSC 1337;File=`、`DCS … q`，图片序列的缓冲上限是 64 MiB（其他 OSC 仍是 4 KiB）。读线程在加锁之前解码（`images.rs` 调 `shellscape-graphics`），所以大图不会卡住绘制；kitty 的回复直接写回程序。
+
+放置时按光标所在的绝对行和列记下图片，按单元格大小（来自窗口的 `WindowSize.cell_width/height`）算出占几行几列，再喂给解析器相应的换行让出位置（iTerm2、sixel：光标到图片下一行行首；kitty：图片最后一行的右边，`C=1` 不动）。绝对行在滚动时不变，所以图片自然跟着文字走；换行重排时和命令块一样用逻辑行锚点重新定位；滚出回滚区或 `clear` 时丢掉；备用屏幕上的图片退出时丢掉。快照里的 `images` 给出每张图在视口里的行列（顶边可以是负数，只露出下半截），渲染器在单元格背景之上、文字之下画出来，按窗格裁剪。打开表格视图时不画图片。
 
 ## 已验证
 

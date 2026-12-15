@@ -5,10 +5,12 @@
 //! * `wgpu` for the device/surface (Vulkan, Metal, DX12, GL fallback)
 //! * `glyphon` → `cosmic-text` (shaping, font fallback) + `swash` (rasterizing)
 //! * a tiny instanced-quad pipeline for cell backgrounds and the cursor
+//! * textured quads for inline images (kitty, iTerm2, sixel)
 //!
 //! It is handed any window handle; it does not depend on `winit`, and it does
 //! not know where the snapshot came from.
 
+mod images;
 mod rects;
 
 use std::sync::Arc;
@@ -23,6 +25,7 @@ use std::collections::HashMap;
 use shellscape_core::{Rect as Area, Rgb, ScreenSnapshot};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use images::{ImagePipeline, ImageQuad};
 use rects::{Rect, RectPipeline};
 
 /// Extra marks drawn around the grid, e.g. command-block gutters.
@@ -140,6 +143,7 @@ pub struct Renderer {
     /// Shaped tab titles for the current frame: (buffer, left, top).
     tab_text: Vec<(Buffer, f32, f32)>,
     rects: RectPipeline,
+    images: ImagePipeline,
 
     /// Fonts in use (`family` resolved to an installed family name).
     font: FontOptions,
@@ -224,6 +228,7 @@ impl Renderer {
         let mut atlas = TextAtlas::new(&device, &queue, &cache, format);
         let text = TextRenderer::new(&mut atlas, &device, wgpu::MultisampleState::default(), None);
         let rects = RectPipeline::new(&device, format);
+        let images = ImagePipeline::new(&device, format);
         let overlay_rects = RectPipeline::new(&device, format);
         let overlay_text =
             TextRenderer::new(&mut atlas, &device, wgpu::MultisampleState::default(), None);
@@ -244,6 +249,7 @@ impl Renderer {
             rows: HashMap::new(),
             tab_text: Vec::new(),
             rects,
+            images,
             font,
             requested,
             cjk_family,
@@ -825,6 +831,12 @@ impl Renderer {
             .context("prepare text")?;
         self.rects
             .prepare(&self.device, &self.queue, width, height, &rects);
+        let quads: Vec<ImageQuad> = panes
+            .iter()
+            .flat_map(|pane| image_quads(pane, pad, cw, ch))
+            .collect();
+        self.images
+            .prepare(&self.device, &self.queue, width, height, &quads);
         let full = TextBounds {
             left: 0,
             top: 0,
@@ -899,6 +911,7 @@ impl Renderer {
                 multiview_mask: None,
             });
             self.rects.render(&mut pass);
+            self.images.render(&mut pass, (width, height));
             self.text
                 .render(&self.atlas, &self.viewport, &mut pass)
                 .context("render text")?;
@@ -1217,6 +1230,37 @@ fn hash_row(cells: &[shellscape_core::ScreenCell]) -> u64 {
 }
 
 /// `a` blended over `b` with weight `t`.
+/// Where a pane's images go, in physical pixels, clipped to its grid.
+fn image_quads(pane: &PaneView, pad: f32, cw: f32, ch: f32) -> Vec<ImageQuad> {
+    let snap = pane.snap;
+    let (gx, gy) = (pane.rect.x + pad, pane.rect.y + pad);
+    let clip = [
+        gx.max(0.0) as u32,
+        gy.max(0.0) as u32,
+        (snap.cols as f32 * cw) as u32,
+        (snap.rows as f32 * ch) as u32,
+    ];
+    snap.images
+        .iter()
+        .map(|p| {
+            let (mut w, mut h) = (p.cols as f32 * cw, p.rows as f32 * ch);
+            if p.keep_aspect && p.image.width > 0 && p.image.height > 0 {
+                let s = (w / p.image.width as f32).min(h / p.image.height as f32);
+                w = p.image.width as f32 * s;
+                h = p.image.height as f32 * s;
+            }
+            ImageQuad {
+                image: p.image.clone(),
+                x: gx + p.col as f32 * cw,
+                y: gy + p.row as f32 * ch,
+                w,
+                h,
+                clip,
+            }
+        })
+        .collect()
+}
+
 fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
     let m = |x: u8, y: u8| (x as f32 * t + y as f32 * (1.0 - t)).round() as u8;
     Rgb::new(m(a.r, b.r), m(a.g, b.g), m(a.b, b.b))

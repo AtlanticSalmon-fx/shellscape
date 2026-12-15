@@ -81,6 +81,37 @@ impl RowSource {
     }
 }
 
+/// A decoded inline image (kitty graphics, iTerm2 inline image, sixel).
+pub struct Image {
+    /// Unique per decoded image, so frontends can cache its texture.
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    /// `width * height` RGBA pixels, not premultiplied.
+    pub rgba: Vec<u8>,
+}
+
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Image#{}({}x{})", self.id, self.width, self.height)
+    }
+}
+
+/// An image on screen, stretched over a rectangle of cells.
+#[derive(Debug, Clone)]
+pub struct ImagePlacement {
+    pub image: std::sync::Arc<Image>,
+    /// Viewport row of the image's top edge; negative when it starts
+    /// above the view (only its lower part shows).
+    pub row: i32,
+    pub col: u16,
+    pub cols: u16,
+    pub rows: u16,
+    /// Draw at the image's shape inside the cells (top-left aligned)
+    /// instead of stretching it over them.
+    pub keep_aspect: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ScreenSnapshot {
     /// Source of each viewport row (`rows` entries, top to bottom). Folded
@@ -103,6 +134,8 @@ pub struct ScreenSnapshot {
     pub default_fg: Rgb,
     /// URIs of the OSC 8 hyperlinks on screen (see [`CellFlags::link`]).
     pub links: Vec<String>,
+    /// Inline images that touch the view, oldest first (draw in order).
+    pub images: Vec<ImagePlacement>,
 }
 
 impl ScreenSnapshot {
