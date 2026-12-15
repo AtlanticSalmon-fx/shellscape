@@ -89,8 +89,8 @@ pub fn fold_all_target(blocks: &[CommandBlock]) -> bool {
 pub fn label_folds(snap: &mut ScreenSnapshot) {
     let dim = overlay::mix(snap.default_fg, snap.default_bg);
     for row in 0..snap.rows {
-        if let Some(RowSource::Fold { start, end }) = snap.sources.get(row as usize).copied() {
-            let text = format!("⋯ 已折叠 {} 行", end - start);
+        if let Some(RowSource::Fold { lines, .. }) = snap.sources.get(row as usize).copied() {
+            let text = format!("⋯ 已折叠 {lines} 行");
             let flags = CellFlags {
                 selected: snap.row(row)[0].flags.selected,
                 ..Default::default()

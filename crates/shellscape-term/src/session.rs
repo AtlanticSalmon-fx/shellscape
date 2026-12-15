@@ -150,6 +150,29 @@ impl State {
         self.term.grid().cursor.point.line.0 as i64 + self.live_top()
     }
 
+    /// The summary row for the fold `start..end`.
+    fn fold_row(&self, start: i64, end: i64) -> RowSource {
+        let cols = self.term.columns();
+        let grid = self.term.grid();
+        let top = self.evicted;
+        let wraps = |abs: i64| {
+            abs >= top
+                && abs <= self.max_line()
+                && grid[self.line_of(abs)][Column(cols - 1)]
+                    .flags
+                    .contains(Flags::WRAPLINE)
+        };
+        // A row starts a logical line unless the row above wrapped into it.
+        let lines = (start..end)
+            .filter(|&l| l == start || !wraps(l - 1))
+            .count();
+        RowSource::Fold {
+            start,
+            end,
+            lines: lines as u32,
+        }
+    }
+
     /// Absolute line -> emulator grid line.
     fn line_of(&self, abs: i64) -> Line {
         Line((abs - self.live_top()) as i32)
@@ -343,7 +366,7 @@ impl State {
         while out.len() < rows && cur >= self.evicted {
             match fold_at(&hidden, cur) {
                 Some((start, end)) => {
-                    out.push(RowSource::Fold { start, end });
+                    out.push(self.fold_row(start, end));
                     cur = start - 1;
                 }
                 None => {
@@ -357,7 +380,7 @@ impl State {
         while out.len() < rows && cur <= max {
             match fold_at(&hidden, cur) {
                 Some((start, end)) => {
-                    out.push(RowSource::Fold { start, end });
+                    out.push(self.fold_row(start, end));
                     cur = end;
                 }
                 None => {

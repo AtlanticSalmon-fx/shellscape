@@ -1621,7 +1621,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let source = pane.view.sources.get(at.row as usize).copied();
                 match (button, pressed) {
                     (mouse::Button::Left, true)
-                        if let Some(RowSource::Fold { start, end }) = source =>
+                        if let Some(RowSource::Fold { start, end, .. }) = source =>
                     {
                         // Click a fold summary to unfold it.
                         if let Some(id) = blocks::folded_block(&pane.session.blocks(), start, end) {
@@ -1978,7 +1978,10 @@ mod tests {
         assert_eq!(tab_label(None, None, home, ""), "shell");
         // Windows paths and programs.
         let home = Some("C:/Users/x");
-        assert_eq!(tab_label(Some(r"C:\tools\vim.exe a.txt"), None, home, ""), "vim");
+        assert_eq!(
+            tab_label(Some(r"C:\tools\vim.exe a.txt"), None, home, ""),
+            "vim"
+        );
         assert_eq!(tab_label(None, Some(r"C:\Users\x"), home, ""), "~");
         assert_eq!(tab_label(None, Some("C:/Users/x/src"), home, ""), "src");
     }

@@ -50,8 +50,9 @@ pub enum RowSource {
     /// An absolute (scrollback-inclusive) line.
     Line(i64),
     /// Placeholder for the folded absolute lines `start..end`. Its cells are
-    /// blank; the frontend draws the summary.
-    Fold { start: i64, end: i64 },
+    /// blank; the frontend draws the summary. `lines` counts logical lines:
+    /// a long line wrapped over several rows counts once.
+    Fold { start: i64, end: i64, lines: u32 },
     /// Nothing (the view is taller than what is left to show).
     Empty,
 }
@@ -61,7 +62,7 @@ impl RowSource {
     pub fn covers(&self, abs: i64) -> bool {
         match *self {
             RowSource::Line(l) => l == abs,
-            RowSource::Fold { start, end } => start <= abs && abs < end,
+            RowSource::Fold { start, end, .. } => start <= abs && abs < end,
             RowSource::Empty => false,
         }
     }

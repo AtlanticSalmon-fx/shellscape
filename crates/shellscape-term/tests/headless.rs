@@ -208,7 +208,11 @@ fn folded_output_takes_one_row() {
         &snap.sources[..3],
         &[
             RowSource::Line(0),
-            RowSource::Fold { start: 1, end: 21 },
+            RowSource::Fold {
+                start: 1,
+                end: 21,
+                lines: 20
+            },
             RowSource::Line(21),
         ]
     );
@@ -261,7 +265,11 @@ fn scrolling_steps_over_folds() {
     s.scroll(1);
     assert_eq!(
         s.snapshot().sources[0],
-        RowSource::Fold { start: 1, end: 21 }
+        RowSource::Fold {
+            start: 1,
+            end: 21,
+            lines: 20
+        }
     );
     s.scroll(1);
     assert_eq!(s.snapshot().sources[0], RowSource::Line(0));
@@ -507,4 +515,21 @@ fn output_start_before_the_newline_counts_from_the_next_line() {
     let b = &s.blocks()[0];
     assert_eq!(b.output_line, Some(1));
     assert_eq!(s.block_output(b.id).as_deref(), Some("out1\nout2"));
+}
+
+#[cfg(unix)]
+#[test]
+fn fold_summary_counts_logical_lines() {
+    use shellscape_core::{RowSource, Session};
+    // Two output lines; the first (100 chars) wraps over three 40-col rows.
+    let script = r#"printf '\033]133;A\007$ x\r\n\033]133;C\007'; printf '%0100d\r\nshort\r\n' 0; printf '\033]133;D;0\007\033]133;A\007$ '"#;
+    let s = run_to_exit(script);
+    let b = s.blocks()[0].clone();
+    assert_eq!((b.output_line, b.end_line), (Some(1), Some(5)));
+    assert!(s.set_folded(b.id, true));
+    assert!(s.snapshot().sources.contains(&RowSource::Fold {
+        start: 1,
+        end: 5,
+        lines: 2
+    }));
 }
