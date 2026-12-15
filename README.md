@@ -218,8 +218,6 @@ bash 需要手动启用：在 `~/.bashrc` 里加一行 `[[ -n "$SHELLSCAPE_SHELL
 
 图片跟着文字一起滚动、随窗口变宽变窄重新排版，`clear` 后消失；全屏程序（vim、yazi）里显示的图片在退出后清掉。SSH 远程窗格同样能显示，服务器上不需要装任何东西。
 
-架构说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
-
 ## 插件
 
 插件可以往命令面板里加命令、把某个程序的输出解析成表格、提供配色方案。命令和解析器是 WebAssembly 模块，在沙箱里运行（不能读写文件、不能联网），用到时才加载。插件往命令行里填的文字不会自动回车。写法和安装见 [docs/PLUGINS.md](docs/PLUGINS.md)，示例在 `examples/plugins/hello`。
