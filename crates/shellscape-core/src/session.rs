@@ -5,6 +5,57 @@ use crate::{CommandBlock, ScreenSnapshot, TransportError, WindowSize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SessionId(pub u64);
 
+/// A cell in the visible viewport (0-based, row 0 = top of the window).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridPoint {
+    pub col: u16,
+    pub row: u16,
+}
+
+/// Which half of a cell the pointer is over; makes selections feel natural.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellSide {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionKind {
+    /// Character-wise (click and drag).
+    Simple,
+    /// Whole words (double click).
+    Word,
+    /// Whole lines (triple click).
+    Line,
+    /// Rectangular block.
+    Block,
+}
+
+/// Mouse tracking the running program asked for (DECSET 1000/1002/1003/1006…).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MouseMode {
+    /// Report button presses and releases.
+    pub click: bool,
+    /// Also report motion while a button is held.
+    pub drag: bool,
+    /// Report all motion.
+    pub motion: bool,
+    /// SGR (1006) encoding.
+    pub sgr: bool,
+    /// UTF-8 (1005) encoding.
+    pub utf8: bool,
+    /// Alternate screen is active (full-screen app like vim/less).
+    pub alt_screen: bool,
+    /// Wheel should become arrow keys on the alternate screen.
+    pub alternate_scroll: bool,
+}
+
+impl MouseMode {
+    pub fn reporting(&self) -> bool {
+        self.click || self.drag || self.motion
+    }
+}
+
 /// What a frontend can do with a session. Implemented by the engine
 /// (`shellscape-term`); frontends depend only on this trait.
 pub trait Session: Send {
@@ -30,6 +81,16 @@ pub trait Session: Send {
 
     /// Whether the program asked for bracketed paste (DECSET 2004).
     fn bracketed_paste_mode(&self) -> bool;
+
+    fn mouse_mode(&self) -> MouseMode;
+
+    /// Start a new selection (replacing any existing one).
+    fn start_selection(&self, at: GridPoint, side: CellSide, kind: SelectionKind);
+    /// Extend the current selection to `at`.
+    fn update_selection(&self, at: GridPoint, side: CellSide);
+    fn clear_selection(&self);
+    /// Selected text, or `None` if nothing (or only an empty range) is selected.
+    fn selection_text(&self) -> Option<String>;
 
     fn is_alive(&self) -> bool;
 }

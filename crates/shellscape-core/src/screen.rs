@@ -24,6 +24,8 @@ pub struct CellFlags {
     pub strikeout: bool,
     /// Second half of a double-width glyph; draw nothing.
     pub wide_spacer: bool,
+    /// Inside the current text selection.
+    pub selected: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

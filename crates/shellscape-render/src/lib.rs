@@ -229,6 +229,18 @@ impl Renderer {
         )
     }
 
+    /// The cell under a pixel (physical), clamped to the grid, and whether
+    /// the pixel is in the cell's right half.
+    pub fn cell_at(&self, x: f32, y: f32) -> (u16, u16, bool) {
+        let pad = (self.padding * self.scale).round();
+        let (cols, rows) = self.grid_size();
+        let fx = ((x - pad) / self.cell_w).max(0.0);
+        let fy = ((y - pad) / self.cell_h).max(0.0);
+        let col = (fx as u16).min(cols.saturating_sub(1));
+        let row = (fy as u16).min(rows.saturating_sub(1));
+        (col, row, fx.fract() >= 0.5)
+    }
+
     /// How many cells fit the current surface.
     pub fn grid_size(&self) -> (u16, u16) {
         let pad = self.padding * self.scale * 2.0;
@@ -257,6 +269,20 @@ impl Renderer {
                         h: ch,
                         color: cell.bg,
                         alpha: 1.0,
+                    });
+                }
+            }
+        }
+        for row in 0..snap.rows {
+            for (col, cell) in snap.row(row).iter().enumerate() {
+                if cell.flags.selected {
+                    rects.push(Rect {
+                        x: pad + col as f32 * cw,
+                        y: pad + row as f32 * ch,
+                        w: cw,
+                        h: ch,
+                        color: SELECTION,
+                        alpha: 0.45,
                     });
                 }
             }
@@ -509,6 +535,9 @@ fn is_cjk(c: char) -> bool {
         | 0xFF00..=0xFFEF
         | 0x20000..=0x3FFFF)
 }
+
+/// Selection highlight (drawn semi-transparent over the cell background).
+const SELECTION: Rgb = Rgb::new(0x4a, 0x7a, 0xc0);
 
 struct SpanPlan {
     text: String,

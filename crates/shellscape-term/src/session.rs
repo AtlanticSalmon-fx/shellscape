@@ -2,17 +2,21 @@ use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::vte::ansi::{self, Color, CursorShape, NamedColor};
 
 use shellscape_core::{
-    BlockId, BlockState, CellFlags, CommandBlock, CoreEvent, Cursor, EventSink, ScreenCell,
-    ScreenSnapshot, Session, SessionId, Transport, TransportError, WindowSize,
+    BlockId, BlockState, CellFlags, CellSide, CommandBlock, CoreEvent, Cursor, EventSink,
+    GridPoint, MouseMode, ScreenCell, ScreenSnapshot, SelectionKind, Session, SessionId, Transport,
+    TransportError, WindowSize,
 };
 
 use crate::osc133::{Mark, Scanner};
@@ -90,6 +94,8 @@ impl EventListener for Listener {
 
 struct State {
     term: Term<Listener>,
+    /// Lives next to the term so the sync-update watchdog can flush it.
+    parser: ansi::Processor,
     blocks: Vec<CommandBlock>,
     next_block: u64,
 }
@@ -177,6 +183,7 @@ impl TermSession {
 
         let state = Arc::new(Mutex::new(State {
             term,
+            parser: ansi::Processor::new(),
             blocks: Vec::new(),
             next_block: 0,
         }));
@@ -189,7 +196,18 @@ impl TermSession {
             let transport = transport.clone();
             thread::Builder::new()
                 .name(format!("session-{}-reader", id.0))
-                .spawn(move || reader_loop(id, reader, state, sink, alive, transport))
+                .spawn({
+                    let sink = sink.clone();
+                    move || reader_loop(id, reader, state, sink, alive, transport)
+                })
+                .map_err(TransportError::Io)?;
+        }
+        {
+            let state = state.clone();
+            let alive = alive.clone();
+            thread::Builder::new()
+                .name(format!("session-{}-sync", id.0))
+                .spawn(move || sync_watchdog(id, state, sink, alive))
                 .map_err(TransportError::Io)?;
         }
 
@@ -212,7 +230,6 @@ fn reader_loop(
     alive: Arc<AtomicBool>,
     transport: Arc<Mutex<Box<dyn Transport>>>,
 ) {
-    let mut parser: ansi::Processor = ansi::Processor::new();
     let mut scanner = Scanner::default();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -224,16 +241,17 @@ fn reader_loop(
         let marks = scanner.scan(bytes);
         let mut events = Vec::new();
         {
-            let mut st = state.lock().unwrap();
+            let mut guard = state.lock().unwrap();
+            let st = &mut *guard;
             let mut pos = 0;
             for (end, mark) in marks {
-                parser.advance(&mut st.term, &bytes[pos..end]);
+                st.parser.advance(&mut st.term, &bytes[pos..end]);
                 pos = end;
                 if let Some(ev) = st.apply_mark(mark) {
                     events.push(with_id(ev, id));
                 }
             }
-            parser.advance(&mut st.term, &bytes[pos..]);
+            st.parser.advance(&mut st.term, &bytes[pos..]);
         }
         for ev in events {
             sink.send(ev);
@@ -243,6 +261,33 @@ fn reader_loop(
     alive.store(false, Ordering::SeqCst);
     let code = transport.lock().unwrap().try_wait();
     sink.send(CoreEvent::Exited(id, code));
+}
+
+/// Synchronized updates (DECSET 2026) buffer output until the program ends
+/// the update. If it never does (crash, bug), flush after the parser's
+/// timeout so the screen can't freeze. The reader blocks on I/O, so this
+/// has to run on its own thread.
+fn sync_watchdog(
+    id: SessionId,
+    state: Arc<Mutex<State>>,
+    sink: Arc<dyn EventSink>,
+    alive: Arc<AtomicBool>,
+) {
+    while alive.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(25));
+        let mut guard = state.lock().unwrap();
+        let st = &mut *guard;
+        let expired = st
+            .parser
+            .sync_timeout()
+            .sync_timeout()
+            .is_some_and(|deadline| Instant::now() >= deadline);
+        if expired {
+            st.parser.stop_sync(&mut st.term);
+            drop(guard);
+            sink.send(CoreEvent::Wakeup(id));
+        }
+    }
 }
 
 fn with_id(ev: CoreEvent, id: SessionId) -> CoreEvent {
@@ -289,6 +334,7 @@ impl Session for TermSession {
         let rows = term.screen_lines();
         let offset = content.display_offset as i32;
         let colors = content.colors;
+        let selection = content.selection;
 
         let blank = ScreenCell {
             ch: ' ',
@@ -335,6 +381,7 @@ impl Session for TermSession {
                     underline: f.intersects(Flags::ALL_UNDERLINES),
                     strikeout: f.contains(Flags::STRIKEOUT),
                     wide_spacer: f.contains(Flags::WIDE_CHAR_SPACER),
+                    selected: selection.is_some_and(|r| r.contains(indexed.point)),
                 },
             };
         }
@@ -388,7 +435,68 @@ impl Session for TermSession {
             .contains(TermMode::BRACKETED_PASTE)
     }
 
+    fn mouse_mode(&self) -> MouseMode {
+        let st = self.state.lock().unwrap();
+        let m = *st.term.mode();
+        MouseMode {
+            click: m.contains(TermMode::MOUSE_REPORT_CLICK),
+            drag: m.contains(TermMode::MOUSE_DRAG),
+            motion: m.contains(TermMode::MOUSE_MOTION),
+            sgr: m.contains(TermMode::SGR_MOUSE),
+            utf8: m.contains(TermMode::UTF8_MOUSE),
+            alt_screen: m.contains(TermMode::ALT_SCREEN),
+            alternate_scroll: m.contains(TermMode::ALTERNATE_SCROLL),
+        }
+    }
+
+    fn start_selection(&self, at: GridPoint, side: CellSide, kind: SelectionKind) {
+        let mut st = self.state.lock().unwrap();
+        let point = grid_point(&st.term, at);
+        let ty = match kind {
+            SelectionKind::Simple => SelectionType::Simple,
+            SelectionKind::Word => SelectionType::Semantic,
+            SelectionKind::Line => SelectionType::Lines,
+            SelectionKind::Block => SelectionType::Block,
+        };
+        st.term.selection = Some(Selection::new(ty, point, side_of(side)));
+    }
+
+    fn update_selection(&self, at: GridPoint, side: CellSide) {
+        let mut st = self.state.lock().unwrap();
+        let point = grid_point(&st.term, at);
+        if let Some(sel) = st.term.selection.as_mut() {
+            sel.update(point, side_of(side));
+        }
+    }
+
+    fn clear_selection(&self) {
+        self.state.lock().unwrap().term.selection = None;
+    }
+
+    fn selection_text(&self) -> Option<String> {
+        let st = self.state.lock().unwrap();
+        if st.term.selection.as_ref()?.is_empty() {
+            return None;
+        }
+        st.term.selection_to_string().filter(|s| !s.is_empty())
+    }
+
     fn is_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
+    }
+}
+
+/// Viewport cell -> emulator grid point (accounts for scrollback offset).
+fn grid_point<T>(term: &Term<T>, at: GridPoint) -> Point {
+    let offset = term.grid().display_offset() as i32;
+    let row = (at.row as usize).min(term.screen_lines().saturating_sub(1)) as i32;
+    let col = (at.col as usize).min(term.columns().saturating_sub(1));
+    Point::new(Line(row - offset), Column(col))
+}
+
+fn side_of(side: CellSide) -> Side {
+    match side {
+        CellSide::Left => Side::Left,
+        CellSide::Right => Side::Right,
     }
 }

@@ -60,3 +60,80 @@ fn shell_output_and_command_blocks() {
     assert!(blocks[0].output_line.is_some());
     assert!(exited);
 }
+
+#[cfg(unix)]
+fn run_to_exit(script: &str) -> TermSession {
+    let size = WindowSize::cells(40, 5);
+    let pty = LocalPty::spawn(
+        PtyOptions {
+            program: Some("/bin/sh".into()),
+            args: vec!["-c".into(), script.into()],
+            ..Default::default()
+        },
+        size,
+    )
+    .expect("spawn pty");
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let session = TermSession::spawn(
+        SessionId(2),
+        Box::new(pty),
+        SessionConfig {
+            size,
+            ..Default::default()
+        },
+        Arc::new(move |e: CoreEvent| {
+            let _ = tx.lock().unwrap().send(e);
+        }),
+    )
+    .expect("spawn session");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(CoreEvent::Exited(..)) = rx.recv_timeout(Duration::from_millis(200)) {
+            break;
+        }
+    }
+    session
+}
+
+#[cfg(unix)]
+#[test]
+fn selection_by_char_word_and_line() {
+    use shellscape_core::{CellSide, GridPoint, SelectionKind};
+    let s = run_to_exit("printf 'hello world'");
+    let p = |col| GridPoint { col, row: 0 };
+
+    assert_eq!(s.selection_text(), None);
+
+    s.start_selection(p(0), CellSide::Left, SelectionKind::Simple);
+    s.update_selection(p(4), CellSide::Right);
+    assert_eq!(s.selection_text().as_deref(), Some("hello"));
+    assert!(s.snapshot().row(0)[2].flags.selected);
+    assert!(!s.snapshot().row(0)[7].flags.selected);
+
+    s.start_selection(p(7), CellSide::Left, SelectionKind::Word);
+    assert_eq!(s.selection_text().as_deref(), Some("world"));
+
+    s.start_selection(p(3), CellSide::Left, SelectionKind::Line);
+    assert_eq!(s.selection_text().as_deref(), Some("hello world\n"));
+
+    s.clear_selection();
+    assert_eq!(s.selection_text(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn mouse_mode_follows_decset() {
+    let s = run_to_exit("printf '\\033[?1002h\\033[?1006h'");
+    let m = s.mouse_mode();
+    assert!(m.drag && m.sgr && !m.motion);
+}
+
+#[cfg(unix)]
+#[test]
+fn unterminated_sync_update_is_flushed() {
+    // Begin a synchronized update and never end it.
+    let s = run_to_exit("printf '\\033[?2026hstuck'; sleep 1");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(s.snapshot().text().contains("stuck"));
+}

@@ -7,12 +7,15 @@
 mod clipboard;
 mod ime;
 mod input;
+mod mouse;
 
 use std::sync::Arc;
 
 use anyhow::Result;
 use shellscape_config::Config;
-use shellscape_core::{CoreEvent, Session, SessionId, WindowSize};
+use shellscape_core::{
+    CellSide, CoreEvent, GridPoint, SelectionKind, Session, SessionId, WindowSize,
+};
 use shellscape_plugin::{NullHost, PluginHost};
 use shellscape_pty::{LocalPty, PtyOptions};
 use shellscape_render::{FontOptions, Renderer};
@@ -37,6 +40,16 @@ struct Frontend {
 }
 
 impl Frontend {
+    fn pointer_cell(&self, (x, y): (f64, f64)) -> (GridPoint, CellSide) {
+        let (col, row, right) = self.renderer.cell_at(x as f32, y as f32);
+        let side = if right {
+            CellSide::Right
+        } else {
+            CellSide::Left
+        };
+        (GridPoint { col, row }, side)
+    }
+
     fn paste(&mut self, clipboard: &mut clipboard::Clipboard) {
         let Some(text) = clipboard.get_text() else {
             return;
@@ -76,6 +89,14 @@ struct App {
     mods: ModifiersState,
     clipboard: clipboard::Clipboard,
     scroll_accum: f64,
+    /// Pointer position in physical pixels.
+    mouse_pos: (f64, f64),
+    /// Button currently held (for drag reporting).
+    held: Option<mouse::Button>,
+    /// Last cell a motion event was reported for (avoid duplicates).
+    last_motion: Option<GridPoint>,
+    clicks: mouse::ClickCounter,
+    selecting: bool,
 }
 
 impl App {
@@ -220,11 +241,75 @@ impl ApplicationHandler<CoreEvent> for App {
                 }
                 ui.window.request_redraw();
             }
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Right | MouseButton::Middle,
-                ..
-            } => ui.paste(&mut self.clipboard),
+            WindowEvent::MouseInput { state, button, .. } => {
+                let button = match button {
+                    MouseButton::Left => mouse::Button::Left,
+                    MouseButton::Middle => mouse::Button::Middle,
+                    MouseButton::Right => mouse::Button::Right,
+                    _ => return,
+                };
+                let pressed = state == ElementState::Pressed;
+                self.held = pressed.then_some(button);
+                let (at, side) = ui.pointer_cell(self.mouse_pos);
+                let mode = ui.session.mouse_mode();
+
+                // Programs that track the mouse (vim, htop, tmux) get the
+                // events; holding Shift keeps local selection available.
+                let route = mouse::route(mode, self.mods, self.selecting);
+                if button == mouse::Button::Left && !pressed {
+                    self.selecting = false;
+                }
+                if route == mouse::Route::Report {
+                    let action = if pressed {
+                        mouse::Action::Press
+                    } else {
+                        mouse::Action::Release
+                    };
+                    if let Some(bytes) = mouse::encode(mode, button, action, at, self.mods) {
+                        let _ = ui.session.write(&bytes);
+                    }
+                    return;
+                }
+                match (button, pressed) {
+                    (mouse::Button::Left, true) => {
+                        let kind = match self.clicks.click(at) {
+                            2 => SelectionKind::Word,
+                            3 => SelectionKind::Line,
+                            _ if self.mods.alt_key() => SelectionKind::Block,
+                            _ => SelectionKind::Simple,
+                        };
+                        ui.session.start_selection(at, side, kind);
+                        self.selecting = true;
+                        ui.window.request_redraw();
+                    }
+                    (mouse::Button::Left, false) => self.selecting = false,
+                    (mouse::Button::Right | mouse::Button::Middle, true) => {
+                        ui.paste(&mut self.clipboard)
+                    }
+                    _ => {}
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.mouse_pos = (position.x, position.y);
+                let (at, side) = ui.pointer_cell(self.mouse_pos);
+                if self.selecting {
+                    ui.session.update_selection(at, side);
+                    ui.window.request_redraw();
+                    return;
+                }
+                let mode = ui.session.mouse_mode();
+                if mouse::route(mode, self.mods, false) == mouse::Route::Report
+                    && self.last_motion != Some(at)
+                {
+                    self.last_motion = Some(at);
+                    let button = self.held.unwrap_or(mouse::Button::None);
+                    if let Some(bytes) =
+                        mouse::encode(mode, button, mouse::Action::Motion, at, self.mods)
+                    {
+                        let _ = ui.session.write(&bytes);
+                    }
+                }
+            }
             // While composing, keys belong to the IME, not the program.
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && ui.preedit.is_empty() =>
@@ -239,6 +324,10 @@ impl ApplicationHandler<CoreEvent> for App {
                     if let Key::Character(c) = &event.logical_key {
                         if c.eq_ignore_ascii_case("v") {
                             ui.paste(&mut self.clipboard);
+                        } else if c.eq_ignore_ascii_case("c") {
+                            if let Some(text) = ui.session.selection_text() {
+                                self.clipboard.set_text(&text);
+                            }
                         } else if cfg!(target_os = "macos") && c.eq_ignore_ascii_case("q") {
                             el.exit();
                         }
@@ -248,6 +337,7 @@ impl ApplicationHandler<CoreEvent> for App {
                 if let Some(bytes) = input::encode(&event, self.mods, ui.session.app_cursor_mode())
                 {
                     ui.session.scroll(i32::MIN / 2); // jump back to the bottom on input
+                    ui.session.clear_selection();
                     let _ = ui.session.write(&bytes);
                 }
             }
@@ -258,8 +348,37 @@ impl ApplicationHandler<CoreEvent> for App {
                 };
                 self.scroll_accum += lines;
                 let whole = self.scroll_accum.trunc();
-                if whole != 0.0 {
-                    self.scroll_accum -= whole;
+                if whole == 0.0 {
+                    return;
+                }
+                self.scroll_accum -= whole;
+                let mode = ui.session.mouse_mode();
+                let (at, _) = ui.pointer_cell(self.mouse_pos);
+                let up = whole > 0.0;
+                let steps = (whole.abs() as usize).min(10);
+                if mouse::route(mode, self.mods, false) == mouse::Route::Report {
+                    let button = if up {
+                        mouse::Button::WheelUp
+                    } else {
+                        mouse::Button::WheelDown
+                    };
+                    for _ in 0..steps {
+                        if let Some(bytes) =
+                            mouse::encode(mode, button, mouse::Action::Press, at, self.mods)
+                        {
+                            let _ = ui.session.write(&bytes);
+                        }
+                    }
+                } else if mode.alt_screen && mode.alternate_scroll {
+                    // less, man, vim without mouse: wheel = arrow keys.
+                    let key: &[u8] = match (up, ui.session.app_cursor_mode()) {
+                        (true, true) => b"\x1bOA",
+                        (true, false) => b"\x1b[A",
+                        (false, true) => b"\x1bOB",
+                        (false, false) => b"\x1b[B",
+                    };
+                    let _ = ui.session.write(&key.repeat(steps));
+                } else {
                     ui.session.scroll(whole as i32);
                     ui.window.request_redraw();
                 }
@@ -295,6 +414,11 @@ fn main() -> Result<()> {
         mods: ModifiersState::empty(),
         scroll_accum: 0.0,
         clipboard: clipboard::Clipboard::new(),
+        mouse_pos: (0.0, 0.0),
+        held: None,
+        last_motion: None,
+        clicks: mouse::ClickCounter::default(),
+        selecting: false,
     };
     event_loop.run_app(&mut app)?;
     Ok(())
