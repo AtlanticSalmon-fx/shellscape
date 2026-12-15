@@ -8,6 +8,8 @@ mod blocks;
 mod clipboard;
 mod ime;
 mod input;
+mod menu;
+mod menu_model;
 mod mouse;
 mod notice;
 mod overlay;
@@ -48,6 +50,16 @@ enum UserEvent {
     ConfigChanged,
     /// Something timed out (e.g. a notice); redraw.
     Redraw,
+    /// A menu item was chosen (id from [`menu_model`]).
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    Menu(String),
+}
+
+/// The pane and command block a context menu was opened on.
+#[derive(Debug, Clone, Copy)]
+struct ContextTarget {
+    pane: SessionId,
+    block: Option<BlockId>,
 }
 
 /// Everything needed to start another shell (new tab or split).
@@ -232,6 +244,9 @@ struct Frontend {
     search_regex: bool,
     /// Message in the corner (config reloaded / broken).
     notice: Option<notice::Notice>,
+    menus: menu::Menus,
+    /// What the open (or last) context menu applies to.
+    context: Option<ContextTarget>,
 }
 
 impl Frontend {
@@ -343,6 +358,64 @@ impl Frontend {
         }
     }
 
+    /// Remember what's under `at` in the focused pane and describe it for
+    /// the context menu.
+    fn context_at(&mut self, at: GridPoint) -> menu_model::ContextInfo {
+        let id = self.workspace.focused();
+        let pane = &self.panes[&id];
+        let blocks = pane.session.blocks();
+        let block = pane
+            .view
+            .line_at_row(at.row)
+            .and_then(|line| blocks::block_at(&blocks, line, pane.view.cursor_line))
+            .and_then(|b| blocks.iter().find(|x| x.id == b));
+        // Rerun only at an idle prompt, never into a running program.
+        let idle = !pane.view.alt_screen
+            && blocks
+                .last()
+                .is_none_or(|b| b.state == BlockState::Prompt || b.end_line.is_some());
+        self.context = Some(ContextTarget {
+            pane: id,
+            block: block.map(|b| b.id),
+        });
+        menu_model::ContextInfo {
+            has_selection: pane.session.selection_text().is_some(),
+            block_has_output: block.is_some_and(|b| b.foldable()),
+            block_folded: block.is_some_and(|b| b.folded),
+            rerun: block
+                .and_then(|b| b.command.clone())
+                .filter(|c| idle && !c.trim().is_empty()),
+        }
+    }
+
+    /// Run a context-menu item on the remembered target.
+    fn context_action(&mut self, id: &str, clipboard: &mut clipboard::Clipboard) {
+        let Some(target) = self.context else { return };
+        let Some(pane) = self.panes.get(&target.pane) else {
+            return;
+        };
+        let blocks = pane.session.blocks();
+        let Some(block) = target.block.and_then(|b| blocks.iter().find(|x| x.id == b)) else {
+            return;
+        };
+        match id {
+            menu_model::CTX_COPY_OUTPUT => {
+                if let Some(text) = pane.session.block_output(block.id) {
+                    clipboard.set_text(&text);
+                }
+            }
+            menu_model::CTX_TOGGLE_FOLD => pane.toggle_fold(block.id, !block.folded),
+            menu_model::CTX_RERUN => {
+                if let Some(cmd) = &block.command {
+                    pane.session.scroll(i32::MIN / 2);
+                    let _ = pane.session.write(format!("{cmd}\r").as_bytes());
+                }
+            }
+            _ => {}
+        }
+        self.window.request_redraw();
+    }
+
     /// The pane under a pixel, if any.
     fn pane_at(&self, (x, y): (f64, f64)) -> Option<SessionId> {
         self.workspace.pane_at(
@@ -394,6 +467,13 @@ impl Frontend {
             KeyOutcome::Ignored => return,
         }
         self.window.request_redraw();
+    }
+
+    /// Type a dropped file's path (shell-quoted) into the focused pane.
+    fn drop_file(&self, path: &str) {
+        let session = &self.focused().session;
+        let _ = session.write(format!("{} ", clipboard::shell_quote(path)).as_bytes());
+        self.window.focus_window();
     }
 
     /// Log the layout for scripted tests: tabs, panes, sizes, directories.
@@ -620,6 +700,8 @@ impl App {
             preedit_caret: None,
             search_regex: false,
             notice: None,
+            menus: menu::Menus::install(self.proxy.clone(), &self.keymap),
+            context: None,
         });
         Ok(())
     }
@@ -742,6 +824,18 @@ impl App {
         });
     }
 
+    fn menu_item(&mut self, el: &ActiveEventLoop, id: &str) {
+        if id.starts_with("ctx-") {
+            if let Some(ui) = &mut self.ui {
+                ui.context_action(id, &mut self.clipboard);
+            }
+        } else if let Some(action) = menu_model::action(id)
+            && !self.run(action)
+        {
+            el.exit();
+        }
+    }
+
     fn script_step(&mut self, el: &ActiveEventLoop, step: script::Step) {
         let Some(ui) = &mut self.ui else { return };
         match step {
@@ -757,6 +851,12 @@ impl App {
                 let _ = ui.window.request_inner_size(LogicalSize::new(w, h));
             }
             script::Step::Dump => ui.dump(),
+            script::Step::Context { row, id } => {
+                let info = ui.context_at(GridPoint { col: 0, row });
+                log::info!("context menu at row {row}: {info:?}");
+                self.menu_item(el, &id);
+            }
+            script::Step::Drop(path) => ui.drop_file(&path),
             script::Step::Wait(_) => {}
             script::Step::Find(text) => {
                 let regex = ui.search_regex;
@@ -806,6 +906,7 @@ impl App {
             log::warn!("config: {p}");
         }
         if let Some(ui) = &mut self.ui {
+            ui.menus.set_keys(&self.keymap);
             for pane in ui.panes.values() {
                 pane.session.set_theme(self.theme);
             }
@@ -884,6 +985,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 return;
             }
+            UserEvent::Menu(id) => return self.menu_item(el, &id),
         };
         for action in self.plugins.dispatch(&event) {
             log::debug!("plugin action: {action:?}");
@@ -1050,9 +1152,16 @@ impl ApplicationHandler<UserEvent> for App {
                         ui.window.request_redraw();
                     }
                     (mouse::Button::Left, false) => self.selecting = false,
-                    (mouse::Button::Right | mouse::Button::Middle, true) => {
-                        pane.paste(&mut self.clipboard)
+                    (mouse::Button::Right, true) => {
+                        let info = ui.context_at(at);
+                        let entries = menu_model::context_menu(&info, &self.keymap);
+                        let pos = PhysicalPosition::new(self.mouse_pos.0, self.mouse_pos.1);
+                        if !ui.menus.popup(&ui.window, &entries, pos) {
+                            // No native menus here: right click pastes.
+                            ui.focused().paste(&mut self.clipboard);
+                        }
                     }
+                    (mouse::Button::Middle, true) => pane.paste(&mut self.clipboard),
                     _ => {}
                 }
             }
@@ -1182,6 +1291,8 @@ impl ApplicationHandler<UserEvent> for App {
                     ui.window.request_redraw();
                 }
             }
+            // Files dropped on the window: insert their paths.
+            WindowEvent::DroppedFile(path) => ui.drop_file(&path.to_string_lossy()),
             WindowEvent::RedrawRequested => ui.redraw(),
             _ => {}
         }

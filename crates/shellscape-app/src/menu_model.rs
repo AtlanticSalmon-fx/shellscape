@@ -1,0 +1,216 @@
+//! What the menus contain, independent of how they are shown (native menus
+//! via `muda` on macOS/Windows; a drawn menu could reuse this elsewhere).
+//!
+//! Item ids are script step names (see [`crate::script`]), so a menu click
+//! and a scripted step run the same code. Context-menu items that act on
+//! the clicked command block start with `ctx-`.
+
+use crate::script::{Step, parse_step};
+use crate::shortcuts::{Action, Keymap};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Entry {
+    Item {
+        id: &'static str,
+        label: String,
+        /// Shortcut shown next to the label (see [`Keymap::accelerator`]).
+        accel: Option<String>,
+        enabled: bool,
+    },
+    Separator,
+}
+
+/// Context-menu ids for the block under the pointer.
+pub const CTX_COPY_OUTPUT: &str = "ctx-copy-output";
+pub const CTX_TOGGLE_FOLD: &str = "ctx-toggle-fold";
+pub const CTX_RERUN: &str = "ctx-rerun";
+
+fn item(id: &'static str, label: &str, keys: &Keymap) -> Entry {
+    let accel = match parse_step(id) {
+        Ok(Step::Action(a)) => keys.accelerator(a),
+        _ => None,
+    };
+    Entry::Item {
+        id,
+        label: label.to_owned(),
+        accel,
+        enabled: true,
+    }
+}
+
+fn disabled(mut e: Entry, on: bool) -> Entry {
+    if let Entry::Item { enabled, .. } = &mut e {
+        *enabled = on;
+    }
+    e
+}
+
+/// The menu bar (macOS): title and entries of each menu after the app menu.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn menubar(keys: &Keymap) -> Vec<(&'static str, Vec<Entry>)> {
+    use Entry::Separator;
+    vec![
+        (
+            "编辑",
+            vec![
+                item("copy", "复制", keys),
+                item("paste", "粘贴", keys),
+                Separator,
+                item("copy-last-output", "复制上一条命令的输出", keys),
+                Separator,
+                item("find-open", "查找…", keys),
+                item("find-next", "查找下一个", keys),
+                item("find-prev", "查找上一个", keys),
+            ],
+        ),
+        (
+            "Shell",
+            vec![
+                item("new-tab", "新建标签页", keys),
+                item("split-right", "左右分屏", keys),
+                item("split-down", "上下分屏", keys),
+                Separator,
+                item("close", "关闭窗格", keys),
+            ],
+        ),
+        (
+            "显示",
+            vec![
+                item("prev-prompt", "上一个提示符", keys),
+                item("next-prompt", "下一个提示符", keys),
+                Separator,
+                item("fold", "折叠/展开上一条命令的输出", keys),
+                item("fold-all", "全部折叠/展开", keys),
+            ],
+        ),
+        (
+            "窗口",
+            vec![
+                item("prev-tab", "上一个标签页", keys),
+                item("next-tab", "下一个标签页", keys),
+                Separator,
+                item("focus-left", "切到左边窗格", keys),
+                item("focus-right", "切到右边窗格", keys),
+                item("focus-up", "切到上边窗格", keys),
+                item("focus-down", "切到下边窗格", keys),
+            ],
+        ),
+    ]
+}
+
+/// What was right-clicked.
+#[derive(Debug, Clone, Default)]
+pub struct ContextInfo {
+    pub has_selection: bool,
+    /// A finished block with output is under the pointer.
+    pub block_has_output: bool,
+    pub block_folded: bool,
+    /// Its command line, if it can be run again.
+    pub rerun: Option<String>,
+}
+
+pub fn context_menu(info: &ContextInfo, keys: &Keymap) -> Vec<Entry> {
+    use Entry::Separator;
+    let mut v = vec![
+        disabled(item("copy", "复制", keys), info.has_selection),
+        item("paste", "粘贴", keys),
+        Separator,
+        disabled(
+            item(CTX_COPY_OUTPUT, "复制这条命令的输出", keys),
+            info.block_has_output,
+        ),
+        disabled(
+            item(
+                CTX_TOGGLE_FOLD,
+                if info.block_folded {
+                    "展开这条命令的输出"
+                } else {
+                    "折叠这条命令的输出"
+                },
+                keys,
+            ),
+            info.block_has_output,
+        ),
+    ];
+    let rerun = match &info.rerun {
+        Some(cmd) => {
+            let short: String = cmd.chars().take(40).collect();
+            let more = if cmd.chars().count() > 40 { "…" } else { "" };
+            item(CTX_RERUN, &format!("重新运行 “{short}{more}”"), keys)
+        }
+        None => disabled(item(CTX_RERUN, "重新运行这条命令", keys), false),
+    };
+    v.push(rerun);
+    v.extend([
+        Separator,
+        item("split-right", "左右分屏", keys),
+        item("split-down", "上下分屏", keys),
+        item("new-tab", "新建标签页", keys),
+        Separator,
+        item("close", "关闭窗格", keys),
+    ]);
+    v
+}
+
+/// The action behind a (non-context) menu id.
+pub fn action(id: &str) -> Option<Action> {
+    match parse_step(id) {
+        Ok(Step::Action(a)) => Some(a),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys() -> Keymap {
+        Keymap::new(true, &Default::default(), &mut Vec::new())
+    }
+
+    #[test]
+    fn every_menubar_item_is_an_action_with_its_shortcut() {
+        let keys = keys();
+        for (_, entries) in menubar(&keys) {
+            for e in entries {
+                if let Entry::Item { id, accel, .. } = e {
+                    let a = action(id).unwrap_or_else(|| panic!("{id} has no action"));
+                    assert_eq!(accel, keys.accelerator(a), "{id}");
+                    assert!(accel.is_some(), "{id} should show a shortcut");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn context_menu_follows_what_was_clicked() {
+        let find = |m: &[Entry], want: &str| {
+            m.iter()
+                .find_map(|e| match e {
+                    Entry::Item {
+                        id, label, enabled, ..
+                    } if *id == want => Some((label.clone(), *enabled)),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let plain = context_menu(&ContextInfo::default(), &keys());
+        assert!(!find(&plain, "copy").1);
+        assert!(!find(&plain, CTX_COPY_OUTPUT).1);
+        assert!(!find(&plain, CTX_RERUN).1);
+
+        let info = ContextInfo {
+            has_selection: true,
+            block_has_output: true,
+            block_folded: true,
+            rerun: Some("cargo test --workspace".into()),
+        };
+        let m = context_menu(&info, &keys());
+        assert!(find(&m, "copy").1);
+        assert_eq!(find(&m, CTX_TOGGLE_FOLD).0, "展开这条命令的输出");
+        assert_eq!(
+            find(&m, CTX_RERUN),
+            ("重新运行 “cargo test --workspace”".into(), true)
+        );
+    }
+}

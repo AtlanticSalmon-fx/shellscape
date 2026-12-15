@@ -42,6 +42,17 @@ impl Clipboard {
     }
 }
 
+/// Quote a path for the shell: left alone when it only has safe
+/// characters, otherwise single-quoted.
+pub fn shell_quote(s: &str) -> String {
+    let safe = |c: char| c.is_alphanumeric() || "/._-+,:@%~=".contains(c);
+    if !s.is_empty() && s.chars().all(safe) {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -57,5 +68,16 @@ mod tests {
             encode_paste("x\x1b[201~rm", true),
             b"\x1b[200~x[201~rm\x1b[201~".to_vec()
         );
+    }
+
+    #[test]
+    fn dropped_paths_are_quoted_for_the_shell() {
+        assert_eq!(shell_quote("/Users/x/notes.md"), "/Users/x/notes.md");
+        assert_eq!(
+            shell_quote("/Users/x/my file.txt"),
+            "'/Users/x/my file.txt'"
+        );
+        assert_eq!(shell_quote("/tmp/it's"), "'/tmp/it'\\''s'");
+        assert_eq!(shell_quote("/tmp/中文.txt"), "/tmp/中文.txt");
     }
 }

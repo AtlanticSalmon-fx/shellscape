@@ -182,6 +182,53 @@ fn key_code(name: &str) -> Option<KeyCode> {
     })
 }
 
+/// How a key is written in menu accelerators (and parsed back by
+/// [`parse_combo`]). `None` for keys menus can't show.
+fn key_label(key: KeyCode) -> Option<String> {
+    use KeyCode::*;
+    let dbg = format!("{key:?}");
+    if let Some(c) = dbg.strip_prefix("Key").filter(|c| c.len() == 1) {
+        return Some(c.to_owned());
+    }
+    if let Some(d) = dbg.strip_prefix("Digit") {
+        return Some(d.to_owned());
+    }
+    if let Some(n) = dbg.strip_prefix('F').filter(|n| n.parse::<u8>().is_ok()) {
+        return Some(format!("F{n}"));
+    }
+    Some(
+        match key {
+            ArrowUp => "Up",
+            ArrowDown => "Down",
+            ArrowLeft => "Left",
+            ArrowRight => "Right",
+            Enter => "Enter",
+            Tab => "Tab",
+            Space => "Space",
+            Escape => "Escape",
+            Backspace => "Backspace",
+            Delete => "Delete",
+            Home => "Home",
+            End => "End",
+            PageUp => "PageUp",
+            PageDown => "PageDown",
+            BracketLeft => "[",
+            BracketRight => "]",
+            Semicolon => ";",
+            Quote => "'",
+            Comma => ",",
+            Period => ".",
+            Slash => "/",
+            Backslash => "\\",
+            Minus => "-",
+            Equal => "=",
+            Backquote => "`",
+            _ => return None,
+        }
+        .to_owned(),
+    )
+}
+
 /// Built-in shortcuts. `p` is the platform's shortcut prefix and `x` its
 /// second modifier: Cmd and Shift on macOS, Ctrl+Shift and Alt elsewhere.
 fn defaults(mac: bool) -> Vec<(String, Action)> {
@@ -230,6 +277,9 @@ fn defaults(mac: bool) -> Vec<(String, Action)> {
 #[derive(Debug, Clone)]
 pub struct Keymap {
     map: HashMap<Combo, Bound>,
+    /// When each combo was bound (defaults first, then the user's), so
+    /// menus show the most recently defined shortcut of an action.
+    order: HashMap<Combo, usize>,
     mac: bool,
 }
 
@@ -238,8 +288,10 @@ impl Keymap {
     /// skipped and reported in `warnings`.
     pub fn new(mac: bool, user: &BTreeMap<String, Binding>, warnings: &mut Vec<String>) -> Self {
         let mut map = HashMap::new();
+        let mut order = HashMap::new();
         for (combo, action) in defaults(mac) {
             let c = parse_combo(&combo).expect("built-in shortcut parses");
+            order.insert(c, order.len());
             map.insert(c, Bound::Action(action));
         }
         for (combo, binding) in user {
@@ -256,6 +308,7 @@ impl Keymap {
                 }
                 Binding::Action(name) => match action_by_name(name) {
                     Some(a) => {
+                        order.insert(c, order.len());
                         map.insert(c, Bound::Action(a));
                     }
                     None => warnings.push(format!(
@@ -267,7 +320,37 @@ impl Keymap {
                 }
             }
         }
-        Self { map, mac }
+        Self { map, order, mac }
+    }
+
+    /// The shortcut to show next to `action` in menus, e.g. `Cmd+Shift+D`
+    /// (modifiers `Cmd`, `Ctrl`, `Alt`, `Shift`, then the key). Follows the
+    /// user's rebinding; `None` if nothing is bound to it.
+    pub fn accelerator(&self, action: Action) -> Option<String> {
+        let combo = self
+            .map
+            .iter()
+            .filter(|(c, b)| **b == Bound::Action(action) && key_label(c.key).is_some())
+            .map(|(c, _)| c)
+            .max_by_key(|c| self.order.get(c).copied().unwrap_or(0))?;
+        let m = combo.mods;
+        let mut parts: Vec<&str> = Vec::new();
+        for (on, name) in [
+            (m.cmd, "Cmd"),
+            (m.ctrl, "Ctrl"),
+            (m.alt, "Alt"),
+            (m.shift, "Shift"),
+        ] {
+            if on {
+                parts.push(name);
+            }
+        }
+        let key = key_label(combo.key)?;
+        Some(format!(
+            "{}{}{key}",
+            parts.join("+"),
+            if parts.is_empty() { "" } else { "+" }
+        ))
     }
 
     pub fn lookup(&self, key: KeyCode, mods: ModifiersState) -> Option<&Bound> {
@@ -375,6 +458,64 @@ mod tests {
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(km.swallow(CMD));
         assert!(!km.swallow(CTRL));
+    }
+
+    #[test]
+    fn menu_accelerators_match_the_keymap() {
+        let mut user = BTreeMap::new();
+        user.insert("cmd+d".into(), Binding::Action("none".into()));
+        user.insert("ctrl+alt+s".into(), Binding::Action("split-right".into()));
+        for (mac, user) in [
+            (true, BTreeMap::new()),
+            (false, BTreeMap::new()),
+            (true, user),
+        ] {
+            let km = Keymap::new(mac, &user, &mut Vec::new());
+            for (name, a) in NAMES {
+                let Some(accel) = km.accelerator(*a) else {
+                    assert!(
+                        matches!(a, Action::Quit | Action::ToggleFoldAll) && !mac,
+                        "{name} has no shortcut (mac: {mac})"
+                    );
+                    continue;
+                };
+                let c = parse_combo(&accel).unwrap();
+                assert_eq!(
+                    km.map.get(&c),
+                    Some(&Bound::Action(*a)),
+                    "{accel} (mac: {mac})"
+                );
+            }
+        }
+        let mac = Keymap::new(true, &BTreeMap::new(), &mut Vec::new());
+        assert_eq!(
+            mac.accelerator(Action::Split(SplitDir::Down)).as_deref(),
+            Some("Cmd+Shift+D")
+        );
+        assert_eq!(
+            mac.accelerator(Action::CycleTab(1)).as_deref(),
+            Some("Cmd+Shift+]")
+        );
+        assert_eq!(
+            mac.accelerator(Action::ToggleFoldAll).as_deref(),
+            Some("Cmd+Alt+Shift+F")
+        );
+        let other = Keymap::new(false, &BTreeMap::new(), &mut Vec::new());
+        assert_eq!(
+            other.accelerator(Action::FindStep(false)).as_deref(),
+            Some("Ctrl+Alt+Shift+G")
+        );
+        assert_eq!(other.accelerator(Action::Quit), None);
+        let mut user = BTreeMap::new();
+        user.insert("cmd+d".into(), Binding::Action("none".into()));
+        user.insert("ctrl+alt+s".into(), Binding::Action("split-right".into()));
+        let rebound = Keymap::new(true, &user, &mut Vec::new());
+        assert_eq!(
+            rebound
+                .accelerator(Action::Split(SplitDir::Right))
+                .as_deref(),
+            Some("Ctrl+Alt+S")
+        );
     }
 
     #[test]

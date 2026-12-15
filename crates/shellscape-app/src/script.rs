@@ -32,6 +32,14 @@ pub enum Step {
     FindRegex,
     /// Close the find bar.
     FindClose,
+    /// Run context-menu item `id` as if row `row` of the focused pane had
+    /// been right-clicked (native menus are modal, so tests skip them).
+    Context {
+        row: u16,
+        id: String,
+    },
+    /// Pretend a file was dropped on the window.
+    Drop(String),
 }
 
 pub fn parse(script: &str) -> Result<Vec<Step>, String> {
@@ -43,7 +51,7 @@ pub fn parse(script: &str) -> Result<Vec<Step>, String> {
         .collect()
 }
 
-fn parse_step(s: &str) -> Result<Step, String> {
+pub fn parse_step(s: &str) -> Result<Step, String> {
     let (name, arg) = match s.split_once(':') {
         Some((n, a)) => (n.trim(), Some(a)),
         None => (s, None),
@@ -65,6 +73,11 @@ fn parse_step(s: &str) -> Result<Step, String> {
         "fold" => Step::Action(Action::ToggleFoldLast),
         "fold-all" => Step::Action(Action::ToggleFoldAll),
         "quit" => Step::Action(Action::Quit),
+        "copy" => Step::Action(Action::Copy),
+        "paste" => Step::Action(Action::Paste),
+        "copy-last-output" => Step::Action(Action::CopyLastOutput),
+        "prev-prompt" => Step::Action(Action::JumpPrompt(true)),
+        "next-prompt" => Step::Action(Action::JumpPrompt(false)),
         "type" => Step::Type(arg.ok_or_else(bad)?.replace("\\n", "\r")),
         "wait" => Step::Wait(Duration::from_millis(num(arg)?)),
         "resize" => {
@@ -73,10 +86,19 @@ fn parse_step(s: &str) -> Result<Step, String> {
         }
         "dump" => Step::Dump,
         "find" => Step::Find(arg.ok_or_else(bad)?.to_owned()),
+        "find-open" => Step::Action(Action::Find),
         "find-next" => Step::Action(Action::FindStep(true)),
         "find-prev" => Step::Action(Action::FindStep(false)),
         "find-regex" => Step::FindRegex,
         "find-close" => Step::FindClose,
+        "ctx" => {
+            let (row, id) = arg.and_then(|a| a.split_once(':')).ok_or_else(bad)?;
+            Step::Context {
+                row: row.trim().parse().map_err(|_| bad())?,
+                id: id.trim().to_owned(),
+            }
+        }
+        "drop" => Step::Drop(arg.ok_or_else(bad)?.to_owned()),
         _ => return Err(bad()),
     })
 }
@@ -101,5 +123,15 @@ mod tests {
             ]
         );
         assert!(parse("explode").is_err());
+        assert_eq!(
+            parse("ctx:3:ctx-rerun; drop:/tmp/a b").unwrap(),
+            vec![
+                Step::Context {
+                    row: 3,
+                    id: "ctx-rerun".into()
+                },
+                Step::Drop("/tmp/a b".into()),
+            ]
+        );
     }
 }
