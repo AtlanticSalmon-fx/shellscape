@@ -16,8 +16,8 @@
                        │          │          │
         ┌──────────────▼──┐  ┌────▼───────┐  ┌▼─────────────────┐
         │ shellscape-render│  │ -config    │  │ shellscape-plugin│
-        │ wgpu + glyphon   │  │ TOML       │  │ PluginHost trait │
-        │ (cosmic-text,    │  └────────────┘  │ → wasmtime（待接）│
+        │ wgpu + glyphon   │  │ TOML       │  │ Plugins（清单）  │
+        │ (cosmic-text,    │  └────────────┘  │ → wasmtime 按需  │
         │  swash)          │                  └────────┬─────────┘
         └────────┬─────────┘                           │
                  │ 只读 ScreenSnapshot                  │
@@ -42,7 +42,7 @@
 | `shellscape-term` | 终端引擎：把字节流喂给 VT 状态机，产出屏幕快照与命令块，处理终端回复（DSR/DA 等） | alacritty_terminal |
 | `shellscape-pty` | 本地 shell 传输层（Unix PTY / Windows ConPTY） | portable-pty |
 | `shellscape-ssh` | SSH：解析 `~/.ssh/config`、连接与认证（agent/密钥/密码，known_hosts 校验）、远程 shell 作为 `Transport`、exec 通道；SFTP 远程文件（列目录、预览、上传下载整个目录，带进度和取消）；远程资源监控（每次采样一条 exec 读 /proc 和 df，算 CPU/内存/网络/磁盘/进程） | russh（ring 后端）, russh-sftp, tokio |
-| `shellscape-plugin` | 插件契约：能力（Capability）、命令面板条目、插件动作；当前是空实现 `NullHost` | wasmtime（待接入） |
+| `shellscape-plugin` | 插件：读 `plugin.toml` 清单，命令面板条目、表格解析器、配色；用到时才启动 wasmtime 编译模块，每次调用新建沙箱实例（无 WASI、限燃料和内存）。见 [PLUGINS.md](PLUGINS.md) | wasmtime 47 |
 | `shellscape-table` | 把命令块输出识别成表格（ls、ps、docker ps、kubectl、df、JSON、CSV），排序、筛选、行操作；纯数据，不依赖界面 | serde_json |
 | `shellscape-config` | 配置加载，缺项自动用默认值 | serde, toml, dirs |
 | `shellscape-render` | GPU 渲染：单元格背景/光标（自写实例化矩形管线）+ 文字（glyphon） | wgpu 30, glyphon 0.12 |
@@ -111,9 +111,9 @@ shell 集成脚本（bash/zsh/fish/pwsh 均有现成实现）会输出 OSC 133 �
 2. 选区、复制粘贴（arboard）、同步更新（DEC 2026）超时处理、鼠标上报。
 3. 附带 shell 集成脚本，自动注入 OSC 133；界面上画出命令块边界。
 4. 多标签/分屏：`SessionManager` 放进 core，界面只做布局。
-5. 命令面板：数据来自 `PluginHost::commands()` 与内置命令。
+5. ~~命令面板~~（已完成）：内置命令 + 插件的 `Plugins::commands()`。
 6. ~~`shellscape-ssh` 接入 russh~~（已完成）；~~SFTP 通道为文件管理器打底~~（已完成）；~~exec 通道读 /proc 做资源监控~~（已完成）；`shellscape ssh <主机>` 打开远程标签（主机密钥确认、密码、密钥口令都在终端里问，见 `connect_in_terminal`）；菜单栏"连接"列出 `~/.ssh/config` 的主机，点一下开远程标签，从远程窗格新开的标签/分屏仍连同一台（共用连接）；拖文件到远程窗格经 SFTP 上传；"当前服务器的资源监控"把监控画成终端窗格（`MonitorPane` 是一个输出 ANSI 的 Transport，不需要额外 UI）。下一步是远程文件浏览面板。
-7. `shellscape-plugin` 接入 wasmtime（Component Model + WIT），WIT 接口与现有 Rust 类型一一对应。
+7. ~~`shellscape-plugin` 接入 wasmtime~~（已完成）。没有用 Component Model + WIT，而是普通 WASM 模块 + JSON 进出：任何能编译到 wasm32 的语言都能写插件，不需要 wit-bindgen；以后需要更丰富的接口时可以再加组件版本，两种并存。
 8. 自研轻量 UI 层（面板、列表、表格），挂在 render 之上，仍只读 core 数据。
 
 ## 版本锁定说明

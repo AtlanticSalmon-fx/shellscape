@@ -187,14 +187,41 @@ impl Default for WindowConfig {
 }
 
 impl ColorsConfig {
+    /// A theme file: the `[colors]` keys, either at the top level or under
+    /// a `[colors]` table.
+    pub fn parse_file(text: &str) -> Result<Self, String> {
+        let mut table: toml::Table = toml::from_str(text).map_err(|e| e.message().to_owned())?;
+        let value = match table.remove("colors") {
+            Some(colors) if table.is_empty() => colors,
+            Some(_) => return Err("put every color under [colors]".into()),
+            None => toml::Value::Table(table),
+        };
+        value
+            .try_into()
+            .map_err(|e: toml::de::Error| e.message().to_owned())
+    }
+
     /// The theme these colors describe, on top of the default one. Bad
     /// values are skipped and reported in `warnings`.
     pub fn theme(&self, warnings: &mut Vec<String>) -> Theme {
+        self.theme_with(&|_| None, warnings)
+    }
+
+    /// Like [`theme`](Self::theme), with `extra` consulted for scheme
+    /// names that are not built in (themes from plugins).
+    pub fn theme_with(
+        &self,
+        extra: &dyn Fn(&str) -> Option<Theme>,
+        warnings: &mut Vec<String>,
+    ) -> Theme {
         let mut t = Theme::default();
         if let Some(name) = &self.scheme {
-            match crate::schemes::find(name) {
-                Some((_, scheme)) => t = scheme,
-                None => warnings.push(format!("colors.scheme: no built-in scheme \"{name}\"")),
+            match crate::schemes::find(name)
+                .map(|(_, scheme)| scheme)
+                .or_else(|| extra(name))
+            {
+                Some(scheme) => t = scheme,
+                None => warnings.push(format!("colors.scheme: no scheme called \"{name}\"")),
             }
         }
         let mut parse = |name: &str, v: &Option<String>| -> Option<Rgb> {
@@ -289,6 +316,15 @@ impl Config {
     /// The theme from `[colors]`, with problems reported in `warnings`.
     pub fn theme(&self, warnings: &mut Vec<String>) -> Theme {
         self.colors.theme(warnings)
+    }
+
+    /// The theme from `[colors]`, looking up unknown scheme names in `extra`.
+    pub fn theme_with(
+        &self,
+        extra: &dyn Fn(&str) -> Option<Theme>,
+        warnings: &mut Vec<String>,
+    ) -> Theme {
+        self.colors.theme_with(extra, warnings)
     }
 }
 

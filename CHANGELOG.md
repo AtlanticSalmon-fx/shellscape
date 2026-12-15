@@ -22,4 +22,5 @@
 - Cmd+点击打开链接：网址、OSC 8 超链接和文件路径。
 - 所有窗格、标签、窗口和 SSH 会话共享命令历史。
 - Windows 和 Linux：PowerShell 集成，各平台默认字体，Wayland 剪贴板。
+- WASM 插件：给命令面板加命令、把输出解析成表格、提供配色；沙箱运行，用到时才加载；附示例插件和文档。
 - 工程：macOS / Windows / Linux 三端 CI，Dependabot 依赖更新，开发和发版文档。

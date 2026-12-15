@@ -204,4 +204,8 @@ Shellscape 会自动给 zsh 和 fish 注入 shell 集成，不需要改任何配
 
 bash 需要手动启用：在 `~/.bashrc` 里加一行 `[[ -n "$SHELLSCAPE_SHELL_DIR" ]] && source "$SHELLSCAPE_SHELL_DIR/shellscape.bash"`。
 
+## 插件
+
+插件可以往命令面板里加命令、把某个程序的输出解析成表格、提供配色方案。命令和解析器是 WebAssembly 模块，在沙箱里运行（不能读写文件、不能联网），用到时才加载。插件往命令行里填的文字不会自动回车。写法和安装见 [docs/PLUGINS.md](docs/PLUGINS.md)，示例在 `examples/plugins/hello`。
+
 架构说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，开发指南见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)，发版流程见 [docs/RELEASING.md](docs/RELEASING.md)，更新日志见 [CHANGELOG.md](CHANGELOG.md)。

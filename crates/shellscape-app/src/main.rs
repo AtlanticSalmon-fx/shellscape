@@ -41,7 +41,7 @@ use shellscape_core::{
     RowSource, ScreenSnapshot, SelectionKind, Session, SessionId, Shape, SplitDir, Theme,
     Transport, WindowSize, Workspace,
 };
-use shellscape_plugin::{NullHost, PluginHost};
+use shellscape_plugin::Plugins;
 use shellscape_pty::{LocalPty, PtyOptions};
 use shellscape_render::{FontOptions, Frame, PaletteView, PaneView, Renderer, TabBar};
 use shellscape_ssh::{ConnectOptions, SshClient, SshConfig};
@@ -93,6 +93,8 @@ struct Spawner {
     theme: Theme,
     proxy: EventLoopProxy<UserEvent>,
     next_id: u64,
+    /// Installed plugins, handed to every new pane.
+    plugins: Plugins,
 }
 
 impl Spawner {
@@ -169,6 +171,8 @@ struct Pane {
     tables: HashMap<BlockId, Option<Arc<shellscape_table::Table>>>,
     /// Open table view, covering the pane.
     table: Option<table::TableUi>,
+    /// Plugins, for their table parsers.
+    plugins: Plugins,
 }
 
 impl Pane {
@@ -234,7 +238,7 @@ impl Pane {
             let found = self
                 .session
                 .block_output(b.id)
-                .and_then(|out| table::detect(&b, &out));
+                .and_then(|out| table::detect(&b, &out, &self.plugins));
             if let Some(t) = &found {
                 log::info!(
                     "block {:?} output is a {:?} table ({} rows)",
@@ -688,6 +692,7 @@ impl Frontend {
                         remote,
                         tables: HashMap::new(),
                         table: None,
+                        plugins: self.spawner.plugins.clone(),
                     },
                 );
                 Some(id)
@@ -874,7 +879,19 @@ impl Frontend {
 
     fn open_palette(&mut self, keys: &Keymap) {
         let hosts = shellscape_ssh::SshConfig::load_user().hosts();
-        let items = menu_model::palette_items(keys, &self.tab_titles(), &hosts);
+        let mut items = menu_model::palette_items(keys, &self.tab_titles(), &hosts);
+        items.extend(
+            self.spawner
+                .plugins
+                .commands()
+                .into_iter()
+                .map(|c| palette::Item {
+                    label: format!("{}：{}", c.plugin, c.title),
+                    keywords: format!("plugin 插件 {} {}", c.plugin, c.keywords),
+                    id: c.id,
+                    hint: None,
+                }),
+        );
         self.palette = Some(palette::Palette::new(items));
         self.preedit.clear();
         self.window.request_redraw();
@@ -1120,7 +1137,8 @@ struct App {
     /// Problems found while loading the config, shown once the window is up.
     startup_notice: Option<notice::Notice>,
     proxy: EventLoopProxy<UserEvent>,
-    plugins: Box<dyn PluginHost>,
+    /// Installed plugins (manifests only until one is used).
+    plugins: Plugins,
     ui: Option<Frontend>,
     mods: ModifiersState,
     clipboard: clipboard::Clipboard,
@@ -1189,8 +1207,10 @@ impl App {
             theme: self.theme,
             proxy: self.proxy.clone(),
             next_id: 0,
+            plugins: self.plugins.clone(),
         };
         let mut panes = HashMap::new();
+        let plugins = self.plugins.clone();
         let new_pane = |session: TermSession, remote: Option<String>| Pane {
             session,
             grid: (cols, rows),
@@ -1200,6 +1220,7 @@ impl App {
             remote,
             tables: HashMap::new(),
             table: None,
+            plugins: plugins.clone(),
         };
         let restored = saved.and_then(|saved| {
             let mut tabs = Vec::new();
@@ -1565,6 +1586,8 @@ impl App {
     fn menu_item(&mut self, el: &ActiveEventLoop, id: &str) {
         if let Some(dest) = menu_model::ssh_destination(id) {
             self.open_ssh_tab(dest);
+        } else if id.starts_with(shellscape_plugin::COMMAND_PREFIX) {
+            self.run_plugin_command(id);
         } else if id == menu_model::REMOTE_MONITOR || id == menu_model::REMOTE_FILES {
             let open = if id == menu_model::REMOTE_MONITOR {
                 Frontend::open_monitor
@@ -1762,7 +1785,9 @@ impl App {
             return;
         }
         let mut problems = Vec::new();
-        self.theme = config.theme(&mut problems);
+        self.plugins = load_plugins(Some(&path), &mut problems);
+        let plugins = self.plugins.clone();
+        self.theme = config.theme_with(&|name| plugin_theme(&plugins, name), &mut problems);
         self.keymap = Keymap::new(
             cfg!(target_os = "macos"),
             &config.keybindings,
@@ -1786,6 +1811,12 @@ impl App {
             ui.spawner.program = config.shell.program.clone();
             ui.spawner.args = config.shell.args.clone();
             ui.spawner.scrollback = config.scrollback;
+            ui.spawner.plugins = self.plugins.clone();
+            for pane in ui.panes.values_mut() {
+                pane.plugins = self.plugins.clone();
+                // Plugins may now read output differently.
+                pane.tables.clear();
+            }
             if font || padding {
                 ui.relayout();
             }
@@ -1817,6 +1848,46 @@ impl App {
             log::warn!("{m}");
         }
         msg
+    }
+
+    /// Run a plugin's palette command against the focused pane and apply
+    /// what it asks for.
+    fn run_plugin_command(&mut self, id: &str) {
+        let Some(ui) = &self.ui else { return };
+        let pane = ui.focused();
+        let session = &pane.session;
+        let blocks = session.blocks();
+        let last = blocks::last_finished(&blocks);
+        let ctx = shellscape_plugin::CommandContext {
+            cwd: session.cwd(),
+            selection: session.selection_text(),
+            last_command: last
+                .and_then(|id| blocks.iter().find(|b| b.id == id))
+                .and_then(|b| b.command.clone()),
+            last_output: last.and_then(|id| session.block_output(id)),
+        };
+        let plugins = pane.plugins.clone();
+        let actions = match plugins.run_command(id, &ctx) {
+            Ok(a) => a,
+            Err(e) => {
+                log::warn!("{e}");
+                return self.show_notice(notice::Notice::new(format!("插件出错：{e}"), true));
+            }
+        };
+        for action in actions {
+            log::info!("plugin {id}: {action:?}");
+            match action {
+                shellscape_plugin::PluginAction::Write { text } => {
+                    if let Some(ui) = &self.ui {
+                        let _ = ui.focused().session.write(text.as_bytes());
+                    }
+                }
+                shellscape_plugin::PluginAction::Copy { text } => self.clipboard.set_text(&text),
+                shellscape_plugin::PluginAction::Notify { text } => {
+                    self.show_notice(notice::Notice::new(text, false))
+                }
+            }
+        }
     }
 
     fn show_notice(&mut self, n: notice::Notice) {
@@ -1910,9 +1981,6 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Menu(id) => return self.menu_item(el, &id),
         };
-        for action in self.plugins.dispatch(&event) {
-            log::debug!("plugin action: {action:?}");
-        }
         let Some(ui) = &mut self.ui else { return };
         match event {
             CoreEvent::Wakeup(id) => {
@@ -2339,6 +2407,44 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
+/// Read the plugin manifests next to the config file.
+fn load_plugins(config_path: Option<&std::path::Path>, problems: &mut Vec<String>) -> Plugins {
+    let Some(path) = config_path else {
+        return Plugins::none();
+    };
+    let dir = Plugins::default_dir(path);
+    let plugins = Plugins::load(&dir, problems);
+    if !plugins.is_empty() {
+        log::info!("plugins: {plugins:?} from {}", dir.display());
+    }
+    plugins
+}
+
+/// A color scheme contributed by a plugin, by name.
+fn plugin_theme(plugins: &Plugins, name: &str) -> Option<Theme> {
+    let t = plugins.theme(name)?;
+    let text = std::fs::read_to_string(&t.path)
+        .map_err(|e| log::warn!("theme {name:?}: {}: {e}", t.path.display()))
+        .ok()?;
+    let colors = shellscape_config::ColorsConfig::parse_file(&text)
+        .map_err(|e| log::warn!("theme {name:?}: {}: {e}", t.path.display()))
+        .ok()?;
+    if colors
+        .scheme
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case(name))
+    {
+        log::warn!("theme {name:?} names itself as its scheme");
+        return None;
+    }
+    let mut problems = Vec::new();
+    let theme = colors.theme(&mut problems);
+    for p in problems {
+        log::warn!("theme {name:?}: {p}");
+    }
+    Some(theme)
+}
+
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let config_path = Config::path();
@@ -2364,7 +2470,8 @@ fn main() -> Result<()> {
         Some(Err(e)) => (Config::default(), vec![e]),
         None => (Config::default(), Vec::new()),
     };
-    let theme = config.theme(&mut problems);
+    let plugins = load_plugins(config_path.as_deref(), &mut problems);
+    let theme = config.theme_with(&|name| plugin_theme(&plugins, name), &mut problems);
     let keymap = Keymap::new(
         cfg!(target_os = "macos"),
         &config.keybindings,
@@ -2402,7 +2509,7 @@ fn main() -> Result<()> {
         _watcher: watcher,
         startup_notice,
         proxy,
-        plugins: Box::new(NullHost),
+        plugins,
         ui: None,
         mods: ModifiersState::empty(),
         scroll_accum: 0.0,

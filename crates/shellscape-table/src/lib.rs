@@ -178,6 +178,27 @@ pub fn detect(command: Option<&str>, output: &str) -> Option<Table> {
     (!table.rows.is_empty() && !table.columns.is_empty()).then_some(table)
 }
 
+/// A table someone else parsed (a plugin): a header and rows of cells.
+/// Column kinds (number, size, time) are inferred as for built-in tables.
+/// `None` when there are no columns or no rows.
+pub fn from_cells(
+    command: Option<&str>,
+    columns: Vec<String>,
+    rows: Vec<Vec<String>>,
+) -> Option<Table> {
+    if columns.is_empty() || rows.is_empty() {
+        return None;
+    }
+    let columns = columns
+        .into_iter()
+        .map(|c| Column::new(c, ColumnKind::Text))
+        .collect();
+    let rows = rows.into_iter().map(|cells| Row { cells }).collect();
+    let mut table = Table::build(TableKind::Columns, columns, rows);
+    table.source = command.map(CommandLine::parse).unwrap_or_default();
+    Some(table)
+}
+
 fn by_command(cmd: &CommandLine, output: &str) -> Option<Table> {
     // Output that went through a filter (`ps aux | grep x`) has usually
     // lost its header, so only trust the program name without a pipe —
@@ -256,6 +277,21 @@ fn by_content(cmd: &CommandLine, output: &str) -> Option<Table> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tables_from_cells_pad_rows_and_infer_kinds() {
+        let t = from_cells(
+            Some("kv --all"),
+            vec!["Key".into(), "Size".into()],
+            vec![vec!["a".into(), "4.0K".into()], vec!["b".into()]],
+        )
+        .unwrap();
+        assert_eq!(t.columns[1].kind, ColumnKind::Size);
+        assert_eq!(t.cell(1, 1), "");
+        assert_eq!(t.source.program, "kv");
+        assert!(from_cells(None, vec![], vec![vec!["x".into()]]).is_none());
+        assert!(from_cells(None, vec!["A".into()], vec![]).is_none());
+    }
 
     #[test]
     fn empty_and_prose_are_not_tables() {

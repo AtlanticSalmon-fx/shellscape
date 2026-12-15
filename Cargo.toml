@@ -50,5 +50,7 @@ russh = { version = "0.66", default-features = false, features = ["ring", "flate
 russh-sftp = "4"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "fs", "sync", "time", "io-util", "macros"] }
 
-# planned, not yet wired in (kept out of the build until needed):
-# wasmtime = "51"     -> shellscape-plugin
+# plugins: plain WASM modules, compiled with Cranelift on first use.
+# (47 is the newest release whose MSRV fits rust-version above.)
+wasmtime = { version = "47", default-features = false, features = ["cranelift", "runtime", "std"] }
+wat = "1"

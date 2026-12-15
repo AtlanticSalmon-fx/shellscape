@@ -1,12 +1,17 @@
 [package]
 name = "shellscape-plugin"
-description = "Plugin API and host. Runtime: wasmtime (WASM components), not wired yet"
+description = "WASM plugins: palette commands, table parsers and color themes, sandboxed in wasmtime"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-shellscape-core.workspace = true
 log.workspace = true
-# wasmtime = { workspace = true }   # added when the host is implemented
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+wasmtime.workspace = true
+
+[dev-dependencies]
+wat.workspace = true

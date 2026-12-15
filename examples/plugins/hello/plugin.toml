@@ -1,0 +1,29 @@
+# Example Shellscape plugin. Build with ./build.sh, then copy this folder
+# (plugin.toml, plugin.wasm, dusk.toml) into the plugins directory.
+id = "hello"
+name = "Hello"
+version = "0.1.0"
+description = "Example: palette commands, an env table and a color theme"
+
+[[commands]]
+id = "count-output"
+title = "统计上一条输出的行数和词数"
+keywords = "count lines words wc"
+
+[[commands]]
+id = "upper-selection"
+title = "把选中文字转成大写并复制"
+keywords = "upper case copy"
+
+[[commands]]
+id = "retry-sudo"
+title = "用 sudo 重新输入上一条命令"
+keywords = "sudo retry again"
+
+[[parsers]]
+id = "env"
+programs = ["env", "printenv"]
+
+[[themes]]
+name = "Hello Dusk"
+file = "dusk.toml"

@@ -31,9 +31,19 @@ pub const BADGE: &str = " ⊞ 表格 ";
 const MAX_COL: usize = 48;
 const GAP: usize = 2;
 
-/// Recognise a finished block's output. `None` = not a table.
-pub fn detect(block: &CommandBlock, output: &str) -> Option<Arc<Table>> {
-    shellscape_table::detect(block.command.as_deref(), output).map(Arc::new)
+/// Recognise a finished block's output. `None` = not a table. Plugin
+/// parsers that claim the command's program go first.
+pub fn detect(
+    block: &CommandBlock,
+    output: &str,
+    plugins: &shellscape_plugin::Plugins,
+) -> Option<Arc<Table>> {
+    let command = block.command.as_deref();
+    plugins
+        .parse_table(command, output)
+        .and_then(|t| shellscape_table::from_cells(command, t.columns, t.rows))
+        .or_else(|| shellscape_table::detect(command, output))
+        .map(Arc::new)
 }
 
 /// Keys the table view understands, separated from winit for testing.
@@ -899,7 +909,7 @@ mod tests {
 
     fn ui() -> TableUi {
         let b = block("ps");
-        let t = detect(&b, PS).unwrap();
+        let t = detect(&b, PS, &Default::default()).unwrap();
         TableUi::new(&b, t)
     }
 
@@ -980,7 +990,7 @@ mod tests {
         let me = std::process::id();
         let out = format!("PID CMD\n{me} shellscape\n1 init\n");
         let b = block("ps");
-        let mut t = TableUi::new(&b, detect(&b, &out).unwrap());
+        let mut t = TableUi::new(&b, detect(&b, &out, &Default::default()).unwrap());
         assert!(t.actions().iter().all(|a| a.id != ActionId::Kill));
         assert_eq!(t.key(TableKey::Enter), Outcome::Act(t.actions()[0].clone()));
         t.key(TableKey::Down);
@@ -1009,7 +1019,7 @@ mod tests {
             out.push_str(&format!("{i} cmd{i}\n"));
         }
         let b = block("ps");
-        let mut t = TableUi::new(&b, detect(&b, &out).unwrap());
+        let mut t = TableUi::new(&b, detect(&b, &out, &Default::default()).unwrap());
         let mut s = snap(40, 10); // 7 body rows
         t.draw(&mut s);
         t.key(TableKey::End);
