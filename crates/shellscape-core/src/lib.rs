@@ -9,12 +9,14 @@
 
 pub mod block;
 pub mod event;
+pub mod layout;
 pub mod screen;
 pub mod session;
 pub mod transport;
 
 pub use block::{BlockId, BlockState, CommandBlock};
 pub use event::{CoreEvent, EventSink};
+pub use layout::{Closed, Direction, Rect, SplitDir, Tab, Workspace};
 pub use screen::{CellFlags, Cursor, Rgb, RowSource, ScreenCell, ScreenSnapshot};
 pub use session::{CellSide, GridPoint, MouseMode, SelectionKind, Session, SessionId};
 pub use transport::{Transport, TransportError, TransportKind, WindowSize};

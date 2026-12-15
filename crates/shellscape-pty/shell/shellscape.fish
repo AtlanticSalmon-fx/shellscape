@@ -8,6 +8,7 @@ function __shellscape_prompt --on-event fish_prompt
         printf '\e]133;D;%s\a' $__shellscape_status
         set -e __shellscape_ran
     end
+    printf '\e]7;file://%s%s\a' $hostname (string escape --style=url -- $PWD)
     printf '\e]133;A\a'
 end
 

@@ -23,6 +23,8 @@ __shellscape_precmd() {
     local ret=$?
     [[ -n "$__shellscape_ran" ]] && printf '\e]133;D;%s\a' "$ret"
     __shellscape_ran=
+    # Working directory (OSC 7), so new tabs and panes can start there.
+    printf '\e]7;file://%s%s\a' "${HOST}" "$(__shellscape_urlencode "$PWD")"
     printf '\e]133;A\a'
 }
 

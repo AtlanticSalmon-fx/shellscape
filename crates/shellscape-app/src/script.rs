@@ -1,0 +1,94 @@
+//! Scripted UI runs for testing without a person (or OS automation
+//! permissions) at the keyboard.
+//!
+//! `SHELLSCAPE_SCRIPT="split-right; type:cd /tmp\n; new-tab; dump"` makes
+//! the app perform those steps one by one after start-up, as if the
+//! shortcuts had been pressed. `dump` logs the layout (panes, rectangles,
+//! grid sizes, directories) so a test can check it; screenshots show the
+//! rest.
+
+use std::time::Duration;
+
+use shellscape_core::{Direction, SplitDir};
+
+use crate::shortcuts::Action;
+
+/// Pause between steps, so each one gets drawn.
+pub const STEP_DELAY: Duration = Duration::from_millis(700);
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    Action(Action),
+    /// Send text to the focused shell (`\n` = Enter).
+    Type(String),
+    /// Resize the window (logical pixels).
+    Resize(u32, u32),
+    Wait(Duration),
+    /// Log the current layout.
+    Dump,
+}
+
+pub fn parse(script: &str) -> Result<Vec<Step>, String> {
+    script
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(parse_step)
+        .collect()
+}
+
+fn parse_step(s: &str) -> Result<Step, String> {
+    let (name, arg) = match s.split_once(':') {
+        Some((n, a)) => (n.trim(), Some(a)),
+        None => (s, None),
+    };
+    let bad = || format!("bad script step: {s:?}");
+    let num = |a: Option<&str>| a.and_then(|a| a.trim().parse::<u64>().ok()).ok_or_else(bad);
+    Ok(match name {
+        "split-right" => Step::Action(Action::Split(SplitDir::Right)),
+        "split-down" => Step::Action(Action::Split(SplitDir::Down)),
+        "new-tab" => Step::Action(Action::NewTab),
+        "close" => Step::Action(Action::ClosePane),
+        "focus-left" => Step::Action(Action::FocusPane(Direction::Left)),
+        "focus-right" => Step::Action(Action::FocusPane(Direction::Right)),
+        "focus-up" => Step::Action(Action::FocusPane(Direction::Up)),
+        "focus-down" => Step::Action(Action::FocusPane(Direction::Down)),
+        "next-tab" => Step::Action(Action::CycleTab(1)),
+        "prev-tab" => Step::Action(Action::CycleTab(-1)),
+        "tab" => Step::Action(Action::SelectTab(num(arg)?.saturating_sub(1) as usize)),
+        "fold" => Step::Action(Action::ToggleFoldLast),
+        "fold-all" => Step::Action(Action::ToggleFoldAll),
+        "quit" => Step::Action(Action::Quit),
+        "type" => Step::Type(arg.ok_or_else(bad)?.replace("\\n", "\r")),
+        "wait" => Step::Wait(Duration::from_millis(num(arg)?)),
+        "resize" => {
+            let (w, h) = arg.and_then(|a| a.trim().split_once('x')).ok_or_else(bad)?;
+            Step::Resize(w.parse().map_err(|_| bad())?, h.parse().map_err(|_| bad())?)
+        }
+        "dump" => Step::Dump,
+        _ => return Err(bad()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_steps() {
+        let steps =
+            parse("split-right; type:cd /tmp\\n ;tab:2; resize:800x600; wait:50; dump;").unwrap();
+        assert_eq!(
+            steps,
+            vec![
+                Step::Action(Action::Split(SplitDir::Right)),
+                Step::Type("cd /tmp\r".into()),
+                Step::Action(Action::SelectTab(1)),
+                Step::Resize(800, 600),
+                Step::Wait(Duration::from_millis(50)),
+                Step::Dump,
+            ]
+        );
+        assert!(parse("explode").is_err());
+    }
+}

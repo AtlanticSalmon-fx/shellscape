@@ -107,4 +107,10 @@ pub trait Session: Send {
     fn set_all_folded(&self, folded: bool);
 
     fn is_alive(&self) -> bool;
+
+    /// Working directory the shell last reported (OSC 7), if any.
+    fn cwd(&self) -> Option<String>;
+
+    /// End the program; an `Exited` event follows.
+    fn close(&self);
 }

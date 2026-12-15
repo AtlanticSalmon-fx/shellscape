@@ -77,6 +77,9 @@ impl LocalPty {
             integration::apply(&mut cmd, &shell);
         }
         if let Some(cwd) = opts.cwd.clone().or_else(default_cwd) {
+            // Shells trust $PWD when it names the same directory, so a
+            // symlinked path (/tmp on macOS) is kept as the user typed it.
+            cmd.env("PWD", &cwd);
             cmd.cwd(cwd);
         }
         cmd.env("TERM", "xterm-256color");
@@ -114,6 +117,10 @@ impl Transport for LocalPty {
 
     fn resize(&mut self, size: WindowSize) -> Result<(), TransportError> {
         self.master.resize(pty_size(size)).map_err(err)
+    }
+
+    fn kill(&mut self) {
+        let _ = self.child.kill();
     }
 
     fn try_wait(&mut self) -> Option<i32> {

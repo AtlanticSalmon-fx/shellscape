@@ -21,6 +21,8 @@ pub enum Mark {
     ClearHistory,
     /// The screen was just erased (`CSI 2 J`, reported after it applied).
     ClearScreen,
+    /// Working directory reported by the shell (OSC 7 `file://host/path`).
+    Cwd(String),
 }
 
 #[derive(Default)]
@@ -127,6 +129,12 @@ impl Scanner {
 
 fn parse(body: &[u8]) -> Option<Mark> {
     let body = std::str::from_utf8(body).ok()?;
+    if let Some(url) = body.strip_prefix("7;") {
+        // file://host/path: drop the scheme and host, keep the path.
+        let path = url.strip_prefix("file://")?;
+        let path = &path[path.find('/')?..];
+        return Some(Mark::Cwd(percent_decode(path)));
+    }
     let rest = body.strip_prefix("133;")?;
     let mut parts = rest.split(';');
     match parts.next()? {
@@ -166,6 +174,13 @@ fn percent_decode(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reads_working_directory() {
+        let mut s = Scanner::default();
+        let m = s.scan(b"\x1b]7;file://mac.local/Users/x/my%20dir\x07");
+        assert_eq!(m, vec![(38, Mark::Cwd("/Users/x/my dir".into()))]);
+    }
+
     #[test]
     fn spots_scrollback_wipes_before_they_apply() {
         let mut s = Scanner::default();

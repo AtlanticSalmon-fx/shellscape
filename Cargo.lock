@@ -2139,6 +2139,7 @@ dependencies = [
  "glyphon",
  "log",
  "shellscape-core",
+ "unicode-width",
  "wgpu",
 ]
 

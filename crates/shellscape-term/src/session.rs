@@ -107,6 +107,7 @@ struct State {
     scrollback: usize,
     /// Saw `CSI 3 J`; a following `CSI 2 J` is part of the same `clear`.
     clearing: bool,
+    cwd: Option<String>,
 }
 
 /// Headroom above the configured scrollback. Every parser step is at most
@@ -268,6 +269,10 @@ impl State {
                 self.clearing = true;
                 None
             }
+            Mark::Cwd(path) => {
+                self.cwd = Some(path);
+                None
+            }
             Mark::ClearScreen => {
                 // macOS `clear` sends 3J *then* 2J, and erasing the screen
                 // pushes it into the scrollback. Drop that too, so nothing
@@ -343,6 +348,7 @@ impl TermSession {
             evicted: 0,
             scrollback: config.scrollback,
             clearing: false,
+            cwd: None,
         }));
         let alive = Arc::new(AtomicBool::new(true));
         let transport = Arc::new(Mutex::new(transport));
@@ -745,6 +751,14 @@ impl Session for TermSession {
 
     fn is_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
+    }
+
+    fn cwd(&self) -> Option<String> {
+        self.state.lock().unwrap().cwd.clone()
+    }
+
+    fn close(&self) {
+        self.transport.lock().unwrap().kill();
     }
 }
 

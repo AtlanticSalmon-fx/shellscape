@@ -12,3 +12,4 @@ wgpu.workspace = true
 glyphon.workspace = true
 log.workspace = true
 anyhow.workspace = true
+unicode-width.workspace = true

@@ -59,6 +59,14 @@ app 收到 Wakeup ──► Session::snapshot() ──► render 绘制
 - 引擎在自己的读线程里解析输出，界面线程只在重绘时取一份 `ScreenSnapshot`（已解析好颜色的纯数据）。
 - `EventSink` 由前端实现。桌面版把它桥接到 winit 的 `EventLoopProxy`；测试里直接是一个 channel。
 
+## 标签页和分屏
+
+`shellscape_core::Workspace` 是纯数据：标签页列表，每个标签页是一棵分屏二叉树，叶子是会话 id。它负责分屏、关闭（兄弟节点顶替父节点）、按方向移动焦点，以及给出各窗格的矩形，不依赖任何窗口或 GPU，可单独测试。前端按矩形把每个会话画进窗口，并把网格尺寸同步给对应会话；渲染器按会话 id 分别缓存已排版的行。
+
+### 脚本化界面测试
+
+设置环境变量 `SHELLSCAPE_SCRIPT` 启动时，程序会按顺序执行其中的步骤（每步间隔 0.7 秒），效果等同于按下快捷键，不需要系统的辅助功能权限。例如 `split-right; type:cd /tmp\n; split-down; new-tab; tab:1; resize:1000x700; dump; quit`。`dump` 会在日志里输出标签页、窗格矩形、网格尺寸和目录，配合截图即可检查界面。可用步骤见 `crates/shellscape-app/src/script.rs`。
+
 ## 命令对象（Command Block）
 
 shell 集成脚本（bash/zsh/fish/pwsh 均有现成实现）会输出 OSC 133 标记：

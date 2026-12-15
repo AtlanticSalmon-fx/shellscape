@@ -1,8 +1,8 @@
 //! shellscape desktop frontend.
 //!
 //! This crate is deliberately thin glue: window + input + renderer on one
-//! side, `shellscape_core::Session` on the other. All terminal logic lives in
-//! the engine crates.
+//! side, `shellscape_core::Session`s arranged by a `Workspace` (tabs and
+//! split panes) on the other. All terminal logic lives in the engine crates.
 
 mod blocks;
 mod clipboard;
@@ -10,51 +10,91 @@ mod ime;
 mod input;
 mod mouse;
 mod overlay;
+mod script;
+mod shortcuts;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Result;
 use shellscape_config::Config;
 use shellscape_core::{
-    BlockId, CellSide, CoreEvent, GridPoint, RowSource, ScreenSnapshot, SelectionKind, Session,
-    SessionId, WindowSize,
+    BlockId, BlockState, CellSide, Closed, CoreEvent, GridPoint, Rect, RowSource, ScreenSnapshot,
+    SelectionKind, Session, SessionId, WindowSize, Workspace,
 };
 use shellscape_plugin::{NullHost, PluginHost};
 use shellscape_pty::{LocalPty, PtyOptions};
-use shellscape_render::{FontOptions, Renderer};
+use shellscape_render::{FontOptions, PaneView, Renderer, TabBar};
 use shellscape_term::{SessionConfig, TermSession};
+use shortcuts::Action;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::keyboard::{ModifiersState, PhysicalKey};
 use winit::window::{ImePurpose, Window, WindowId};
 
 const APP_NAME: &str = "shellscape";
 
-struct Frontend {
-    window: Arc<Window>,
-    renderer: Renderer,
+/// Events delivered to the winit loop from other threads.
+#[derive(Debug)]
+enum UserEvent {
+    Core(CoreEvent),
+    /// A step of a scripted test run (see [`script`]).
+    Script(script::Step),
+}
+
+/// Everything needed to start another shell (new tab or split).
+struct Spawner {
+    program: Option<String>,
+    args: Vec<String>,
+    scrollback: usize,
+    proxy: EventLoopProxy<UserEvent>,
+    next_id: u64,
+}
+
+impl Spawner {
+    fn spawn(&mut self, size: WindowSize, cwd: Option<String>) -> Result<(SessionId, TermSession)> {
+        let id = SessionId(self.next_id);
+        self.next_id += 1;
+        let pty = LocalPty::spawn(
+            PtyOptions {
+                program: self.program.clone(),
+                args: self.args.clone(),
+                cwd: cwd.map(Into::into),
+                env: vec![("TERM_PROGRAM".into(), APP_NAME.into())],
+                shell_integration: true,
+            },
+            size,
+        )?;
+        let proxy = self.proxy.clone();
+        let session = TermSession::spawn(
+            id,
+            Box::new(pty),
+            SessionConfig {
+                scrollback: self.scrollback,
+                size,
+            },
+            Arc::new(move |e: CoreEvent| {
+                let _ = proxy.send_event(UserEvent::Core(e));
+            }),
+        )?;
+        log::info!("shell {id:?} started");
+        Ok((id, session))
+    }
+}
+
+/// One terminal in the window.
+struct Pane {
     session: TermSession,
     grid: (u16, u16),
-    /// In-progress IME composition and caret byte offset within it.
-    preedit: String,
-    preedit_caret: Option<usize>,
+    /// Where it was last laid out (physical pixels, padding included).
+    rect: Rect,
     /// The last snapshot drawn: maps pointer rows to lines (folds included).
     view: ScreenSnapshot,
 }
 
-impl Frontend {
-    fn pointer_cell(&self, (x, y): (f64, f64)) -> (GridPoint, CellSide) {
-        let (col, row, right) = self.renderer.cell_at(x as f32, y as f32);
-        let side = if right {
-            CellSide::Right
-        } else {
-            CellSide::Left
-        };
-        (GridPoint { col, row }, side)
-    }
-
+impl Pane {
     /// Pointer cell as the program sees it (live screen coordinates), or
     /// `None` when that row isn't on the live screen.
     fn report_at(&self, at: GridPoint) -> Option<GridPoint> {
@@ -70,10 +110,9 @@ impl Frontend {
 
     fn toggle_fold(&self, id: BlockId, folded: bool) {
         self.session.set_folded(id, folded);
-        self.window.request_redraw();
     }
 
-    fn paste(&mut self, clipboard: &mut clipboard::Clipboard) {
+    fn paste(&self, clipboard: &mut clipboard::Clipboard) {
         let Some(text) = clipboard.get_text() else {
             return;
         };
@@ -85,28 +124,301 @@ impl Frontend {
         let _ = self.session.write(&bytes);
     }
 
-    /// Recompute the grid from the surface + cell size and tell the session
-    /// if it changed. Called on resize and on DPI changes.
-    fn sync_grid(&mut self) {
-        let grid = self.renderer.grid_size();
-        if grid == self.grid {
-            return;
+    /// Tab label: the running command, else the directory, else the title.
+    fn label(&self) -> String {
+        let running = self
+            .session
+            .blocks()
+            .last()
+            .filter(|b| b.state == BlockState::Running)
+            .and_then(|b| b.command.clone());
+        let home = dirs_home();
+        tab_label(
+            running.as_deref(),
+            self.session.cwd().as_deref(),
+            home.as_deref(),
+            &self.session.title(),
+        )
+    }
+}
+
+fn dirs_home() -> Option<String> {
+    std::env::var("HOME").ok()
+}
+
+/// "vim" while `vim notes.md` runs; "~" or "src" at a prompt.
+fn tab_label(running: Option<&str>, cwd: Option<&str>, home: Option<&str>, title: &str) -> String {
+    if let Some(cmd) = running
+        && let Some(prog) = cmd.split_whitespace().next()
+    {
+        return prog.rsplit('/').next().unwrap_or(prog).to_owned();
+    }
+    if let Some(dir) = cwd {
+        if home.is_some_and(|h| h.trim_end_matches('/') == dir.trim_end_matches('/')) {
+            return "~".into();
         }
-        self.grid = grid;
+        if let Some(name) = dir.rsplit('/').find(|s| !s.is_empty()) {
+            return name.to_owned();
+        }
+        return "/".into();
+    }
+    if title.is_empty() {
+        "shell".into()
+    } else {
+        title.to_owned()
+    }
+}
+
+struct Frontend {
+    window: Arc<Window>,
+    renderer: Renderer,
+    spawner: Spawner,
+    panes: HashMap<SessionId, Pane>,
+    workspace: Workspace,
+    /// In-progress IME composition and caret byte offset within it.
+    preedit: String,
+    preedit_caret: Option<usize>,
+}
+
+impl Frontend {
+    fn focused(&self) -> &Pane {
+        &self.panes[&self.workspace.focused()]
+    }
+
+    /// Below the tab bar (shown once there are two tabs or more).
+    fn content_area(&self) -> Rect {
+        let (w, h) = self.renderer.surface_size();
+        let top = if self.workspace.tabs().len() > 1 {
+            self.renderer.tab_bar_height()
+        } else {
+            0.0
+        };
+        Rect::new(0.0, top, w, (h - top).max(1.0))
+    }
+
+    fn layout(&self) -> Vec<(SessionId, Rect)> {
+        self.workspace
+            .layout(self.content_area(), self.renderer.divider())
+    }
+
+    /// Fit every pane (background tabs too) to its rectangle and resize
+    /// its terminal.
+    fn relayout(&mut self) {
         let (cw, ch) = self.renderer.cell_size();
-        log::info!("grid {}x{} (cell {cw}x{ch}px)", grid.0, grid.1);
-        let _ = self.session.resize(WindowSize {
-            cols: grid.0,
-            rows: grid.1,
+        let (area, gap) = (self.content_area(), self.renderer.divider());
+        let all: Vec<_> = (0..self.workspace.tabs().len())
+            .flat_map(|i| self.workspace.layout_tab(i, area, gap))
+            .collect();
+        for (id, rect) in all {
+            let grid = self.renderer.grid_size(rect);
+            let Some(pane) = self.panes.get_mut(&id) else {
+                continue;
+            };
+            pane.rect = rect;
+            if grid != pane.grid {
+                pane.grid = grid;
+                let _ = pane.session.resize(WindowSize {
+                    cols: grid.0,
+                    rows: grid.1,
+                    cell_width: cw as u16,
+                    cell_height: ch as u16,
+                });
+            }
+        }
+        self.update_title();
+        self.window.request_redraw();
+    }
+
+    fn update_title(&self) {
+        let title = self.focused().session.title();
+        self.window
+            .set_title(if title.is_empty() { APP_NAME } else { &title });
+    }
+
+    /// Start a shell in the focused pane's directory, sized like it.
+    fn spawn(&mut self) -> Option<SessionId> {
+        let (cw, ch) = self.renderer.cell_size();
+        let focused = self.focused();
+        let size = WindowSize {
+            cols: focused.grid.0,
+            rows: focused.grid.1,
             cell_width: cw as u16,
             cell_height: ch as u16,
+        };
+        let cwd = focused.session.cwd();
+        match self.spawner.spawn(size, cwd) {
+            Ok((id, session)) => {
+                self.panes.insert(
+                    id,
+                    Pane {
+                        session,
+                        grid: (size.cols, size.rows),
+                        rect: Rect::default(),
+                        view: ScreenSnapshot::default(),
+                    },
+                );
+                Some(id)
+            }
+            Err(e) => {
+                log::error!("failed to start a shell: {e:#}");
+                None
+            }
+        }
+    }
+
+    /// Drop a pane. Returns `true` when it was the last one.
+    fn remove(&mut self, id: SessionId) -> bool {
+        if let Some(pane) = self.panes.remove(&id) {
+            pane.session.close();
+        }
+        match self.workspace.close(id) {
+            Closed::Everything => true,
+            Closed::NotFound => false,
+            Closed::Pane | Closed::Tab => {
+                self.preedit.clear();
+                self.relayout();
+                false
+            }
+        }
+    }
+
+    /// The pane under a pixel, if any.
+    fn pane_at(&self, (x, y): (f64, f64)) -> Option<SessionId> {
+        self.workspace.pane_at(
+            self.content_area(),
+            self.renderer.divider(),
+            x as f32,
+            y as f32,
+        )
+    }
+
+    /// The tab under a pixel, when the tab bar is shown.
+    fn tab_at(&self, (x, y): (f64, f64)) -> Option<usize> {
+        let n = self.workspace.tabs().len();
+        if n < 2 {
+            return None;
+        }
+        self.renderer
+            .tab_rects(n)
+            .iter()
+            .position(|r| r.contains(x as f32, y as f32))
+    }
+
+    fn pointer_cell(&self, pane: &Pane, (x, y): (f64, f64)) -> (GridPoint, CellSide) {
+        let (col, row, right) = self.renderer.cell_at(pane.rect, x as f32, y as f32);
+        let side = if right {
+            CellSide::Right
+        } else {
+            CellSide::Left
+        };
+        (GridPoint { col, row }, side)
+    }
+
+    /// Log the layout for scripted tests: tabs, panes, sizes, directories.
+    fn dump(&self) {
+        let tabs = self.workspace.tabs().len();
+        log::info!(
+            "dump: tabs={tabs} active={} focused={:?} window={:?}",
+            self.workspace.active_index() + 1,
+            self.workspace.focused().0,
+            self.renderer.surface_size(),
+        );
+        for (i, tab) in self.workspace.tabs().iter().enumerate() {
+            for id in tab.sessions() {
+                let Some(p) = self.panes.get(&id) else {
+                    continue;
+                };
+                log::info!(
+                    "dump:   tab {} pane {} rect=({},{} {}x{}) grid={}x{} cwd={:?} label={:?}",
+                    i + 1,
+                    id.0,
+                    p.rect.x,
+                    p.rect.y,
+                    p.rect.w,
+                    p.rect.h,
+                    p.grid.0,
+                    p.grid.1,
+                    p.session.cwd(),
+                    p.label(),
+                );
+            }
+        }
+    }
+
+    fn redraw(&mut self) {
+        let focus = self.workspace.focused();
+        let mut frames = Vec::new();
+        for (id, rect) in self.layout() {
+            let Some(pane) = self.panes.get(&id) else {
+                continue;
+            };
+            let mut snap = pane.session.snapshot();
+            // Full-screen programs own the whole screen: no blocks there.
+            let decorations = if snap.alt_screen {
+                Vec::new()
+            } else {
+                blocks::label_folds(&mut snap);
+                blocks::decorations(
+                    &pane.session.blocks(),
+                    |l| snap.row_of_line(l),
+                    snap.cursor_line,
+                )
+            };
+            if id == focus {
+                ime::overlay(&mut snap, &self.preedit, self.preedit_caret);
+            }
+            frames.push((id, rect, snap, decorations));
+        }
+        let titles: Vec<String> = self
+            .workspace
+            .tabs()
+            .iter()
+            .map(|t| {
+                self.panes
+                    .get(&t.focused())
+                    .map_or_else(String::new, Pane::label)
+            })
+            .collect();
+        let tab_bar = (titles.len() > 1).then(|| TabBar {
+            titles: &titles,
+            active: self.workspace.active_index(),
         });
+        let views: Vec<PaneView> = frames
+            .iter()
+            .map(|(id, rect, snap, decorations)| PaneView {
+                id: id.0,
+                snap,
+                decorations,
+                rect: *rect,
+                focused: *id == focus,
+            })
+            .collect();
+        if let Err(e) = self.renderer.render(&views, tab_bar.as_ref()) {
+            log::error!("render: {e:#}");
+        }
+        for (id, _, snap, _) in frames {
+            if id == focus {
+                // Keep the IME candidate window next to the cursor.
+                let rect = self.panes[&id].rect;
+                let (x, y) = self
+                    .renderer
+                    .cell_origin(rect, snap.cursor.col, snap.cursor.row);
+                let (cw, ch) = self.renderer.cell_size();
+                self.window.set_ime_cursor_area(
+                    PhysicalPosition::new(x as f64, y as f64),
+                    PhysicalSize::new(cw as f64, ch as f64),
+                );
+            }
+            if let Some(pane) = self.panes.get_mut(&id) {
+                pane.view = snap;
+            }
+        }
     }
 }
 
 struct App {
     config: Config,
-    proxy: EventLoopProxy<CoreEvent>,
+    proxy: EventLoopProxy<UserEvent>,
     plugins: Box<dyn PluginHost>,
     ui: Option<Frontend>,
     mods: ModifiersState,
@@ -150,7 +462,8 @@ impl App {
             font,
             self.config.window.padding,
         ))?;
-        let (cols, rows) = renderer.grid_size();
+        let (w, h) = renderer.surface_size();
+        let (cols, rows) = renderer.grid_size(Rect::new(0.0, 0.0, w, h));
         let (cw, ch) = renderer.cell_size();
         let wsize = WindowSize {
             cols,
@@ -164,68 +477,194 @@ impl App {
             size.height
         );
 
-        let pty = LocalPty::spawn(
-            PtyOptions {
-                program: self.config.shell.program.clone(),
-                args: self.config.shell.args.clone(),
-                env: vec![("TERM_PROGRAM".into(), APP_NAME.into())],
-                shell_integration: true,
-                ..Default::default()
+        let mut spawner = Spawner {
+            program: self.config.shell.program.clone(),
+            args: self.config.shell.args.clone(),
+            scrollback: self.config.scrollback,
+            proxy: self.proxy.clone(),
+            next_id: 0,
+        };
+        let (id, session) = spawner.spawn(wsize, None)?;
+        let mut panes = HashMap::new();
+        panes.insert(
+            id,
+            Pane {
+                session,
+                grid: (cols, rows),
+                rect: Rect::new(0.0, 0.0, w, h),
+                view: ScreenSnapshot::default(),
             },
-            wsize,
-        )?;
-        let proxy = self.proxy.clone();
-        let session = TermSession::spawn(
-            SessionId(0),
-            Box::new(pty),
-            SessionConfig {
-                scrollback: self.config.scrollback,
-                size: wsize,
-            },
-            Arc::new(move |e: CoreEvent| {
-                let _ = proxy.send_event(e);
-            }),
-        )?;
-        log::info!("shell started");
+        );
         self.ui = Some(Frontend {
             window,
             renderer,
-            session,
-            grid: (cols, rows),
+            spawner,
+            panes,
+            workspace: Workspace::new(id),
             preedit: String::new(),
             preedit_caret: None,
-            view: ScreenSnapshot::default(),
         });
         Ok(())
     }
+
+    /// Run a shortcut. Returns `false` if the app should quit.
+    fn run(&mut self, action: Action) -> bool {
+        let Some(ui) = &mut self.ui else { return true };
+        let pane = ui.focused();
+        match action {
+            Action::Paste => pane.paste(&mut self.clipboard),
+            Action::Copy => {
+                if let Some(text) = pane.session.selection_text() {
+                    self.clipboard.set_text(&text);
+                }
+            }
+            Action::CopyLastOutput => {
+                if let Some(text) = blocks::last_finished(&pane.session.blocks())
+                    .and_then(|id| pane.session.block_output(id))
+                {
+                    self.clipboard.set_text(&text);
+                }
+            }
+            Action::Quit => return false,
+            Action::JumpPrompt(up) => {
+                let top = pane.view.top_line();
+                if let Some(line) = blocks::jump_target(&pane.session.blocks(), top, up) {
+                    pane.session.scroll_to_line(line);
+                }
+            }
+            Action::ToggleFoldLast => {
+                if let Some(b) = blocks::last_foldable(&pane.session.blocks()) {
+                    pane.toggle_fold(b.id, !b.folded);
+                }
+            }
+            Action::ToggleFoldAll => {
+                let fold = blocks::fold_all_target(&pane.session.blocks());
+                pane.session.set_all_folded(fold);
+            }
+            Action::NewTab => {
+                if let Some(id) = ui.spawn() {
+                    ui.workspace.add_tab(id);
+                    ui.relayout();
+                }
+            }
+            Action::Split(dir) => {
+                if let Some(id) = ui.spawn() {
+                    ui.workspace.split(id, dir);
+                    ui.relayout();
+                }
+            }
+            Action::ClosePane => {
+                let id = ui.workspace.focused();
+                if ui.remove(id) {
+                    return false;
+                }
+            }
+            Action::FocusPane(dir) => {
+                let (area, gap) = (ui.content_area(), ui.renderer.divider());
+                if ui.workspace.focus_dir(area, gap, dir) {
+                    ui.preedit.clear();
+                    ui.update_title();
+                }
+            }
+            Action::CycleTab(delta) => {
+                ui.workspace.cycle_tab(delta);
+                ui.preedit.clear();
+                ui.relayout();
+            }
+            Action::SelectTab(i) => {
+                ui.workspace.select_tab(i);
+                ui.preedit.clear();
+                ui.relayout();
+            }
+        }
+        ui.window.request_redraw();
+        true
+    }
 }
 
-impl ApplicationHandler<CoreEvent> for App {
+impl App {
+    /// Play `SHELLSCAPE_SCRIPT`, if set, from a timer thread.
+    fn start_script(&self) {
+        let Ok(text) = std::env::var("SHELLSCAPE_SCRIPT") else {
+            return;
+        };
+        let steps = match script::parse(&text) {
+            Ok(s) => s,
+            Err(e) => {
+                log::error!("{e}");
+                return;
+            }
+        };
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(script::STEP_DELAY * 2);
+            for step in steps {
+                if let script::Step::Wait(d) = step {
+                    std::thread::sleep(d);
+                    continue;
+                }
+                log::info!("script: {step:?}");
+                if proxy.send_event(UserEvent::Script(step)).is_err() {
+                    return;
+                }
+                std::thread::sleep(script::STEP_DELAY);
+            }
+        });
+    }
+
+    fn script_step(&mut self, el: &ActiveEventLoop, step: script::Step) {
+        let Some(ui) = &mut self.ui else { return };
+        match step {
+            script::Step::Action(a) => {
+                if !self.run(a) {
+                    el.exit();
+                }
+            }
+            script::Step::Type(text) => {
+                let _ = ui.focused().session.write(text.as_bytes());
+            }
+            script::Step::Resize(w, h) => {
+                let _ = ui.window.request_inner_size(LogicalSize::new(w, h));
+            }
+            script::Step::Dump => ui.dump(),
+            script::Step::Wait(_) => {}
+        }
+    }
+}
+
+impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.ui.is_none()
-            && let Err(e) = self.start(el)
-        {
-            log::error!("failed to start: {e:#}");
-            el.exit();
+        if self.ui.is_none() {
+            match self.start(el) {
+                Ok(()) => self.start_script(),
+                Err(e) => {
+                    log::error!("failed to start: {e:#}");
+                    el.exit();
+                }
+            }
         }
     }
 
-    fn user_event(&mut self, el: &ActiveEventLoop, event: CoreEvent) {
+    fn user_event(&mut self, el: &ActiveEventLoop, event: UserEvent) {
+        let event = match event {
+            UserEvent::Core(e) => e,
+            UserEvent::Script(step) => return self.script_step(el, step),
+        };
         for action in self.plugins.dispatch(&event) {
             log::debug!("plugin action: {action:?}");
         }
         let Some(ui) = &mut self.ui else { return };
         match event {
             CoreEvent::Wakeup(_) => ui.window.request_redraw(),
-            CoreEvent::TitleChanged(_, t) => {
-                ui.window
-                    .set_title(if t.is_empty() { APP_NAME } else { &t })
+            CoreEvent::TitleChanged(..) => {
+                ui.update_title();
+                ui.window.request_redraw();
             }
             CoreEvent::BlockFinished(_, id, code) => {
                 log::info!("command block {id:?} finished with {code:?}")
             }
             CoreEvent::ClipboardStore(_, text) => self.clipboard.set_text(&text),
-            CoreEvent::Exited(..) => el.exit(),
+            CoreEvent::Exited(id, _) if ui.remove(id) => el.exit(),
             _ => {}
         }
     }
@@ -236,14 +675,12 @@ impl ApplicationHandler<CoreEvent> for App {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(size) => {
                 ui.renderer.resize(size.width, size.height);
-                ui.sync_grid();
-                ui.window.request_redraw();
+                ui.relayout();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 log::info!("scale factor changed to {scale_factor}");
                 ui.renderer.set_scale(scale_factor as f32);
-                ui.sync_grid();
-                ui.window.request_redraw();
+                ui.relayout();
             }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::Ime(ime) => {
@@ -255,8 +692,9 @@ impl ApplicationHandler<CoreEvent> for App {
                     Ime::Commit(text) => {
                         ui.preedit.clear();
                         ui.preedit_caret = None;
-                        ui.session.scroll(i32::MIN / 2);
-                        let _ = ui.session.write(text.as_bytes());
+                        let session = &ui.focused().session;
+                        session.scroll(i32::MIN / 2);
+                        let _ = session.write(text.as_bytes());
                     }
                     Ime::Disabled => {
                         ui.preedit.clear();
@@ -275,8 +713,27 @@ impl ApplicationHandler<CoreEvent> for App {
                 };
                 let pressed = state == ElementState::Pressed;
                 self.held = pressed.then_some(button);
-                let (at, side) = ui.pointer_cell(self.mouse_pos);
-                let mode = ui.session.mouse_mode();
+
+                if pressed {
+                    if let Some(tab) = ui.tab_at(self.mouse_pos) {
+                        ui.workspace.select_tab(tab);
+                        ui.preedit.clear();
+                        ui.relayout();
+                        return;
+                    }
+                    // Clicking a pane focuses it.
+                    if let Some(id) = ui.pane_at(self.mouse_pos)
+                        && id != ui.workspace.focused()
+                    {
+                        ui.workspace.focus(id);
+                        ui.preedit.clear();
+                        ui.update_title();
+                        ui.window.request_redraw();
+                    }
+                }
+                let pane = ui.focused();
+                let (at, side) = ui.pointer_cell(pane, self.mouse_pos);
+                let mode = pane.session.mouse_mode();
 
                 // Programs that track the mouse (vim, htop, tmux) get the
                 // events; holding Shift keeps local selection available.
@@ -290,41 +747,42 @@ impl ApplicationHandler<CoreEvent> for App {
                     } else {
                         mouse::Action::Release
                     };
-                    if let Some(at) = ui.report_at(at)
+                    if let Some(at) = pane.report_at(at)
                         && let Some(bytes) = mouse::encode(mode, button, action, at, self.mods)
                     {
-                        let _ = ui.session.write(&bytes);
+                        let _ = pane.session.write(&bytes);
                     }
                     return;
                 }
-                let source = ui.view.sources.get(at.row as usize).copied();
+                let source = pane.view.sources.get(at.row as usize).copied();
                 match (button, pressed) {
                     (mouse::Button::Left, true)
                         if let Some(RowSource::Fold { start, end }) = source =>
                     {
                         // Click a fold summary to unfold it.
-                        if let Some(id) = blocks::folded_block(&ui.session.blocks(), start, end) {
-                            ui.toggle_fold(id, false);
+                        if let Some(id) = blocks::folded_block(&pane.session.blocks(), start, end) {
+                            pane.toggle_fold(id, false);
+                            ui.window.request_redraw();
                         }
                     }
                     (mouse::Button::Left, true)
-                        if !ui.view.alt_screen
-                            && ui.renderer.in_gutter(self.mouse_pos.0 as f32) =>
+                        if !pane.view.alt_screen
+                            && ui.renderer.in_gutter(pane.rect, self.mouse_pos.0 as f32) =>
                     {
                         // Gutter: on the prompt row it folds/unfolds the
                         // block, below it selects the output.
-                        let Some(line) = ui.view.line_at_row(at.row) else {
+                        let Some(line) = pane.view.line_at_row(at.row) else {
                             return;
                         };
-                        let blocks = ui.session.blocks();
+                        let blocks = pane.session.blocks();
                         if let Some(b) = blocks::header_at(&blocks, line) {
-                            ui.toggle_fold(b.id, !b.folded);
+                            pane.toggle_fold(b.id, !b.folded);
                         } else if let Some(id) =
-                            blocks::block_at(&blocks, line, ui.view.cursor_line)
+                            blocks::block_at(&blocks, line, pane.view.cursor_line)
                         {
-                            ui.session.select_block_output(id);
-                            ui.window.request_redraw();
+                            pane.session.select_block_output(id);
                         }
+                        ui.window.request_redraw();
                     }
                     (mouse::Button::Left, true) => {
                         let kind = match self.clicks.click(at) {
@@ -333,36 +791,42 @@ impl ApplicationHandler<CoreEvent> for App {
                             _ if self.mods.alt_key() => SelectionKind::Block,
                             _ => SelectionKind::Simple,
                         };
-                        ui.session.start_selection(at, side, kind);
+                        pane.session.start_selection(at, side, kind);
                         self.selecting = true;
                         ui.window.request_redraw();
                     }
                     (mouse::Button::Left, false) => self.selecting = false,
                     (mouse::Button::Right | mouse::Button::Middle, true) => {
-                        ui.paste(&mut self.clipboard)
+                        pane.paste(&mut self.clipboard)
                     }
                     _ => {}
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse_pos = (position.x, position.y);
-                let (at, side) = ui.pointer_cell(self.mouse_pos);
+                // Drags stay in the focused pane, even past its edge.
+                let pane = ui.focused();
+                let (at, side) = ui.pointer_cell(pane, self.mouse_pos);
                 if self.selecting {
-                    ui.session.update_selection(at, side);
+                    pane.session.update_selection(at, side);
                     ui.window.request_redraw();
                     return;
                 }
-                let mode = ui.session.mouse_mode();
+                let mode = pane.session.mouse_mode();
                 if mouse::route(mode, self.mods, false) == mouse::Route::Report
                     && self.last_motion != Some(at)
+                    && (self.held.is_some()
+                        || pane
+                            .rect
+                            .contains(self.mouse_pos.0 as f32, self.mouse_pos.1 as f32))
                 {
                     self.last_motion = Some(at);
                     let button = self.held.unwrap_or(mouse::Button::None);
-                    if let Some(at) = ui.report_at(at)
+                    if let Some(at) = pane.report_at(at)
                         && let Some(bytes) =
                             mouse::encode(mode, button, mouse::Action::Motion, at, self.mods)
                     {
-                        let _ = ui.session.write(&bytes);
+                        let _ = pane.session.write(&bytes);
                     }
                 }
             }
@@ -370,60 +834,20 @@ impl ApplicationHandler<CoreEvent> for App {
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && ui.preedit.is_empty() =>
             {
-                // App shortcuts: Cmd+V on macOS, Ctrl+Shift+V elsewhere.
-                let shortcut = if cfg!(target_os = "macos") {
-                    self.mods.super_key()
-                } else {
-                    self.mods.control_key() && self.mods.shift_key()
-                };
-                if shortcut {
-                    if let Key::Named(k @ (NamedKey::ArrowUp | NamedKey::ArrowDown)) =
-                        &event.logical_key
-                    {
-                        // Jump between command prompts.
-                        let top = ui.view.top_line();
-                        let up = *k == NamedKey::ArrowUp;
-                        if let Some(line) = blocks::jump_target(&ui.session.blocks(), top, up) {
-                            ui.session.scroll_to_line(line);
-                            ui.window.request_redraw();
-                        }
-                    }
-                    // Physical keys: Option changes the character on macOS.
-                    match event.physical_key {
-                        PhysicalKey::Code(KeyCode::KeyV) => ui.paste(&mut self.clipboard),
-                        PhysicalKey::Code(KeyCode::KeyC) if self.mods.alt_key() => {
-                            // Copy the last command's output.
-                            if let Some(text) = blocks::last_finished(&ui.session.blocks())
-                                .and_then(|id| ui.session.block_output(id))
-                            {
-                                self.clipboard.set_text(&text);
-                            }
-                        }
-                        PhysicalKey::Code(KeyCode::KeyC) => {
-                            if let Some(text) = ui.session.selection_text() {
-                                self.clipboard.set_text(&text);
-                            }
-                        }
-                        PhysicalKey::Code(KeyCode::KeyF) if self.mods.alt_key() => {
-                            let blocks = ui.session.blocks();
-                            if self.mods.shift_key() && cfg!(target_os = "macos") {
-                                // Fold everything (or unfold, if all folded).
-                                ui.session.set_all_folded(blocks::fold_all_target(&blocks));
-                                ui.window.request_redraw();
-                            } else if let Some(b) = blocks::last_foldable(&blocks) {
-                                ui.toggle_fold(b.id, !b.folded);
-                            }
-                        }
-                        PhysicalKey::Code(KeyCode::KeyQ) if cfg!(target_os = "macos") => el.exit(),
-                        _ => {}
+                if let PhysicalKey::Code(code) = event.physical_key
+                    && let Some(action) =
+                        shortcuts::action(code, self.mods, cfg!(target_os = "macos"))
+                {
+                    if !self.run(action) {
+                        el.exit();
                     }
                     return;
                 }
-                if let Some(bytes) = input::encode(&event, self.mods, ui.session.app_cursor_mode())
-                {
-                    ui.session.scroll(i32::MIN / 2); // jump back to the bottom on input
-                    ui.session.clear_selection();
-                    let _ = ui.session.write(&bytes);
+                let session = &ui.focused().session;
+                if let Some(bytes) = input::encode(&event, self.mods, session.app_cursor_mode()) {
+                    session.scroll(i32::MIN / 2); // jump back to the bottom on input
+                    session.clear_selection();
+                    let _ = session.write(&bytes);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -437,8 +861,15 @@ impl ApplicationHandler<CoreEvent> for App {
                     return;
                 }
                 self.scroll_accum -= whole;
-                let mode = ui.session.mouse_mode();
-                let (at, _) = ui.pointer_cell(self.mouse_pos);
+                // The wheel scrolls the pane under the pointer.
+                let id = ui
+                    .pane_at(self.mouse_pos)
+                    .unwrap_or_else(|| ui.workspace.focused());
+                let Some(pane) = ui.panes.get(&id) else {
+                    return;
+                };
+                let mode = pane.session.mouse_mode();
+                let (at, _) = ui.pointer_cell(pane, self.mouse_pos);
                 let up = whole > 0.0;
                 let steps = (whole.abs() as usize).min(10);
                 if mouse::route(mode, self.mods, false) == mouse::Route::Report {
@@ -447,54 +878,29 @@ impl ApplicationHandler<CoreEvent> for App {
                     } else {
                         mouse::Button::WheelDown
                     };
-                    let Some(at) = ui.report_at(at) else { return };
+                    let Some(at) = pane.report_at(at) else { return };
                     for _ in 0..steps {
                         if let Some(bytes) =
                             mouse::encode(mode, button, mouse::Action::Press, at, self.mods)
                         {
-                            let _ = ui.session.write(&bytes);
+                            let _ = pane.session.write(&bytes);
                         }
                     }
                 } else if mode.alt_screen && mode.alternate_scroll {
                     // less, man, vim without mouse: wheel = arrow keys.
-                    let key: &[u8] = match (up, ui.session.app_cursor_mode()) {
+                    let key: &[u8] = match (up, pane.session.app_cursor_mode()) {
                         (true, true) => b"\x1bOA",
                         (true, false) => b"\x1b[A",
                         (false, true) => b"\x1bOB",
                         (false, false) => b"\x1b[B",
                     };
-                    let _ = ui.session.write(&key.repeat(steps));
+                    let _ = pane.session.write(&key.repeat(steps));
                 } else {
-                    ui.session.scroll(whole as i32);
+                    pane.session.scroll(whole as i32);
                     ui.window.request_redraw();
                 }
             }
-            WindowEvent::RedrawRequested => {
-                let mut snap = ui.session.snapshot();
-                // Full-screen programs own the whole screen: no blocks there.
-                let decorations = if snap.alt_screen {
-                    Vec::new()
-                } else {
-                    blocks::label_folds(&mut snap);
-                    blocks::decorations(
-                        &ui.session.blocks(),
-                        |l| snap.row_of_line(l),
-                        snap.cursor_line,
-                    )
-                };
-                ime::overlay(&mut snap, &ui.preedit, ui.preedit_caret);
-                if let Err(e) = ui.renderer.render(&snap, &decorations) {
-                    log::error!("render: {e:#}");
-                }
-                // Keep the IME candidate window next to the cursor.
-                let (x, y) = ui.renderer.cell_origin(snap.cursor.col, snap.cursor.row);
-                let (cw, ch) = ui.renderer.cell_size();
-                ui.window.set_ime_cursor_area(
-                    PhysicalPosition::new(x as f64, y as f64),
-                    PhysicalSize::new(cw as f64, ch as f64),
-                );
-                ui.view = snap;
-            }
+            WindowEvent::RedrawRequested => ui.redraw(),
             _ => {}
         }
     }
@@ -503,7 +909,7 @@ impl ApplicationHandler<CoreEvent> for App {
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let config = Config::load();
-    let event_loop = EventLoop::<CoreEvent>::with_user_event().build()?;
+    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let mut app = App {
         config,
         proxy: event_loop.create_proxy(),
@@ -520,4 +926,27 @@ fn main() -> Result<()> {
     };
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tab_label;
+
+    #[test]
+    fn tab_labels_are_short() {
+        let home = Some("/Users/x");
+        assert_eq!(
+            tab_label(Some("vim notes.md"), Some("/tmp"), home, "t"),
+            "vim"
+        );
+        assert_eq!(
+            tab_label(Some("/usr/bin/top -o cpu"), None, home, ""),
+            "top"
+        );
+        assert_eq!(tab_label(None, Some("/Users/x"), home, "t"), "~");
+        assert_eq!(tab_label(None, Some("/Users/x/src/"), home, "t"), "src");
+        assert_eq!(tab_label(None, Some("/"), home, "t"), "/");
+        assert_eq!(tab_label(None, None, home, "user@host: ~"), "user@host: ~");
+        assert_eq!(tab_label(None, None, home, ""), "shell");
+    }
 }

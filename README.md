@@ -37,6 +37,19 @@ size = 15
 program = "/bin/zsh"
 ```
 
+## 标签页和分屏
+
+| 操作 | macOS | 其他系统 |
+|---|---|---|
+| 新标签页 | Cmd+T | Ctrl+Shift+T |
+| 左右分屏 / 上下分屏 | Cmd+D / Cmd+Shift+D | Ctrl+Shift+D / Ctrl+Shift+Alt+D |
+| 关闭当前窗格（最后一个窗格会关闭标签页） | Cmd+W | Ctrl+Shift+W |
+| 切到相邻窗格 | Cmd+Option+方向键（或直接点击） | Ctrl+Shift+Alt+方向键 |
+| 上一个 / 下一个标签页 | Cmd+Shift+[ / ] | Ctrl+Shift+[ / ] |
+| 第 N 个标签页 | Cmd+1…9（或点击标签） | Ctrl+Shift+1…9 |
+
+新标签页和新窗格会沿用当前窗格的目录（shell 集成通过 OSC 7 上报目录）。有两个以上标签页时，顶部会出现标签栏；没有焦点的窗格，光标显示为空心框。
+
 ## 命令块
 
 Shellscape 会自动给 zsh 和 fish 注入 shell 集成，不需要改任何配置文件。每条命令都会变成一个"块"，左边缘的竖条显示它的状态：蓝色表示运行中，绿色表示成功，红色表示失败。

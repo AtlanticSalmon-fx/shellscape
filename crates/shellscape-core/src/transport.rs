@@ -57,4 +57,7 @@ pub trait Transport: Send {
     fn try_wait(&mut self) -> Option<i32> {
         None
     }
+
+    /// End the program (closing a tab or pane). The reader then sees EOF.
+    fn kill(&mut self) {}
 }

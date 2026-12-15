@@ -18,7 +18,10 @@ use glyphon::{
     Attrs, Buffer, Cache, Color as GColor, Family, FontSystem, Metrics, Resolution, Shaping, Style,
     SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, Wrap,
 };
-use shellscape_core::{Rgb, ScreenSnapshot};
+use std::collections::HashMap;
+
+use shellscape_core::{Rect as Area, Rgb, ScreenSnapshot};
+use unicode_width::UnicodeWidthChar;
 
 use rects::{Rect, RectPipeline};
 
@@ -34,6 +37,27 @@ pub struct Decoration {
     /// Thin line above `row_start`, separating it from what came before.
     pub separator: bool,
 }
+
+/// One pane to draw: a snapshot inside a rectangle of the window.
+pub struct PaneView<'a> {
+    /// Stable id (the session id); keys the per-pane text cache.
+    pub id: u64,
+    pub snap: &'a ScreenSnapshot,
+    pub decorations: &'a [Decoration],
+    /// Physical pixels, including the padding around the grid.
+    pub rect: Area,
+    /// Has keyboard focus (solid cursor; others get an outline).
+    pub focused: bool,
+}
+
+/// The strip of tabs along the top of the window.
+pub struct TabBar<'a> {
+    pub titles: &'a [String],
+    pub active: usize,
+}
+
+/// Accent for the active tab.
+const ACCENT: Rgb = Rgb::new(0x7a, 0xa6, 0xda);
 
 #[derive(Debug, Clone)]
 pub struct FontOptions {
@@ -85,7 +109,10 @@ pub struct Renderer {
     viewport: Viewport,
     atlas: TextAtlas,
     text: TextRenderer,
-    rows: Vec<RowCache>,
+    /// Shaped rows per pane id.
+    rows: HashMap<u64, Vec<RowCache>>,
+    /// Shaped tab titles for the current frame: (buffer, left, top).
+    tab_text: Vec<(Buffer, f32, f32)>,
     rects: RectPipeline,
 
     font: FontOptions,
@@ -167,7 +194,8 @@ impl Renderer {
             viewport,
             atlas,
             text,
-            rows: Vec::new(),
+            rows: HashMap::new(),
+            tab_text: Vec::new(),
             rects,
             font,
             cjk_family,
@@ -232,58 +260,93 @@ impl Renderer {
         self.scale
     }
 
-    /// Top-left pixel (physical) of a cell; used e.g. to place the IME
-    /// candidate window.
-    pub fn cell_origin(&self, col: u16, row: u16) -> (f32, f32) {
-        let pad = (self.padding * self.scale).round();
+    /// Surface size in physical pixels.
+    pub fn surface_size(&self) -> (f32, f32) {
+        (self.config.width as f32, self.config.height as f32)
+    }
+
+    fn pad(&self) -> f32 {
+        (self.padding * self.scale).round()
+    }
+
+    /// Height of the tab bar (physical pixels).
+    pub fn tab_bar_height(&self) -> f32 {
+        (self.cell_h + 10.0 * self.scale).round()
+    }
+
+    /// Width between panes (physical pixels).
+    pub fn divider(&self) -> f32 {
+        self.scale.round().max(1.0)
+    }
+
+    /// Rectangles of `n` tabs across the top of the window.
+    pub fn tab_rects(&self, n: usize) -> Vec<Area> {
+        let (w, _) = self.surface_size();
+        let h = self.tab_bar_height();
+        let tab_w = (w / n.max(1) as f32).min(self.cell_w * 28.0).floor();
+        (0..n)
+            .map(|i| Area::new(i as f32 * tab_w, 0.0, tab_w, h))
+            .collect()
+    }
+
+    /// Top-left pixel (physical) of a cell in a pane; used e.g. to place
+    /// the IME candidate window.
+    pub fn cell_origin(&self, rect: Area, col: u16, row: u16) -> (f32, f32) {
+        let pad = self.pad();
         (
-            pad + col as f32 * self.cell_w,
-            pad + row as f32 * self.cell_h,
+            rect.x + pad + col as f32 * self.cell_w,
+            rect.y + pad + row as f32 * self.cell_h,
         )
     }
 
-    /// Whether a pixel (physical) is in the left padding, where block
+    /// Whether a pixel (physical) is in a pane's left padding, where block
     /// gutters are drawn.
-    pub fn in_gutter(&self, x: f32) -> bool {
-        x < (self.padding * self.scale).round()
+    pub fn in_gutter(&self, rect: Area, x: f32) -> bool {
+        x < rect.x + self.pad()
     }
 
-    /// The cell under a pixel (physical), clamped to the grid, and whether
-    /// the pixel is in the cell's right half.
-    pub fn cell_at(&self, x: f32, y: f32) -> (u16, u16, bool) {
-        let pad = (self.padding * self.scale).round();
-        let (cols, rows) = self.grid_size();
-        let fx = ((x - pad) / self.cell_w).max(0.0);
-        let fy = ((y - pad) / self.cell_h).max(0.0);
+    /// The cell of a pane under a pixel (physical), clamped to its grid,
+    /// and whether the pixel is in the cell's right half.
+    pub fn cell_at(&self, rect: Area, x: f32, y: f32) -> (u16, u16, bool) {
+        let pad = self.pad();
+        let (cols, rows) = self.grid_size(rect);
+        let fx = ((x - rect.x - pad) / self.cell_w).max(0.0);
+        let fy = ((y - rect.y - pad) / self.cell_h).max(0.0);
         let col = (fx as u16).min(cols.saturating_sub(1));
         let row = (fy as u16).min(rows.saturating_sub(1));
         (col, row, fx.fract() >= 0.5)
     }
 
-    /// How many cells fit the current surface.
-    pub fn grid_size(&self) -> (u16, u16) {
-        let pad = self.padding * self.scale * 2.0;
-        let cols = ((self.config.width as f32 - pad) / self.cell_w)
-            .floor()
-            .max(1.0);
-        let rows = ((self.config.height as f32 - pad) / self.cell_h)
-            .floor()
-            .max(1.0);
+    /// How many cells fit a pane.
+    pub fn grid_size(&self, rect: Area) -> (u16, u16) {
+        let pad = self.pad() * 2.0;
+        let cols = ((rect.w - pad) / self.cell_w).floor().max(1.0);
+        let rows = ((rect.h - pad) / self.cell_h).floor().max(1.0);
         (cols as u16, rows as u16)
     }
 
-    pub fn render(&mut self, snap: &ScreenSnapshot, decorations: &[Decoration]) -> Result<()> {
-        let pad = (self.padding * self.scale).round();
+    fn pane_rects(&self, pane: &PaneView, rects: &mut Vec<Rect>) {
+        let snap = pane.snap;
+        let pad = self.pad();
+        let (ox, oy) = (pane.rect.x + pad, pane.rect.y + pad);
         let (cw, ch) = (self.cell_w, self.cell_h);
+        let thickness = self.scale.round().max(1.0);
 
-        // --- backgrounds + cursor
-        let mut rects = Vec::new();
+        // Pane background (the window clear color belongs to the first pane).
+        rects.push(Rect {
+            x: pane.rect.x,
+            y: pane.rect.y,
+            w: pane.rect.w,
+            h: pane.rect.h,
+            color: snap.default_bg,
+            alpha: 1.0,
+        });
         for row in 0..snap.rows {
             for (col, cell) in snap.row(row).iter().enumerate() {
                 if cell.bg != snap.default_bg {
                     rects.push(Rect {
-                        x: pad + col as f32 * cw,
-                        y: pad + row as f32 * ch,
+                        x: ox + col as f32 * cw,
+                        y: oy + row as f32 * ch,
                         w: cw,
                         h: ch,
                         color: cell.bg,
@@ -294,23 +357,18 @@ impl Renderer {
         }
         for row in 0..snap.rows {
             for (col, cell) in snap.row(row).iter().enumerate() {
+                let x = ox + col as f32 * cw;
+                let y = oy + row as f32 * ch;
                 if cell.flags.selected {
                     rects.push(Rect {
-                        x: pad + col as f32 * cw,
-                        y: pad + row as f32 * ch,
+                        x,
+                        y,
                         w: cw,
                         h: ch,
                         color: SELECTION,
                         alpha: 0.45,
                     });
                 }
-            }
-        }
-        let thickness = self.scale.round().max(1.0);
-        for row in 0..snap.rows {
-            for (col, cell) in snap.row(row).iter().enumerate() {
-                let x = pad + col as f32 * cw;
-                let y = pad + row as f32 * ch;
                 if cell.flags.underline {
                     rects.push(Rect {
                         x,
@@ -335,15 +393,15 @@ impl Renderer {
         }
         let rows = snap.rows as i32;
         let gutter_w = (2.0 * self.scale).round().max(2.0);
-        let gutter_x = ((pad - gutter_w) / 2.0).round().max(0.0);
-        for d in decorations {
+        let gutter_x = pane.rect.x + ((pad - gutter_w) / 2.0).round().max(0.0);
+        for d in pane.decorations {
             let (start, end) = (d.row_start.max(0), d.row_end.min(rows));
             if let Some(color) = d.bar
                 && start < end
             {
                 rects.push(Rect {
                     x: gutter_x,
-                    y: pad + start as f32 * ch,
+                    y: oy + start as f32 * ch,
                     w: gutter_w,
                     h: (end - start) as f32 * ch,
                     color,
@@ -352,50 +410,194 @@ impl Renderer {
             }
             if d.separator && d.row_start > 0 && d.row_start < rows {
                 rects.push(Rect {
-                    x: 0.0,
-                    y: pad + d.row_start as f32 * ch - self.scale.round().max(1.0),
-                    w: self.config.width as f32,
-                    h: self.scale.round().max(1.0),
+                    x: pane.rect.x,
+                    y: oy + d.row_start as f32 * ch - thickness,
+                    w: pane.rect.w,
+                    h: thickness,
                     color: snap.default_fg,
                     alpha: 0.12,
                 });
             }
         }
         if snap.cursor.visible {
+            let (x, y) = (
+                ox + snap.cursor.col as f32 * cw,
+                oy + snap.cursor.row as f32 * ch,
+            );
+            if pane.focused {
+                rects.push(Rect {
+                    x,
+                    y,
+                    w: cw,
+                    h: ch,
+                    color: snap.default_fg,
+                    alpha: 0.6,
+                });
+            } else {
+                // Hollow box: this pane doesn't get the keys.
+                for (rx, ry, rw, rh) in [
+                    (x, y, cw, thickness),
+                    (x, y + ch - thickness, cw, thickness),
+                    (x, y, thickness, ch),
+                    (x + cw - thickness, y, thickness, ch),
+                ] {
+                    rects.push(Rect {
+                        x: rx,
+                        y: ry,
+                        w: rw,
+                        h: rh,
+                        color: snap.default_fg,
+                        alpha: 0.6,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Lay out the tab bar: background rects now, titles into `tab_text`.
+    fn tab_bar(&mut self, bar: &TabBar, fg: Rgb, bg: Rgb, rects: &mut Vec<Rect>) {
+        let (w, _) = self.surface_size();
+        let h = self.tab_bar_height();
+        let thickness = self.scale.round().max(1.0);
+        rects.push(Rect {
+            x: 0.0,
+            y: 0.0,
+            w,
+            h,
+            color: mix(fg, bg, 0.08),
+            alpha: 1.0,
+        });
+        let metrics = self.metrics();
+        let family = match &self.font.family {
+            Some(f) => Family::Name(f),
+            None => Family::Monospace,
+        };
+        let tabs = self.tab_rects(bar.titles.len());
+        self.tab_text.clear();
+        for (i, (title, r)) in bar.titles.iter().zip(tabs).enumerate() {
+            let active = i == bar.active;
+            if active {
+                rects.push(Rect {
+                    x: r.x,
+                    y: r.y,
+                    w: r.w,
+                    h: r.h,
+                    color: bg,
+                    alpha: 1.0,
+                });
+                rects.push(Rect {
+                    x: r.x,
+                    y: r.y + r.h - 2.0 * thickness,
+                    w: r.w,
+                    h: 2.0 * thickness,
+                    color: ACCENT,
+                    alpha: 1.0,
+                });
+            }
+            // Divider to the right of each tab.
             rects.push(Rect {
-                x: pad + snap.cursor.col as f32 * cw,
-                y: pad + snap.cursor.row as f32 * ch,
-                w: cw,
-                h: ch,
-                color: snap.default_fg,
-                alpha: 0.6,
+                x: r.x + r.w - thickness,
+                y: r.y + 4.0 * thickness,
+                w: thickness,
+                h: r.h - 8.0 * thickness,
+                color: fg,
+                alpha: 0.15,
             });
+            let max_cells = ((r.w / self.cell_w) as usize).saturating_sub(2);
+            let label = truncate(&format!("{} {title}", i + 1), max_cells);
+            let color = if active { fg } else { mix(fg, bg, 0.55) };
+            let mut buffer = Buffer::new(&mut self.font_system, metrics);
+            buffer.set_wrap(Wrap::None);
+            buffer.set_size(Some(r.w), Some(metrics.line_height));
+            let mut attrs = Attrs::new().family(family).color(to_gcolor(color));
+            if let Some(cjk) = &self.cjk_family
+                && label.chars().any(is_cjk)
+            {
+                attrs = attrs.family(Family::Name(cjk));
+            }
+            buffer.set_text(&label, &attrs, Shaping::Advanced, None);
+            buffer.shape_until_scroll(&mut self.font_system, false);
+            let left = r.x + self.cell_w;
+            let top = r.y + ((r.h - self.cell_h) / 2.0).round();
+            self.tab_text.push((buffer, left, top));
+        }
+    }
+
+    /// Draw a frame: optional tab bar, then each pane in its rectangle.
+    pub fn render(&mut self, panes: &[PaneView], tab_bar: Option<&TabBar>) -> Result<()> {
+        let Some(first) = panes.first() else {
+            return Ok(());
+        };
+        let (fg, bg) = (first.snap.default_fg, first.snap.default_bg);
+
+        // --- rectangles
+        let mut rects = Vec::new();
+        // Dividers between panes: the window shows through the gaps.
+        let (w, h) = self.surface_size();
+        rects.push(Rect {
+            x: 0.0,
+            y: 0.0,
+            w,
+            h,
+            color: mix(fg, bg, 0.2),
+            alpha: 1.0,
+        });
+        for pane in panes {
+            self.pane_rects(pane, &mut rects);
+        }
+        match tab_bar {
+            Some(bar) => self.tab_bar(bar, fg, bg, &mut rects),
+            None => self.tab_text.clear(),
         }
 
         // --- text: per-row segments, re-shaped only when the row changes
-        self.update_rows(snap);
+        self.rows.retain(|id, _| panes.iter().any(|p| p.id == *id));
+        for pane in panes {
+            self.update_rows(pane.id, pane.snap);
+        }
         let width = self.config.width;
         let height = self.config.height;
-        let areas = self
-            .rows
-            .iter()
-            .take(snap.rows as usize)
-            .enumerate()
-            .flat_map(|(i, r)| r.segments.iter().map(move |seg| (i, seg)))
-            .map(|(i, seg)| TextArea {
-                buffer: &seg.buffer,
-                left: pad + seg.col as f32 * cw + seg.offset_x,
-                top: pad + i as f32 * ch,
-                scale: 1.0,
-                bounds: TextBounds {
-                    left: 0,
-                    top: 0,
-                    right: width as i32,
-                    bottom: height as i32,
-                },
-                default_color: to_gcolor(snap.default_fg),
-                custom_glyphs: &[],
-            });
+        let pad = self.pad();
+        let (cw, ch) = (self.cell_w, self.cell_h);
+        let rows = &self.rows;
+        let pane_areas = panes.iter().flat_map(|pane| {
+            let r = pane.rect;
+            let bounds = TextBounds {
+                left: r.x as i32,
+                top: r.y as i32,
+                right: (r.x + r.w) as i32,
+                bottom: (r.y + r.h) as i32,
+            };
+            let default_color = to_gcolor(pane.snap.default_fg);
+            rows[&pane.id]
+                .iter()
+                .take(pane.snap.rows as usize)
+                .enumerate()
+                .flat_map(|(i, row)| row.segments.iter().map(move |seg| (i, seg)))
+                .map(move |(i, seg)| TextArea {
+                    buffer: &seg.buffer,
+                    left: r.x + pad + seg.col as f32 * cw + seg.offset_x,
+                    top: r.y + pad + i as f32 * ch,
+                    scale: 1.0,
+                    bounds,
+                    default_color,
+                    custom_glyphs: &[],
+                })
+        });
+        let tab_areas = self.tab_text.iter().map(|(buffer, left, top)| TextArea {
+            buffer,
+            left: *left,
+            top: *top,
+            scale: 1.0,
+            bounds: TextBounds {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
+            },
+            default_color: to_gcolor(fg),
+            custom_glyphs: &[],
+        });
         self.viewport
             .update(&self.queue, Resolution { width, height });
         self.text
@@ -405,7 +607,7 @@ impl Renderer {
                 &mut self.font_system,
                 &mut self.atlas,
                 &self.viewport,
-                areas,
+                pane_areas.chain(tab_areas),
                 &mut self.swash_cache,
             )
             .context("prepare text")?;
@@ -432,7 +634,7 @@ impl Renderer {
             .create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
-            let bg = srgb_to_linear(snap.default_bg);
+            let bg = srgb_to_linear(bg);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("terminal"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -465,11 +667,12 @@ impl Renderer {
         Ok(())
     }
 
-    fn update_rows(&mut self, snap: &ScreenSnapshot) {
+    fn update_rows(&mut self, id: u64, snap: &ScreenSnapshot) {
         let metrics = self.metrics();
         let cell_w = self.cell_w;
-        while self.rows.len() < snap.rows as usize {
-            self.rows.push(RowCache {
+        let mut cache = self.rows.remove(&id).unwrap_or_default();
+        while cache.len() < snap.rows as usize {
+            cache.push(RowCache {
                 key: u64::MAX,
                 segments: Vec::new(),
             });
@@ -477,7 +680,7 @@ impl Renderer {
         for row in 0..snap.rows {
             let cells = snap.row(row);
             let key = hash_row(cells);
-            if self.rows[row as usize].key == key {
+            if cache[row as usize].key == key {
                 continue;
             }
             let mut segments = Vec::new();
@@ -529,10 +732,11 @@ impl Renderer {
                     buffer,
                 });
             }
-            let cache = &mut self.rows[row as usize];
-            cache.key = key;
-            cache.segments = segments;
+            let entry = &mut cache[row as usize];
+            entry.key = key;
+            entry.segments = segments;
         }
+        self.rows.insert(id, cache);
     }
 }
 
@@ -675,6 +879,29 @@ fn hash_row(cells: &[shellscape_core::ScreenCell]) -> u64 {
             .hash(&mut h);
     }
     h.finish()
+}
+
+/// `a` blended over `b` with weight `t`.
+fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let m = |x: u8, y: u8| (x as f32 * t + y as f32 * (1.0 - t)).round() as u8;
+    Rgb::new(m(a.r, b.r), m(a.g, b.g), m(a.b, b.b))
+}
+
+/// Cut `s` to `max` terminal cells, ending in "…" when shortened.
+fn truncate(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    for c in s.chars() {
+        let w = c.width().unwrap_or(0);
+        if used + w > max {
+            out.pop();
+            out.push('…');
+            return out;
+        }
+        used += w;
+        out.push(c);
+    }
+    out
 }
 
 fn to_gcolor(c: Rgb) -> GColor {
