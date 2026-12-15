@@ -125,7 +125,8 @@ pub struct ConnectOptions {
     /// For encrypted private key files.
     pub key_passphrase: Option<String>,
     pub connect_timeout: Duration,
-    /// Send a keepalive when the link is idle this long.
+    /// Send a keepalive when the link is idle this long; three missed
+    /// replies count as a dropped connection.
     pub keepalive: Option<Duration>,
 }
 
@@ -139,7 +140,7 @@ impl ConnectOptions {
             password: None,
             key_passphrase: None,
             connect_timeout: Duration::from_secs(15),
-            keepalive: Some(Duration::from_secs(30)),
+            keepalive: Some(Duration::from_secs(15)),
         }
     }
 }

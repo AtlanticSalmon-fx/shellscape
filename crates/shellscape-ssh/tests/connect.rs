@@ -159,7 +159,7 @@ fn pump(mut r: Box<dyn Read + Send>) -> mpsc::Receiver<Option<Vec<u8>>> {
 
 /// Collect output until `needle` appears (or EOF / timeout).
 fn read_until(rx: &mpsc::Receiver<Option<Vec<u8>>>, needle: Option<&str>) -> String {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut acc = String::new();
     while needle.is_none_or(|n| !acc.contains(n)) {
         let left = deadline.saturating_duration_since(Instant::now());

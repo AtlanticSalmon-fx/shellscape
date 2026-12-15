@@ -14,7 +14,7 @@ use std::sync::{Mutex, OnceLock};
 use shellscape_core::WindowSize;
 
 use crate::client::{ConnectOptions, HostKeyPolicy, SshClient, SshError, WeakSshClient, runtime};
-use crate::shell::{Cmd, Input, Output, SshShell, attach_shell, pipes};
+use crate::shell::{Cmd, Ended, Input, Output, SshShell, pipes, run_shell};
 
 /// How many wrong passwords before giving up (OpenSSH's default).
 const PASSWORD_TRIES: usize = 3;
@@ -53,15 +53,23 @@ pub fn shared_client(opts: &ConnectOptions) -> Option<SshClient> {
 
 fn pooled(key: &str) -> Option<SshClient> {
     let mut pool = pool().lock().unwrap();
-    let c = pool.get(key).and_then(WeakSshClient::upgrade);
+    let c = pool
+        .get(key)
+        .and_then(WeakSshClient::upgrade)
+        .filter(|c| !c.is_closed());
     if c.is_none() {
         pool.remove(key);
     }
     c
 }
 
+/// Waits between automatic reconnect attempts after a drop.
+const RECONNECT_BACKOFF: [u64; 6] = [1, 2, 4, 8, 15, 30];
+
 /// Start connecting and return the shell transport at once. See the module
-/// docs. A live connection to the same destination is reused.
+/// docs. A live connection to the same destination is reused. If the
+/// connection drops, the pane says so and reconnects by itself (Enter
+/// retries at once, Ctrl+C closes).
 pub fn connect_in_terminal(opts: ConnectOptions, size: WindowSize) -> SshShell {
     let (parts, output, input) = pipes();
     let exit = parts.exit.clone();
@@ -72,41 +80,91 @@ pub fn connect_in_terminal(opts: ConnectOptions, size: WindowSize) -> SshShell {
             input,
             size,
             line_dirty: false,
+            retries: 0,
         };
         let key = pool_key(&opts);
-        let connected = match pooled(&key) {
-            Some(c) => Ok(c),
-            None => t.connect(opts).await.inspect(|c| {
-                pool().lock().unwrap().insert(key, c.downgrade());
-            }),
-        };
-        match connected {
-            Ok(client) => {
-                t.clear_status();
-                let Term {
-                    output,
-                    input,
-                    size,
-                    ..
-                } = t;
-                if let Err(e) =
-                    attach_shell(&client, size, output.clone(), input, exit.clone()).await
-                {
+        let mut opts = opts;
+        let mut reconnecting = false;
+        loop {
+            let connected = match pooled(&key) {
+                Some(c) => Ok(c),
+                None => t.connect(&mut opts).await.inspect(|c| {
+                    pool().lock().unwrap().insert(key.clone(), c.downgrade());
+                }),
+            };
+            let client = match connected {
+                Ok(c) => c,
+                Err(e) if reconnecting && e.transient => {
+                    t.clear_status();
+                    if t.wait_to_retry(&e.message).await {
+                        continue;
+                    }
                     *exit.lock().unwrap() = Some(255);
-                    let mut t = Term::detached(output);
-                    t.fail(&e.to_string());
-                    // `input` was moved into the failed attach; the pane
-                    // closes when the user closes it.
+                    return;
                 }
+                Err(e) => {
+                    *exit.lock().unwrap() = Some(255);
+                    t.fail(&e.message);
+                    t.wait_any_key().await;
+                    return;
+                }
+            };
+            t.clear_status();
+            t.retries = 0;
+            if reconnecting {
+                t.say(&format!(
+                    "\x1b[32m已重新连接到 {}\x1b[0m\x1b[2m（新的 shell 会话）\x1b[0m\n",
+                    opts.host.alias
+                ));
             }
-            Err(msg) => {
-                *exit.lock().unwrap() = Some(255);
-                t.fail(&msg);
-                t.wait_any_key().await;
+            let Term {
+                output,
+                input,
+                size,
+                ..
+            } = &mut t;
+            match run_shell(&client, size, output, input).await {
+                Ok(Ended::Exited(code)) => {
+                    *exit.lock().unwrap() = Some(code);
+                    return;
+                }
+                Ok(Ended::Lost) => {
+                    drop(client);
+                    reconnecting = true;
+                    t.say(&format!(
+                        "\r\n\x1b[33m与 {} 的连接已断开。\x1b[0m\n",
+                        opts.host.alias
+                    ));
+                    if !t.wait_to_retry("").await {
+                        *exit.lock().unwrap() = Some(255);
+                        return;
+                    }
+                }
+                Err(e) => {
+                    *exit.lock().unwrap() = Some(255);
+                    t.fail(&e.to_string());
+                    t.wait_any_key().await;
+                    return;
+                }
             }
         }
     });
     parts.into_shell(alias, None)
+}
+
+/// A failed connect, and whether trying again later may help.
+struct ConnectFailure {
+    message: String,
+    transient: bool,
+}
+
+impl From<String> for ConnectFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            transient: false,
+        }
+    }
 }
 
 /// The terminal side while connecting: write text, read typed lines.
@@ -116,6 +174,8 @@ struct Term {
     size: WindowSize,
     /// Something is on the current line (the "Connecting…" status).
     line_dirty: bool,
+    /// Reconnect attempts since the last good connection.
+    retries: usize,
 }
 
 impl Term {
@@ -204,18 +264,45 @@ impl Term {
         }
     }
 
-    fn detached(output: Output) -> Self {
-        let (_tx, input) = tokio::sync::mpsc::unbounded_channel();
-        Term {
-            output,
-            input,
-            size: WindowSize::cells(80, 24),
-            line_dirty: false,
+    /// After a drop: count down to the next attempt. Enter retries now,
+    /// Ctrl+C / Ctrl+D / q gives up. Returns whether to try again.
+    async fn wait_to_retry(&mut self, why: &str) -> bool {
+        let tries = self.retries;
+        self.retries += 1;
+        let secs = RECONNECT_BACKOFF[tries.min(RECONNECT_BACKOFF.len() - 1)];
+        if !why.is_empty() {
+            self.say(&format!("\x1b[2m{why}\x1b[0m\n"));
         }
+        self.status(&format!(
+            "{secs} 秒后重新连接…（Enter 立即重试，Ctrl+C 关闭）"
+        ));
+        let sleep = tokio::time::sleep(std::time::Duration::from_secs(secs));
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                _ = &mut sleep => break,
+                cmd = self.input.recv() => match cmd {
+                    None => return false,
+                    Some(Cmd::Resize(s)) => self.size = s,
+                    Some(Cmd::Data(bytes)) => {
+                        if bytes.iter().any(|b| matches!(b, 0x03 | 0x04 | b'q')) {
+                            self.clear_status();
+                            return false;
+                        }
+                        if bytes.iter().any(|b| matches!(b, b'\r' | b'\n')) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.clear_status();
+        true
     }
 
-    /// Connect, asking the user whatever OpenSSH would ask.
-    async fn connect(&mut self, mut opts: ConnectOptions) -> Result<SshClient, String> {
+    /// Connect, asking the user whatever OpenSSH would ask. Answers (an
+    /// accepted host key, a password) stay in `opts` for reconnects.
+    async fn connect(&mut self, opts: &mut ConnectOptions) -> Result<SshClient, ConnectFailure> {
         let host = opts.host.clone();
         let user = host.user.clone().unwrap_or_else(crate::client::local_user);
         self.status(&format!("Connecting to {}…", host.alias));
@@ -238,9 +325,9 @@ impl Term {
                     ));
                     let answer = self.read_line(true).await.unwrap_or_default();
                     if !answer.trim().eq_ignore_ascii_case("yes") {
-                        return Err("Host key verification failed.".into());
+                        return Err(String::from("Host key verification failed.").into());
                     }
-                    opts.host_key = match opts.host_key {
+                    opts.host_key = match opts.host_key.clone() {
                         HostKeyPolicy::Strict { known_hosts }
                         | HostKeyPolicy::AcceptNew { known_hosts } => {
                             HostKeyPolicy::AcceptNew { known_hosts }
@@ -260,7 +347,7 @@ impl Term {
                     match self.read_line(false).await {
                         Some(p) if !p.is_empty() => opts.key_passphrase = Some(p),
                         Some(_) => {}
-                        None => return Err(err.to_string()),
+                        None => return Err(err.to_string().into()),
                     }
                 }
                 SshError::AuthFailed {
@@ -274,10 +361,19 @@ impl Term {
                     self.say(&format!("{user}@{}'s password: ", host.hostname));
                     match self.read_line(false).await {
                         Some(p) => opts.password = Some(p),
-                        None => return Err(err.to_string()),
+                        None => return Err(err.to_string().into()),
                     }
                 }
-                e => return Err(e.to_string()),
+                e => {
+                    let transient = matches!(
+                        e,
+                        SshError::Connect { .. } | SshError::Timeout(_) | SshError::Protocol(_)
+                    );
+                    return Err(ConnectFailure {
+                        message: e.to_string(),
+                        transient,
+                    });
+                }
             }
         }
     }

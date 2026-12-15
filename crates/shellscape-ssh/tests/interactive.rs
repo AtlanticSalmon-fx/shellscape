@@ -35,7 +35,7 @@ fn pump(mut r: Box<dyn Read + Send>) -> mpsc::Receiver<Option<Vec<u8>>> {
 
 /// Output until `needle` appears; `None` reads to EOF.
 fn read_until(rx: &mpsc::Receiver<Option<Vec<u8>>>, needle: Option<&str>) -> (String, bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut acc = String::new();
     while needle.is_none_or(|n| !acc.contains(n)) {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -208,4 +208,56 @@ fn side_channels_share_the_pane_connection() {
             .0
             .contains("still-alive")
     );
+}
+
+#[test]
+fn dropped_connection_reconnects_in_the_same_pane() {
+    let Some(srv) = TestServer::start("ia-drop") else {
+        return;
+    };
+    let mut sh = connect_in_terminal(srv.options(), WindowSize::cells(80, 24));
+    let r = pump(sh.take_reader().unwrap());
+    let mut w = sh.take_writer().unwrap();
+
+    w.write_all(b"echo first-$((1+1))\n").unwrap();
+    let (out, _) = read_until(&r, Some("first-2"));
+    assert!(out.contains("first-2"), "{out:?}");
+
+    srv.drop_connections();
+    let (out, eof) = read_until(&r, Some("重新连接"));
+    assert!(!eof, "pane closed instead of reconnecting: {out:?}");
+    assert!(out.contains("连接已断开"), "{out:?}");
+    assert_eq!(sh.try_wait(), None);
+
+    // Enter retries at once; the same pane gets a fresh shell.
+    w.write_all(b"\r").unwrap();
+    let (out, _) = read_until(&r, Some("已重新连接"));
+    assert!(out.contains("已重新连接"), "{out:?}");
+    w.write_all(b"echo second-$((2+2))\n").unwrap();
+    let (out, _) = read_until(&r, Some("second-4"));
+    assert!(out.contains("second-4"), "{out:?}");
+
+    // A normal exit still closes the pane.
+    w.write_all(b"exit 3\n").unwrap();
+    let (_, eof) = read_until(&r, None);
+    assert!(eof);
+    assert_eq!(sh.try_wait(), Some(3));
+}
+
+#[test]
+fn giving_up_after_a_drop_closes_the_pane() {
+    let Some(srv) = TestServer::start("ia-drop-quit") else {
+        return;
+    };
+    let mut sh = connect_in_terminal(srv.options(), WindowSize::cells(80, 24));
+    let r = pump(sh.take_reader().unwrap());
+    let mut w = sh.take_writer().unwrap();
+    w.write_all(b"echo up-$((3+3))\n").unwrap();
+    read_until(&r, Some("up-6"));
+    srv.drop_connections();
+    read_until(&r, Some("Ctrl+C"));
+    w.write_all(b"\x03").unwrap();
+    let (_, eof) = read_until(&r, None);
+    assert!(eof);
+    assert_eq!(sh.try_wait(), Some(255));
 }

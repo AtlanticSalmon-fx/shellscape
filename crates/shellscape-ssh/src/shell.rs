@@ -68,15 +68,20 @@ impl SshShellParts {
     }
 }
 
-/// Open a PTY shell on `client` and pump it between `output` and `input`
-/// until it closes. Returns once the shell is running.
-pub(crate) async fn attach_shell(
+/// How a shell session ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// The remote shell exited (or the pane went away).
+    Exited(i32),
+    /// The connection dropped under it (network loss, server restart).
+    Lost,
+}
+
+/// Open a login shell with a PTY of `size` on `client`.
+async fn open_pty_shell(
     client: &SshClient,
     size: WindowSize,
-    output: Output,
-    mut input: Input,
-    exit: ExitSlot,
-) -> Result<(), SshError> {
+) -> Result<russh::Channel<russh::client::Msg>, SshError> {
     let ch = client.handle.channel_open_session().await?;
     // Best effort: many servers only accept LANG/LC_* (AcceptEnv).
     let _ = ch.set_env(false, "COLORTERM", "truecolor").await;
@@ -91,54 +96,108 @@ pub(crate) async fn attach_shell(
     )
     .await?;
     ch.request_shell(true).await?;
+    Ok(ch)
+}
 
+/// Move bytes between `ch` and the pane until the shell ends. `input`
+/// stays with the caller, so a dropped connection can be replaced under the
+/// same pane. `size` tracks resizes.
+async fn pump(
+    client: &SshClient,
+    ch: russh::Channel<russh::client::Msg>,
+    size: &mut WindowSize,
+    output: &Output,
+    input: &mut Input,
+) -> Ended {
     let (mut read_half, write_half) = ch.split();
-
-    // Writer: keystrokes and resizes, in order.
-    tokio::spawn(async move {
-        while let Some(cmd) = input.recv().await {
-            let r = match cmd {
-                Cmd::Data(bytes) => write_half.data_bytes(bytes).await,
-                Cmd::Resize(s) => {
-                    write_half
-                        .window_change(
-                            s.cols.into(),
-                            s.rows.into(),
-                            pixels(s.cols, s.cell_width),
-                            pixels(s.rows, s.cell_height),
-                        )
-                        .await
+    let mut status: Option<i32> = None;
+    let lost = |status: Option<i32>| match status {
+        Some(code) => Ended::Exited(code),
+        None if client.is_closed() => Ended::Lost,
+        None => Ended::Exited(0),
+    };
+    loop {
+        tokio::select! {
+            cmd = input.recv() => {
+                let r = match cmd {
+                    // The pane was closed.
+                    None => {
+                        let _ = write_half.eof().await;
+                        let _ = write_half.close().await;
+                        return Ended::Exited(status.unwrap_or(0));
+                    }
+                    Some(Cmd::Data(bytes)) => write_half.data_bytes(bytes).await,
+                    Some(Cmd::Resize(s)) => {
+                        *size = s;
+                        write_half
+                            .window_change(
+                                s.cols.into(),
+                                s.rows.into(),
+                                pixels(s.cols, s.cell_width),
+                                pixels(s.rows, s.cell_height),
+                            )
+                            .await
+                    }
+                };
+                if r.is_err() {
+                    // Give the session a moment to notice a dead link.
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    return lost(status);
                 }
-            };
-            if r.is_err() {
-                break;
             }
-        }
-        let _ = write_half.eof().await;
-    });
-
-    // Reader: output (stdout and stderr both go to the screen). It also
-    // keeps the connection alive for as long as the shell runs.
-    let keep_alive = client.clone();
-    tokio::spawn(async move {
-        let _keep_alive = keep_alive;
-        while let Some(msg) = read_half.wait().await {
-            match msg {
-                ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+            msg = read_half.wait() => match msg {
+                Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
                     if output.send(data.to_vec()).is_err() {
-                        break;
+                        return Ended::Exited(status.unwrap_or(0));
                     }
                 }
-                ChannelMsg::ExitStatus { exit_status } => {
-                    *exit.lock().unwrap() = Some(exit_status as i32);
+                Some(ChannelMsg::ExitStatus { exit_status }) => status = Some(exit_status as i32),
+                Some(ChannelMsg::ExitSignal { .. }) => {
+                    status.get_or_insert(-1);
                 }
-                ChannelMsg::ExitSignal { .. } => {
-                    exit.lock().unwrap().get_or_insert(-1);
+                Some(ChannelMsg::Close) | None => {
+                    if status.is_none() {
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
+                    return lost(status);
                 }
-                ChannelMsg::Close => break,
-                _ => {}
+                Some(_) => {}
             }
         }
+    }
+}
+
+/// Run a shell on `client` in the pane until it ends, keeping `input` for
+/// the caller. Errors only if the shell could not be started.
+pub(crate) async fn run_shell(
+    client: &SshClient,
+    size: &mut WindowSize,
+    output: &Output,
+    input: &mut Input,
+) -> Result<Ended, SshError> {
+    let ch = open_pty_shell(client, *size).await?;
+    Ok(pump(client, ch, size, output, input).await)
+}
+
+/// Open a PTY shell on `client` and pump it between `output` and `input`
+/// until it closes. Returns once the shell is running.
+pub(crate) async fn attach_shell(
+    client: &SshClient,
+    size: WindowSize,
+    output: Output,
+    mut input: Input,
+    exit: ExitSlot,
+) -> Result<(), SshError> {
+    let ch = open_pty_shell(client, size).await?;
+    // The task keeps the connection alive for as long as the shell runs.
+    let client = client.clone();
+    tokio::spawn(async move {
+        let mut size = size;
+        let code = match pump(&client, ch, &mut size, &output, &mut input).await {
+            Ended::Exited(code) => code,
+            Ended::Lost => 255,
+        };
+        exit.lock().unwrap().get_or_insert(code);
         // Dropping `output` makes the reader see EOF.
     });
     Ok(())

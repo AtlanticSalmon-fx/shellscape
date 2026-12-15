@@ -83,7 +83,8 @@ impl TestServer {
                  AuthorizedKeysFile {ak}\nPidFile {pid}\nStrictModes no\n\
                  UsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n\
                  PermitRootLogin yes\nAllowAgentForwarding no\n\
-                 Subsystem sftp internal-sftp\nLogLevel ERROR\n",
+                 Subsystem sftp internal-sftp\nLogLevel ERROR\n\
+                 UseDNS no\nPrintMotd no\nPrintLastLog no\n",
                 hk = host_key.display(),
                 ak = dir.join("authorized_keys").display(),
                 pid = dir.join("sshd.pid").display(),
@@ -128,6 +129,37 @@ impl TestServer {
             known_hosts,
             child,
         })
+    }
+
+    /// Drop every open connection while the listener keeps accepting new
+    /// ones: kill all of the listener's descendants (macOS sshd has two
+    /// levels of sshd-session per connection; the grandchild holds the
+    /// socket).
+    #[allow(dead_code)]
+    pub fn drop_connections(&self) {
+        let children = |pid: u32| -> Vec<u32> {
+            Command::new("pgrep")
+                .args(["-P", &pid.to_string()])
+                .output()
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .split_whitespace()
+                        .filter_map(|p| p.parse().ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut all = Vec::new();
+        let mut todo = children(self.child.id());
+        while let Some(pid) = todo.pop() {
+            todo.extend(children(pid));
+            all.push(pid);
+        }
+        for pid in all {
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .status();
+        }
     }
 
     pub fn host(&self) -> HostConfig {
