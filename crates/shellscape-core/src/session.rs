@@ -1,6 +1,9 @@
 //! The handle a frontend holds for one terminal session.
 
-use crate::{BlockId, CommandBlock, ScreenSnapshot, TransportError, WindowSize};
+use crate::{
+    BlockId, CommandBlock, ScreenSnapshot, SearchError, SearchMatch, SearchQuery, TransportError,
+    WindowSize,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SessionId(pub u64);
@@ -105,6 +108,10 @@ pub trait Session: Send {
     fn set_folded(&self, id: BlockId, folded: bool) -> bool;
     /// Fold or unfold every finished block.
     fn set_all_folded(&self, folded: bool);
+
+    /// All matches in the scrollback and screen, oldest first, at most
+    /// `limit` (the newest ones are kept when there are more).
+    fn search(&self, query: &SearchQuery, limit: usize) -> Result<Vec<SearchMatch>, SearchError>;
 
     fn is_alive(&self) -> bool;
 

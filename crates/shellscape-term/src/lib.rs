@@ -9,6 +9,7 @@
 
 mod osc133;
 mod palette;
+mod search;
 mod session;
 
 pub use session::{SessionConfig, TermSession};

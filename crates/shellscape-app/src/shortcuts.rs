@@ -23,6 +23,10 @@ pub enum Action {
     CycleTab(isize),
     /// Tab by 0-based index.
     SelectTab(usize),
+    /// Open the find bar (or keep it open).
+    Find,
+    /// Next match towards older (`true`) or newer output.
+    FindStep(bool),
 }
 
 /// The action for a key press, if it is a shortcut.
@@ -46,6 +50,8 @@ pub fn action(key: KeyCode, mods: ModifiersState, mac: bool) -> Option<Action> {
         KeyQ if mac => Action::Quit,
         KeyF if alt && mac && extra => Action::ToggleFoldAll,
         KeyF if alt => Action::ToggleFoldLast,
+        KeyF => Action::Find,
+        KeyG => Action::FindStep(!extra),
         KeyT => Action::NewTab,
         KeyW => Action::ClosePane,
         KeyD if extra => Action::Split(SplitDir::Down),
@@ -105,6 +111,9 @@ mod tests {
             Some(Action::ToggleFoldAll)
         );
         assert_eq!(a(KeyCode::KeyC, CMD | OPT), Some(Action::CopyLastOutput));
+        assert_eq!(a(KeyCode::KeyF, CMD), Some(Action::Find));
+        assert_eq!(a(KeyCode::KeyG, CMD), Some(Action::FindStep(true)));
+        assert_eq!(a(KeyCode::KeyG, CMD | SHIFT), Some(Action::FindStep(false)));
         assert_eq!(a(KeyCode::KeyT, CTRL), None, "Ctrl+T goes to the shell");
     }
 
@@ -121,5 +130,6 @@ mod tests {
         );
         assert_eq!(a(KeyCode::KeyQ, cs), None);
         assert_eq!(a(KeyCode::KeyF, cs | OPT), Some(Action::ToggleFoldLast));
+        assert_eq!(a(KeyCode::KeyF, cs), Some(Action::Find));
     }
 }

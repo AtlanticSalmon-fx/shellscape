@@ -26,6 +26,12 @@ pub enum Step {
     Wait(Duration),
     /// Log the current layout.
     Dump,
+    /// Open the find bar and type into it.
+    Find(String),
+    /// Toggle regex mode in the find bar.
+    FindRegex,
+    /// Close the find bar.
+    FindClose,
 }
 
 pub fn parse(script: &str) -> Result<Vec<Step>, String> {
@@ -66,6 +72,11 @@ fn parse_step(s: &str) -> Result<Step, String> {
             Step::Resize(w.parse().map_err(|_| bad())?, h.parse().map_err(|_| bad())?)
         }
         "dump" => Step::Dump,
+        "find" => Step::Find(arg.ok_or_else(bad)?.to_owned()),
+        "find-next" => Step::Action(Action::FindStep(true)),
+        "find-prev" => Step::Action(Action::FindStep(false)),
+        "find-regex" => Step::FindRegex,
+        "find-close" => Step::FindClose,
         _ => return Err(bad()),
     })
 }

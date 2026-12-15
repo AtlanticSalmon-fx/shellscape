@@ -11,6 +11,7 @@ mod input;
 mod mouse;
 mod overlay;
 mod script;
+mod search;
 mod shortcuts;
 
 use std::collections::HashMap;
@@ -92,6 +93,8 @@ struct Pane {
     rect: Rect,
     /// The last snapshot drawn: maps pointer rows to lines (folds included).
     view: ScreenSnapshot,
+    /// Open find bar, if any.
+    search: Option<search::Search>,
 }
 
 impl Pane {
@@ -106,6 +109,46 @@ impl Pane {
                 col: at.col,
                 row: row as u16,
             })
+    }
+
+    /// Re-run the search (new query or new output).
+    fn refresh_search(&mut self) {
+        let anchor = search::view_last_line(&self.view);
+        if let Some(s) = &mut self.search {
+            s.update(&self.session, anchor);
+        }
+    }
+
+    /// Search again and show the current match.
+    fn search_edited(&mut self) {
+        self.refresh_search();
+        if let Some(m) = self.search.as_ref().and_then(search::Search::focused) {
+            search::reveal(&self.session, &self.view, m);
+        }
+    }
+
+    /// Step to the next match and show it.
+    fn search_step(&mut self, older: bool) {
+        self.refresh_search();
+        if let Some(m) = self.search.as_mut().and_then(|s| s.step(older)) {
+            search::reveal(&self.session, &self.view, m);
+        }
+    }
+
+    /// Open the find bar, seeded with a one-line selection.
+    fn open_search(&mut self, regex: bool) {
+        if self.search.is_some() {
+            return;
+        }
+        let mut s = search::Search::new(regex);
+        if let Some(text) = self.session.selection_text()
+            && !text.trim().is_empty()
+            && !text.trim_end().contains('\n')
+        {
+            s.insert(text.trim_end());
+        }
+        self.search = Some(s);
+        self.search_edited();
     }
 
     fn toggle_fold(&self, id: BlockId, folded: bool) {
@@ -178,11 +221,19 @@ struct Frontend {
     /// In-progress IME composition and caret byte offset within it.
     preedit: String,
     preedit_caret: Option<usize>,
+    /// Regex mode of the last find bar, reused for the next one.
+    search_regex: bool,
 }
 
 impl Frontend {
     fn focused(&self) -> &Pane {
         &self.panes[&self.workspace.focused()]
+    }
+
+    fn focused_mut(&mut self) -> &mut Pane {
+        self.panes
+            .get_mut(&self.workspace.focused())
+            .expect("focused pane exists")
     }
 
     /// Below the tab bar (shown once there are two tabs or more).
@@ -255,6 +306,7 @@ impl Frontend {
                         grid: (size.cols, size.rows),
                         rect: Rect::default(),
                         view: ScreenSnapshot::default(),
+                        search: None,
                     },
                 );
                 Some(id)
@@ -314,6 +366,27 @@ impl Frontend {
         (GridPoint { col, row }, side)
     }
 
+    /// Apply what a key press in the focused pane's find bar asked for.
+    fn search_key(&mut self, outcome: search::KeyOutcome) {
+        use search::KeyOutcome;
+        let pane = self.focused_mut();
+        match outcome {
+            KeyOutcome::Edited => pane.search_edited(),
+            KeyOutcome::Step(older) => pane.search_step(older),
+            KeyOutcome::ToggleRegex => {
+                if let Some(s) = &mut pane.search {
+                    s.regex = !s.regex;
+                    let regex = s.regex;
+                    pane.search_edited();
+                    self.search_regex = regex;
+                }
+            }
+            KeyOutcome::Close => pane.search = None,
+            KeyOutcome::Ignored => return,
+        }
+        self.window.request_redraw();
+    }
+
     /// Log the layout for scripted tests: tabs, panes, sizes, directories.
     fn dump(&self) {
         let tabs = self.workspace.tabs().len();
@@ -341,6 +414,17 @@ impl Frontend {
                     p.session.cwd(),
                     p.label(),
                 );
+                if let Some(s) = &p.search {
+                    log::info!(
+                        "dump:   search query={:?} regex={} matches={} status={:?} focused={:?} top_line={}",
+                        s.query,
+                        s.regex,
+                        s.count(),
+                        s.status(),
+                        s.focused(),
+                        p.view.top_line(),
+                    );
+                }
             }
         }
     }
@@ -364,7 +448,11 @@ impl Frontend {
                     snap.cursor_line,
                 )
             };
-            if id == focus {
+            if let Some(s) = &pane.search {
+                s.highlight(&mut snap);
+                s.draw_bar(&mut snap);
+            }
+            if id == focus && pane.search.is_none() {
                 ime::overlay(&mut snap, &self.preedit, self.preedit_caret);
             }
             frames.push((id, rect, snap, decorations));
@@ -497,6 +585,7 @@ impl App {
                 grid: (cols, rows),
                 rect: Rect::new(0.0, 0.0, w, h),
                 view: ScreenSnapshot::default(),
+                search: None,
             },
         );
         self.ui = Some(Frontend {
@@ -507,6 +596,7 @@ impl App {
             workspace: Workspace::new(id),
             preedit: String::new(),
             preedit_caret: None,
+            search_regex: false,
         });
         Ok(())
     }
@@ -580,6 +670,19 @@ impl App {
                 ui.preedit.clear();
                 ui.relayout();
             }
+            Action::Find => {
+                let regex = ui.search_regex;
+                ui.focused_mut().open_search(regex);
+            }
+            Action::FindStep(older) => {
+                let regex = ui.search_regex;
+                let pane = ui.focused_mut();
+                if pane.search.is_none() {
+                    pane.open_search(regex);
+                } else {
+                    pane.search_step(older);
+                }
+            }
         }
         ui.window.request_redraw();
         true
@@ -632,6 +735,18 @@ impl App {
             }
             script::Step::Dump => ui.dump(),
             script::Step::Wait(_) => {}
+            script::Step::Find(text) => {
+                let regex = ui.search_regex;
+                let pane = ui.focused_mut();
+                pane.open_search(regex);
+                if let Some(s) = &mut pane.search {
+                    s.insert(&text);
+                }
+                pane.search_edited();
+                ui.window.request_redraw();
+            }
+            script::Step::FindRegex => ui.search_key(search::KeyOutcome::ToggleRegex),
+            script::Step::FindClose => ui.search_key(search::KeyOutcome::Close),
         }
     }
 }
@@ -659,7 +774,15 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let Some(ui) = &mut self.ui else { return };
         match event {
-            CoreEvent::Wakeup(_) => ui.window.request_redraw(),
+            CoreEvent::Wakeup(id) => {
+                // Keep an open search current as output arrives.
+                if let Some(pane) = ui.panes.get_mut(&id)
+                    && pane.search.as_ref().is_some_and(search::Search::due)
+                {
+                    pane.refresh_search();
+                }
+                ui.window.request_redraw()
+            }
             CoreEvent::TitleChanged(..) => {
                 ui.update_title();
                 ui.window.request_redraw();
@@ -695,6 +818,14 @@ impl ApplicationHandler<UserEvent> for App {
                     Ime::Preedit(text, caret) => {
                         ui.preedit = text;
                         ui.preedit_caret = caret.map(|(start, _)| start);
+                    }
+                    Ime::Commit(text) if ui.focused().search.is_some() => {
+                        ui.preedit.clear();
+                        ui.preedit_caret = None;
+                        if let Some(s) = &mut ui.focused_mut().search {
+                            s.insert(&text);
+                        }
+                        ui.search_key(search::KeyOutcome::Edited);
                     }
                     Ime::Commit(text) => {
                         ui.preedit.clear();
@@ -845,9 +976,25 @@ impl ApplicationHandler<UserEvent> for App {
                     && let Some(action) =
                         shortcuts::action(code, self.mods, cfg!(target_os = "macos"))
                 {
+                    // Paste goes into an open find bar.
+                    if action == Action::Paste
+                        && let Some(s) = &mut ui.focused_mut().search
+                    {
+                        if let Some(text) = self.clipboard.get_text() {
+                            s.insert(&text);
+                        }
+                        ui.search_key(search::KeyOutcome::Edited);
+                        return;
+                    }
                     if !self.run(action) {
                         el.exit();
                     }
+                    return;
+                }
+                // An open find bar takes the keyboard.
+                if let Some(s) = &mut ui.focused_mut().search {
+                    let outcome = s.key(&event, self.mods);
+                    ui.search_key(outcome);
                     return;
                 }
                 let session = &ui.focused().session;

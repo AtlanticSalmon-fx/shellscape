@@ -324,3 +324,50 @@ fn trimmed_scrollback_keeps_block_lines_valid() {
     s.scroll_to_line(blocks[0].prompt_line);
     assert_ne!(s.snapshot().row_text(0), "$ b1", "trimmed away");
 }
+
+#[cfg(unix)]
+#[test]
+fn search_finds_matches_in_scrollback() {
+    use shellscape_core::{LinePoint, SearchError, SearchQuery, Session};
+    // 5-row screen, so most of these lines are in the scrollback.
+    let s = run_to_exit("printf 'alpha\\nbeta Alpha\\n'; seq 1 20; printf 'a.b axb\\n'");
+    let m = s.search(&SearchQuery::plain("alpha"), 100).unwrap();
+    assert_eq!(m.len(), 2, "smart case: lowercase matches both");
+    assert_eq!(m[0].start, LinePoint { line: 0, col: 0 });
+    assert_eq!(m[0].end, LinePoint { line: 0, col: 4 });
+    assert_eq!(m[1].start, LinePoint { line: 1, col: 5 });
+
+    let m = s.search(&SearchQuery::plain("Alpha"), 100).unwrap();
+    assert_eq!(m.len(), 1, "an uppercase letter makes it case-sensitive");
+
+    // Plain text treats `.` literally; regex mode doesn't.
+    assert_eq!(s.search(&SearchQuery::plain("a.b"), 100).unwrap().len(), 1);
+    assert_eq!(s.search(&SearchQuery::regex("a.b"), 100).unwrap().len(), 2);
+    assert_eq!(
+        s.search(&SearchQuery::regex(r"^1\d$"), 100).unwrap().len(),
+        10
+    );
+
+    // The limit keeps the newest matches.
+    let all = s.search(&SearchQuery::regex(r"\d+"), 100).unwrap();
+    let few = s.search(&SearchQuery::regex(r"\d+"), 3).unwrap();
+    assert_eq!(few, all[all.len() - 3..]);
+
+    assert!(matches!(
+        s.search(&SearchQuery::regex("(unclosed"), 100),
+        Err(SearchError::InvalidPattern(_))
+    ));
+    assert!(s.search(&SearchQuery::plain(""), 100).unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn search_match_wraps_across_lines() {
+    use shellscape_core::{LinePoint, SearchQuery, Session};
+    // 40 columns: the needle straddles the wrap.
+    let s = run_to_exit(&format!("printf '{}needle'", "x".repeat(37)));
+    let m = s.search(&SearchQuery::plain("needle"), 10).unwrap();
+    assert_eq!(m.len(), 1);
+    assert_eq!(m[0].start, LinePoint { line: 0, col: 37 });
+    assert_eq!(m[0].end, LinePoint { line: 1, col: 2 });
+}

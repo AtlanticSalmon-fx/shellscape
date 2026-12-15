@@ -37,6 +37,7 @@ serde = { version = "1", features = ["derive"] }
 toml = "1"
 dirs = "6"
 unicode-width = "0.2"
+regex = "1"
 arboard = { version = "3", default-features = false }
 
 # planned, not yet wired in (kept out of the build until needed):

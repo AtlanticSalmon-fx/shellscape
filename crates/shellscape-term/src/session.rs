@@ -15,8 +15,8 @@ use alacritty_terminal::vte::ansi::{self, Color, CursorShape, NamedColor};
 
 use shellscape_core::{
     BlockId, BlockState, CellFlags, CellSide, CommandBlock, CoreEvent, Cursor, EventSink,
-    GridPoint, MouseMode, RowSource, ScreenCell, ScreenSnapshot, SelectionKind, Session, SessionId,
-    Transport, TransportError, WindowSize,
+    GridPoint, MouseMode, RowSource, ScreenCell, ScreenSnapshot, SearchError, SearchMatch,
+    SearchQuery, SelectionKind, Session, SessionId, Transport, TransportError, WindowSize,
 };
 
 use crate::osc133::{Mark, Scanner};
@@ -747,6 +747,11 @@ impl Session for TermSession {
         for b in &mut st.blocks {
             b.folded = folded && b.foldable();
         }
+    }
+
+    fn search(&self, query: &SearchQuery, limit: usize) -> Result<Vec<SearchMatch>, SearchError> {
+        let st = self.state.lock().unwrap();
+        crate::search::search(&st.term, st.live_top(), query, limit)
     }
 
     fn is_alive(&self) -> bool {
