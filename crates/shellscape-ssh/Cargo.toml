@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 shellscape-core.workspace = true
 russh.workspace = true
+russh-sftp.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 log.workspace = true

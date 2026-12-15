@@ -44,6 +44,15 @@ pub enum SshError {
     },
     #[error("ssh: {0}")]
     Protocol(String),
+    #[error("sftp: {0}")]
+    Sftp(String),
+    #[error("{path}: {source}")]
+    LocalIo {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("cancelled")]
+    Cancelled,
 }
 
 impl From<russh::Error> for SshError {
