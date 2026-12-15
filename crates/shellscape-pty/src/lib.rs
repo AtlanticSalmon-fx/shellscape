@@ -29,6 +29,16 @@ fn pty_size(s: WindowSize) -> PtySize {
     }
 }
 
+/// The process's working directory, unless it is `/` (what an app launched
+/// from Finder/Dock gets), in which case the user's home directory.
+fn default_cwd() -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok();
+    if cwd.as_deref().is_some_and(|p| p.parent().is_some()) {
+        return cwd;
+    }
+    std::env::var_os("HOME").map(PathBuf::from).or(cwd)
+}
+
 /// Whether a locale is already chosen, by our environment or `extra`.
 fn has_locale(extra: &[(String, String)]) -> bool {
     const VARS: [&str; 3] = ["LC_ALL", "LC_CTYPE", "LANG"];
@@ -54,7 +64,7 @@ impl LocalPty {
             }
             None => CommandBuilder::new_default_prog(),
         };
-        if let Some(cwd) = opts.cwd.clone().or_else(|| std::env::current_dir().ok()) {
+        if let Some(cwd) = opts.cwd.clone().or_else(default_cwd) {
             cmd.cwd(cwd);
         }
         cmd.env("TERM", "xterm-256color");
