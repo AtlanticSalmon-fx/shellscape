@@ -1,0 +1,11 @@
+[package]
+name = "shellscape-plugin"
+description = "Plugin API and host. Runtime: wasmtime (WASM components), not wired yet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+shellscape-core.workspace = true
+log.workspace = true
+# wasmtime = { workspace = true }   # added when the host is implemented

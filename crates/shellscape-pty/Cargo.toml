@@ -1,0 +1,10 @@
+[package]
+name = "shellscape-pty"
+description = "Local PTY transport (portable-pty: Unix PTY / Windows ConPTY)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+shellscape-core.workspace = true
+portable-pty.workspace = true

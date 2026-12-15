@@ -1,0 +1,11 @@
+[package]
+name = "shellscape-core"
+description = "UI-agnostic core: session/transport traits, screen model, command blocks, events"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Deliberately tiny dependency set: this crate must never depend on any
+# rendering, windowing, PTY or SSH library.
+[dependencies]
+thiserror.workspace = true

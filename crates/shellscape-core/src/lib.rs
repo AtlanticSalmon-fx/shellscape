@@ -1,0 +1,20 @@
+//! # shellscape-core
+//!
+//! The contract between the terminal engine and every frontend.
+//!
+//! Nothing in here knows about windows, GPUs, PTYs or SSH. A frontend (the
+//! wgpu desktop app, a future TUI/web frontend, tests) only ever talks to the
+//! types in this crate; a backend (local PTY, SSH channel, …) only ever
+//! implements [`Transport`].
+
+pub mod block;
+pub mod event;
+pub mod screen;
+pub mod session;
+pub mod transport;
+
+pub use block::{BlockId, BlockState, CommandBlock};
+pub use event::{CoreEvent, EventSink};
+pub use screen::{CellFlags, Cursor, Rgb, ScreenCell, ScreenSnapshot};
+pub use session::{Session, SessionId};
+pub use transport::{Transport, TransportError, TransportKind, WindowSize};

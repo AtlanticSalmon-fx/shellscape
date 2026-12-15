@@ -1,0 +1,23 @@
+[package]
+name = "shellscape-app"
+description = "Desktop frontend: winit window + wgpu renderer wired to the core engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "shellscape"
+path = "src/main.rs"
+
+[dependencies]
+shellscape-core.workspace = true
+shellscape-term.workspace = true
+shellscape-pty.workspace = true
+shellscape-config.workspace = true
+shellscape-render.workspace = true
+shellscape-plugin.workspace = true
+winit.workspace = true
+pollster.workspace = true
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "shellscape-render"
+description = "GPU renderer: wgpu + glyphon (cosmic-text/swash). Draws core ScreenSnapshots; knows nothing about windows or PTYs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+shellscape-core.workspace = true
+wgpu.workspace = true
+glyphon.workspace = true
+log.workspace = true
+anyhow.workspace = true

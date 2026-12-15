@@ -1,0 +1,385 @@
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use alacritty_terminal::Term;
+use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::{Config, TermMode};
+use alacritty_terminal::vte::ansi::{self, Color, CursorShape, NamedColor};
+
+use shellscape_core::{
+    BlockId, BlockState, CellFlags, CommandBlock, CoreEvent, Cursor, EventSink, ScreenCell,
+    ScreenSnapshot, Session, SessionId, Transport, TransportError, WindowSize,
+};
+
+use crate::osc133::{Mark, Scanner};
+use crate::palette;
+
+#[derive(Debug, Clone)]
+pub struct SessionConfig {
+    pub scrollback: usize,
+    pub size: WindowSize,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            scrollback: 10_000,
+            size: WindowSize::cells(80, 24),
+        }
+    }
+}
+
+struct Dims {
+    cols: usize,
+    rows: usize,
+}
+
+impl Dimensions for Dims {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+
+/// Bridges alacritty's events into core events.
+#[derive(Clone)]
+struct Listener {
+    id: SessionId,
+    sink: Arc<dyn EventSink>,
+    writer: SharedWriter,
+    title: Arc<Mutex<String>>,
+}
+
+impl EventListener for Listener {
+    fn send_event(&self, event: Event) {
+        match event {
+            Event::Title(t) => {
+                *self.title.lock().unwrap() = t.clone();
+                self.sink.send(CoreEvent::TitleChanged(self.id, t));
+            }
+            Event::ResetTitle => {
+                *self.title.lock().unwrap() = String::new();
+                self.sink
+                    .send(CoreEvent::TitleChanged(self.id, String::new()));
+            }
+            Event::Bell => self.sink.send(CoreEvent::Bell(self.id)),
+            Event::ClipboardStore(_, s) => self.sink.send(CoreEvent::ClipboardStore(self.id, s)),
+            // Replies the terminal must send back to the program (DSR, DA, …).
+            Event::PtyWrite(s) => {
+                let mut w = self.writer.lock().unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.flush();
+            }
+            Event::Wakeup => self.sink.send(CoreEvent::Wakeup(self.id)),
+            // TODO: ClipboardLoad, ColorRequest, TextAreaSizeRequest.
+            _ => {}
+        }
+    }
+}
+
+struct State {
+    term: Term<Listener>,
+    blocks: Vec<CommandBlock>,
+    next_block: u64,
+}
+
+impl State {
+    fn cursor_abs_line(&self) -> i64 {
+        let grid = self.term.grid();
+        grid.cursor.point.line.0 as i64 + grid.history_size() as i64
+    }
+
+    fn apply_mark(&mut self, mark: Mark) -> Option<CoreEvent> {
+        let line = self.cursor_abs_line();
+        match mark {
+            Mark::PromptStart => {
+                let id = BlockId(self.next_block);
+                self.next_block += 1;
+                let b = CommandBlock {
+                    id,
+                    state: BlockState::Prompt,
+                    prompt_line: line,
+                    output_line: None,
+                    end_line: None,
+                    command: None,
+                };
+                self.blocks.push(b.clone());
+                Some(CoreEvent::BlockStarted(SessionId(0), b))
+            }
+            Mark::CommandStart => None,
+            Mark::OutputStart => {
+                let b = self.blocks.last_mut()?;
+                b.state = BlockState::Running;
+                b.output_line = Some(line);
+                Some(CoreEvent::BlockUpdated(SessionId(0), b.clone()))
+            }
+            Mark::CommandEnd(code) => {
+                let b = self.blocks.last_mut()?;
+                if matches!(b.state, BlockState::Finished { .. }) {
+                    return None;
+                }
+                b.state = BlockState::Finished { exit_code: code };
+                b.end_line = Some(line);
+                Some(CoreEvent::BlockFinished(SessionId(0), b.id, code))
+            }
+        }
+    }
+}
+
+/// A terminal session: emulator state + transport + reader thread.
+pub struct TermSession {
+    id: SessionId,
+    state: Arc<Mutex<State>>,
+    writer: SharedWriter,
+    transport: Arc<Mutex<Box<dyn Transport>>>,
+    title: Arc<Mutex<String>>,
+    alive: Arc<AtomicBool>,
+}
+
+impl TermSession {
+    pub fn spawn(
+        id: SessionId,
+        mut transport: Box<dyn Transport>,
+        config: SessionConfig,
+        sink: Arc<dyn EventSink>,
+    ) -> Result<Self, TransportError> {
+        let reader = transport.take_reader()?;
+        let writer: SharedWriter = Arc::new(Mutex::new(transport.take_writer()?));
+        transport.resize(config.size)?;
+
+        let title = Arc::new(Mutex::new(String::new()));
+        let listener = Listener {
+            id,
+            sink: sink.clone(),
+            writer: writer.clone(),
+            title: title.clone(),
+        };
+        let term_config = Config {
+            scrolling_history: config.scrollback,
+            ..Config::default()
+        };
+        let dims = Dims {
+            cols: config.size.cols as usize,
+            rows: config.size.rows as usize,
+        };
+        let term = Term::new(term_config, &dims, listener);
+
+        let state = Arc::new(Mutex::new(State {
+            term,
+            blocks: Vec::new(),
+            next_block: 0,
+        }));
+        let alive = Arc::new(AtomicBool::new(true));
+        let transport = Arc::new(Mutex::new(transport));
+
+        {
+            let state = state.clone();
+            let alive = alive.clone();
+            let transport = transport.clone();
+            thread::Builder::new()
+                .name(format!("session-{}-reader", id.0))
+                .spawn(move || reader_loop(id, reader, state, sink, alive, transport))
+                .map_err(TransportError::Io)?;
+        }
+
+        Ok(Self {
+            id,
+            state,
+            writer,
+            transport,
+            title,
+            alive,
+        })
+    }
+}
+
+fn reader_loop(
+    id: SessionId,
+    mut reader: Box<dyn Read + Send>,
+    state: Arc<Mutex<State>>,
+    sink: Arc<dyn EventSink>,
+    alive: Arc<AtomicBool>,
+    transport: Arc<Mutex<Box<dyn Transport>>>,
+) {
+    let mut parser: ansi::Processor = ansi::Processor::new();
+    let mut scanner = Scanner::default();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let bytes = &buf[..n];
+        let marks = scanner.scan(bytes);
+        let mut events = Vec::new();
+        {
+            let mut st = state.lock().unwrap();
+            let mut pos = 0;
+            for (end, mark) in marks {
+                parser.advance(&mut st.term, &bytes[pos..end]);
+                pos = end;
+                if let Some(ev) = st.apply_mark(mark) {
+                    events.push(with_id(ev, id));
+                }
+            }
+            parser.advance(&mut st.term, &bytes[pos..]);
+        }
+        for ev in events {
+            sink.send(ev);
+        }
+        sink.send(CoreEvent::Wakeup(id));
+    }
+    alive.store(false, Ordering::SeqCst);
+    let code = transport.lock().unwrap().try_wait();
+    sink.send(CoreEvent::Exited(id, code));
+}
+
+fn with_id(ev: CoreEvent, id: SessionId) -> CoreEvent {
+    match ev {
+        CoreEvent::BlockStarted(_, b) => CoreEvent::BlockStarted(id, b),
+        CoreEvent::BlockUpdated(_, b) => CoreEvent::BlockUpdated(id, b),
+        CoreEvent::BlockFinished(_, b, c) => CoreEvent::BlockFinished(id, b, c),
+        other => other,
+    }
+}
+
+impl Session for TermSession {
+    fn id(&self) -> SessionId {
+        self.id
+    }
+
+    fn title(&self) -> String {
+        self.title.lock().unwrap().clone()
+    }
+
+    fn write(&self, bytes: &[u8]) -> Result<(), TransportError> {
+        let mut w = self.writer.lock().unwrap();
+        w.write_all(bytes)?;
+        w.flush()?;
+        Ok(())
+    }
+
+    fn resize(&self, size: WindowSize) -> Result<(), TransportError> {
+        if size.cols == 0 || size.rows == 0 {
+            return Ok(());
+        }
+        self.state.lock().unwrap().term.resize(Dims {
+            cols: size.cols as usize,
+            rows: size.rows as usize,
+        });
+        self.transport.lock().unwrap().resize(size)
+    }
+
+    fn snapshot(&self) -> ScreenSnapshot {
+        let st = self.state.lock().unwrap();
+        let term = &st.term;
+        let content = term.renderable_content();
+        let cols = term.columns();
+        let rows = term.screen_lines();
+        let offset = content.display_offset as i32;
+        let colors = content.colors;
+
+        let blank = ScreenCell {
+            ch: ' ',
+            fg: palette::DEFAULT_FG,
+            bg: palette::DEFAULT_BG,
+            flags: CellFlags::default(),
+        };
+        let mut cells = vec![blank; cols * rows];
+
+        for indexed in content.display_iter {
+            let row = indexed.point.line.0 + offset;
+            if row < 0 || row as usize >= rows {
+                continue;
+            }
+            let col = indexed.point.column.0;
+            let cell = indexed.cell;
+            let f = cell.flags;
+
+            let mut fg_color = cell.fg;
+            if f.contains(Flags::BOLD)
+                && let Color::Named(n) = fg_color
+                && (n as usize) < 8
+            {
+                fg_color = Color::Indexed(n as u8 + 8);
+            }
+            let mut fg = palette::resolve(fg_color, colors);
+            let mut bg = palette::resolve(cell.bg, colors);
+            if f.contains(Flags::DIM) {
+                fg = palette::resolve(Color::Named(NamedColor::DimForeground), colors);
+            }
+            if f.contains(Flags::INVERSE) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if f.contains(Flags::HIDDEN) {
+                fg = bg;
+            }
+            cells[row as usize * cols + col] = ScreenCell {
+                ch: cell.c,
+                fg,
+                bg,
+                flags: CellFlags {
+                    bold: f.contains(Flags::BOLD),
+                    italic: f.contains(Flags::ITALIC),
+                    underline: f.intersects(Flags::ALL_UNDERLINES),
+                    strikeout: f.contains(Flags::STRIKEOUT),
+                    wide_spacer: f.contains(Flags::WIDE_CHAR_SPACER),
+                },
+            };
+        }
+
+        let cur_row = content.cursor.point.line.0 + offset;
+        let cursor = Cursor {
+            col: content.cursor.point.column.0 as u16,
+            row: cur_row.max(0) as u16,
+            visible: content.cursor.shape != CursorShape::Hidden
+                && cur_row >= 0
+                && (cur_row as usize) < rows,
+        };
+
+        ScreenSnapshot {
+            cols: cols as u16,
+            rows: rows as u16,
+            cells,
+            cursor,
+            default_bg: palette::resolve(Color::Named(NamedColor::Background), colors),
+            default_fg: palette::resolve(Color::Named(NamedColor::Foreground), colors),
+        }
+    }
+
+    fn blocks(&self) -> Vec<CommandBlock> {
+        self.state.lock().unwrap().blocks.clone()
+    }
+
+    fn scroll(&self, lines: i32) {
+        self.state
+            .lock()
+            .unwrap()
+            .term
+            .scroll_display(Scroll::Delta(lines));
+    }
+
+    fn app_cursor_mode(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .term
+            .mode()
+            .contains(TermMode::APP_CURSOR)
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+}

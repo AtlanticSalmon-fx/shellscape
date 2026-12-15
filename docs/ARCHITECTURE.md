@@ -1,0 +1,96 @@
+# Shellscape 架构
+
+## 设计原则
+
+1. **核心与界面彻底解耦。** 会话、PTY、命令对象、插件 API 都不依赖窗口或 GPU。界面只通过 `shellscape-core` 里的 trait 和数据类型与核心交互。
+2. **本地和 SSH 一视同仁。** 终端引擎只认 `Transport`（一条可读写、可改尺寸的字节流）。本地 PTY 和 SSH 通道都是它的实现，所以命令块、插件、界面在远程主机上表现一致。
+3. **只有一种扩展机制。** 静态设置用 TOML；任何需要逻辑的扩展都走 WASM 插件，不在配置里再嵌一门脚本语言。
+4. **第三方库被关在各自的 crate 里。** `alacritty_terminal` 只出现在 `shellscape-term`，`wgpu/glyphon` 只出现在 `shellscape-render`，`winit` 只出现在 `shellscape-app`。将来替换任何一个，影响范围只有一个 crate。
+
+## 分层
+
+```
+                    ┌────────────────────────────┐
+                    │      shellscape-app        │  winit 窗口、键盘/鼠标、事件循环（薄胶水层）
+                    └──┬──────────┬──────────┬───┘
+                       │          │          │
+        ┌──────────────▼──┐  ┌────▼───────┐  ┌▼─────────────────┐
+        │ shellscape-render│  │ -config    │  │ shellscape-plugin│
+        │ wgpu + glyphon   │  │ TOML       │  │ PluginHost trait │
+        │ (cosmic-text,    │  └────────────┘  │ → wasmtime（待接）│
+        │  swash)          │                  └────────┬─────────┘
+        └────────┬─────────┘                           │
+                 │ 只读 ScreenSnapshot                  │
+        ┌────────▼─────────────────────────────────────▼──┐
+        │                 shellscape-core                  │
+        │ Session / Transport trait · ScreenSnapshot ·     │
+        │ CommandBlock · CoreEvent / EventSink             │
+        │ （仅依赖 thiserror，不依赖任何 UI/PTY/SSH 库）     │
+        └────────▲──────────────────────▲──────────────────┘
+                 │ 实现 Session          │ 实现 Transport
+        ┌────────┴────────┐     ┌───────┴───────┐  ┌───────────────┐
+        │ shellscape-term │     │ shellscape-pty│  │ shellscape-ssh│
+        │ alacritty_      │     │ portable-pty  │  │ russh（待接）  │
+        │ terminal + OSC  │     │ (PTY/ConPTY)  │  └───────────────┘
+        │ 133 命令块识别   │     └───────────────┘
+        └─────────────────┘
+```
+
+| crate | 职责 | 关键依赖 |
+|---|---|---|
+| `shellscape-core` | 前后端之间的契约：`Session`、`Transport`、`ScreenSnapshot`、`CommandBlock`、`CoreEvent` | 无（仅 thiserror） |
+| `shellscape-term` | 终端引擎：把字节流喂给 VT 状态机，产出屏幕快照与命令块，处理终端回复（DSR/DA 等） | alacritty_terminal |
+| `shellscape-pty` | 本地 shell 传输层（Unix PTY / Windows ConPTY） | portable-pty |
+| `shellscape-ssh` | SSH 传输层（占位，接口已定） | russh（待接入） |
+| `shellscape-plugin` | 插件契约：能力（Capability）、命令面板条目、插件动作；当前是空实现 `NullHost` | wasmtime（待接入） |
+| `shellscape-config` | 配置加载，缺项自动用默认值 | serde, toml, dirs |
+| `shellscape-render` | GPU 渲染：单元格背景/光标（自写实例化矩形管线）+ 文字（glyphon） | wgpu 30, glyphon 0.12 |
+| `shellscape-app` | 桌面前端：窗口、输入编码、把一切连起来 | winit 0.30 |
+
+## 数据流
+
+```
+键盘 ──► app::input::encode ──► Session::write ──► Transport(写) ──► shell
+shell ──► Transport(读) ──► term 读线程 ──► OSC133 扫描 + VT 解析 ──► 内部网格
+                                     └──► CoreEvent（Wakeup / Block* / Title / Exited）──► EventSink
+app 收到 Wakeup ──► Session::snapshot() ──► render 绘制
+```
+
+- 引擎在自己的读线程里解析输出，界面线程只在重绘时取一份 `ScreenSnapshot`（已解析好颜色的纯数据）。
+- `EventSink` 由前端实现。桌面版把它桥接到 winit 的 `EventLoopProxy`；测试里直接是一个 channel。
+
+## 命令对象（Command Block）
+
+shell 集成脚本（bash/zsh/fish/pwsh 均有现成实现）会输出 OSC 133 标记：
+
+| 标记 | 含义 | 引擎动作 |
+|---|---|---|
+| `133;A` | 提示符开始 | 新建 block，状态 `Prompt` |
+| `133;B` | 用户开始输入命令 | 暂不处理 |
+| `133;C` | 命令开始执行 | 状态 `Running`，记录输出起始行 |
+| `133;D;<code>` | 命令结束 | 状态 `Finished{exit_code}`，记录结束行 |
+
+行号是含回滚区的绝对行号，界面据此可以做折叠、复制输出、重跑、在块上挂富视图（表格、图片、图表）。这是"命令驱动、图形增强"的核心抓手。
+
+## 已验证
+
+- `cargo build` / `cargo clippy --all-targets` 零警告。
+- `shellscape-term/tests/headless.rs`：无界面启动真实 PTY 与 `/bin/sh`，断言屏幕文本、命令块和退出码 3 被正确识别。
+- `examples/headless`：彩色输出、中文宽字符解析正确。
+- 窗口程序已编译通过；开发环境没有显示器/GPU，**窗口实际运行需在桌面机器上验证**。
+
+## 下一步（建议顺序）
+
+1. 在真机上跑窗口版，修正字体度量、HiDPI、输入法（IME）问题。
+2. 选区、复制粘贴（arboard）、同步更新（DEC 2026）超时处理、鼠标上报。
+3. 附带 shell 集成脚本，自动注入 OSC 133；界面上画出命令块边界。
+4. 多标签/分屏：`SessionManager` 放进 core，界面只做布局。
+5. 命令面板：数据来自 `PluginHost::commands()` 与内置命令。
+6. `shellscape-ssh` 接入 russh；SFTP 通道为文件管理器打底。
+7. `shellscape-plugin` 接入 wasmtime（Component Model + WIT），WIT 接口与现有 Rust 类型一一对应。
+8. 自研轻量 UI 层（面板、列表、表格），挂在 render 之上，仍只读 core 数据。
+
+## 版本锁定说明
+
+- `glyphon 0.12` 绑定 `wgpu 30` 与 `cosmic-text 0.19`，三者需一起升级。
+- `winit` 使用 0.30 稳定版；0.31 目前仍是 beta，等正式版再迁移。
