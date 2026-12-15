@@ -1,0 +1,113 @@
+name: Release
+
+# Push a tag like v0.2.0 to build installers for every platform and publish
+# a GitHub Release whose notes come from that version's CHANGELOG section.
+# Pull requests that touch packaging run the same build without publishing.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - packaging/**
+      - scripts/changelog-section.sh
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PACKAGER_VERSION: 0.11.8
+
+jobs:
+  package:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin, formats: dmg }
+          - { os: macos-latest, target: x86_64-apple-darwin, formats: dmg }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, formats: "wix,nsis" }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, formats: "deb,appimage" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Check tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [[ "v$version" != "$GITHUB_REF_NAME" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match workspace version $version"
+            exit 1
+          fi
+      - name: Install AppImage dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          # libfuse2 runs linuxdeploy; the xkbcommon libs get bundled into the AppImage.
+          sudo apt-get install -y libfuse2 libxkbcommon0 libxkbcommon-x11-0 libxcb-xkb1
+          # cargo-packager saves AppRun as 0764, which appimagetool now rejects;
+          # pre-place it with 0755 so the cached copy is used.
+          d="$HOME/.cache/.cargo-packager/AppImage"
+          mkdir -p "$d"
+          curl -fsSL -o "$d/AppRun-x86_64" https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 755 "$d/AppRun-x86_64"
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked --version ${{ env.CARGO_PACKAGER_VERSION }}
+      - name: Build
+        run: cargo build --release --locked -p shellscape-app --target ${{ matrix.target }}
+      - name: Package
+        working-directory: crates/shellscape-app
+        run: cargo packager --release --target ${{ matrix.target }} --formats ${{ matrix.formats }}
+      - name: Collect installers
+        shell: bash
+        run: |
+          mkdir dist
+          cd target/${{ matrix.target }}/release
+          arch=${{ matrix.target }}; arch=${arch%%-*}
+          for f in *.dmg *.msi *-setup.exe *.deb *.AppImage; do
+            [[ -f "$f" ]] || continue
+            ext="${f##*.}"
+            case "$f" in
+              *-setup.exe) name="Shellscape-${arch}-setup.exe" ;;
+              *) name="Shellscape-${arch}.${ext}" ;;
+            esac
+            cp "$f" "../../../dist/$name"
+          done
+          ls -la ../../../dist
+          test -n "$(ls ../../../dist)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installers-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: GitHub Release
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Release notes from CHANGELOG.md
+        run: scripts/changelog-section.sh "${GITHUB_REF_NAME#v}" > notes.md
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd dist && sha256sum * > SHA256SUMS.txt && cd ..
+          prerelease=""
+          [[ "$GITHUB_REF_NAME" == *-* ]] && prerelease="--prerelease"
+          gh release create "$GITHUB_REF_NAME" dist/* --title "Shellscape ${GITHUB_REF_NAME}" --notes-file notes.md $prerelease

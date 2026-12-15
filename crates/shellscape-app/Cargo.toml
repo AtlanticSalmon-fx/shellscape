@@ -39,3 +39,33 @@ muda.workspace = true
 # Clipboard on Wayland sessions too (X11 works without it).
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 arboard = { workspace = true, features = ["wayland-data-control"] }
+
+# Installers (.dmg / .msi / .deb / .AppImage) via cargo-packager; see docs/RELEASING.md.
+[package.metadata.packager]
+product-name = "Shellscape"
+identifier = "dev.shellscape.Shellscape"
+description = "Cross-platform terminal: commands drive, graphics enhance"
+publisher = "Shellscape"
+homepage = "https://github.com/AtlanticSalmon-fx/shellscape"
+category = "DeveloperTool"
+binaries = [{ path = "shellscape", main = true }]
+# Placeholder icon until a real one is designed.
+icons = [
+    "../../packaging/icons/shellscape-32.png",
+    "../../packaging/icons/shellscape-128.png",
+    "../../packaging/icons/shellscape-256.png",
+    "../../packaging/icons/shellscape.png",
+    "../../packaging/icons/shellscape.ico",
+    "../../packaging/icons/shellscape.icns",
+]
+
+[package.metadata.packager.macos]
+minimum-system-version = "11.0"
+
+# winit loads these with dlopen, so linuxdeploy can't see them; bundle them
+# explicitly. GPU drivers (Vulkan/GL) and Wayland always come from the system.
+[package.metadata.packager.appimage]
+libs = ["libxkbcommon.so.0", "libxkbcommon-x11.so.0", "libxcb-xkb.so.1"]
+
+[package.metadata.packager.deb]
+depends = ["libxkbcommon0", "libxkbcommon-x11-0"]
