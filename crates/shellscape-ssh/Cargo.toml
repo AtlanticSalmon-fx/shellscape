@@ -4,6 +4,7 @@ description = "SSH transport. Runtime: russh, not wired yet"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 shellscape-core.workspace = true

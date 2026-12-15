@@ -22,6 +22,7 @@ Linux 额外依赖：一个可用的 Vulkan 或 OpenGL 驱动，以及 X11/Wayla
 scrollback = 20000
 [font]
 family = "JetBrains Mono"
+cjk_family = "PingFang SC"   # 可选，不填会自动挑一个已安装的中文字体
 size = 15
 [shell]
 program = "/bin/zsh"

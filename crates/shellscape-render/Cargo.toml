@@ -4,6 +4,7 @@ description = "GPU renderer: wgpu + glyphon (cosmic-text/swash). Draws core Scre
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 shellscape-core.workspace = true

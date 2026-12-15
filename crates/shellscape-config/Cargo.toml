@@ -4,6 +4,7 @@ description = "User configuration (TOML), loaded from the platform config dir"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 serde.workspace = true

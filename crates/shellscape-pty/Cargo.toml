@@ -4,6 +4,7 @@ description = "Local PTY transport (portable-pty: Unix PTY / Windows ConPTY)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 shellscape-core.workspace = true

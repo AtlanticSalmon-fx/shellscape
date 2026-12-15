@@ -4,11 +4,11 @@ description = "Terminal emulation engine: alacritty_terminal state machine bound
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 shellscape-core.workspace = true
 alacritty_terminal.workspace = true
-crossbeam-channel.workspace = true
 log.workspace = true
 
 [dev-dependencies]

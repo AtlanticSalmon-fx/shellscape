@@ -25,6 +25,8 @@ use rects::{Rect, RectPipeline};
 #[derive(Debug, Clone)]
 pub struct FontOptions {
     pub family: Option<String>,
+    /// Font for CJK text; `None` = first installed of a built-in list.
+    pub cjk_family: Option<String>,
     /// Size in logical pixels.
     pub size: f32,
     pub line_height: f32,
@@ -34,15 +36,29 @@ impl Default for FontOptions {
     fn default() -> Self {
         Self {
             family: None,
+            cjk_family: None,
             size: 15.0,
             line_height: 1.25,
         }
     }
 }
 
+/// A shaped piece of one row, pinned to a grid column.
+///
+/// Runs of ASCII are shaped together (fast, and the primary monospace font
+/// already matches the grid). Every other character gets its own segment so
+/// that fallback fonts (CJK, emoji, symbols) whose advances do not match the
+/// cell width can never push later text off the grid.
+struct Segment {
+    col: u16,
+    /// Extra x offset to center a glyph inside its cells.
+    offset_x: f32,
+    buffer: Buffer,
+}
+
 struct RowCache {
     key: u64,
-    buffer: Buffer,
+    segments: Vec<Segment>,
 }
 
 pub struct Renderer {
@@ -60,6 +76,7 @@ pub struct Renderer {
     rects: RectPipeline,
 
     font: FontOptions,
+    cjk_family: Option<String>,
     scale: f32,
     cell_w: f32,
     cell_h: f32,
@@ -116,6 +133,11 @@ impl Renderer {
         surface.configure(&device, &config);
 
         let font_system = FontSystem::new();
+        let cjk_family = pick_cjk_family(&font_system, font.cjk_family.as_deref());
+        log::info!(
+            "CJK font: {}",
+            cjk_family.as_deref().unwrap_or("(system fallback)")
+        );
         let cache = Cache::new(&device);
         let viewport = Viewport::new(&device, &cache);
         let mut atlas = TextAtlas::new(&device, &queue, &cache, format);
@@ -135,6 +157,7 @@ impl Renderer {
             rows: Vec::new(),
             rects,
             font,
+            cjk_family,
             scale,
             cell_w: 1.0,
             cell_h: 1.0,
@@ -169,8 +192,10 @@ impl Renderer {
             .and_then(|run| run.glyphs.last().map(|g| g.x + g.w))
             .unwrap_or(metrics.font_size * 6.0)
             / 10.0;
-        self.cell_w = w.max(1.0);
-        self.cell_h = metrics.line_height;
+        // Whole pixels: fractional cells blur backgrounds and accumulate
+        // rounding drift across a row.
+        self.cell_w = w.round().max(1.0);
+        self.cell_h = metrics.line_height.round().max(1.0);
         self.rows.clear();
     }
 
@@ -190,6 +215,20 @@ impl Renderer {
         (self.cell_w, self.cell_h)
     }
 
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Top-left pixel (physical) of a cell; used e.g. to place the IME
+    /// candidate window.
+    pub fn cell_origin(&self, col: u16, row: u16) -> (f32, f32) {
+        let pad = (self.padding * self.scale).round();
+        (
+            pad + col as f32 * self.cell_w,
+            pad + row as f32 * self.cell_h,
+        )
+    }
+
     /// How many cells fit the current surface.
     pub fn grid_size(&self) -> (u16, u16) {
         let pad = self.padding * self.scale * 2.0;
@@ -203,7 +242,7 @@ impl Renderer {
     }
 
     pub fn render(&mut self, snap: &ScreenSnapshot) -> Result<()> {
-        let pad = self.padding * self.scale;
+        let pad = (self.padding * self.scale).round();
         let (cw, ch) = (self.cell_w, self.cell_h);
 
         // --- backgrounds + cursor
@@ -222,6 +261,33 @@ impl Renderer {
                 }
             }
         }
+        let thickness = self.scale.round().max(1.0);
+        for row in 0..snap.rows {
+            for (col, cell) in snap.row(row).iter().enumerate() {
+                let x = pad + col as f32 * cw;
+                let y = pad + row as f32 * ch;
+                if cell.flags.underline {
+                    rects.push(Rect {
+                        x,
+                        y: y + ch - thickness * 2.0,
+                        w: cw,
+                        h: thickness,
+                        color: cell.fg,
+                        alpha: 1.0,
+                    });
+                }
+                if cell.flags.strikeout {
+                    rects.push(Rect {
+                        x,
+                        y: y + (ch / 2.0).round(),
+                        w: cw,
+                        h: thickness,
+                        color: cell.fg,
+                        alpha: 1.0,
+                    });
+                }
+            }
+        }
         if snap.cursor.visible {
             rects.push(Rect {
                 x: pad + snap.cursor.col as f32 * cw,
@@ -233,7 +299,7 @@ impl Renderer {
             });
         }
 
-        // --- text, one shaped buffer per row, re-shaped only when it changes
+        // --- text: per-row segments, re-shaped only when the row changes
         self.update_rows(snap);
         let width = self.config.width;
         let height = self.config.height;
@@ -242,9 +308,10 @@ impl Renderer {
             .iter()
             .take(snap.rows as usize)
             .enumerate()
-            .map(|(i, r)| TextArea {
-                buffer: &r.buffer,
-                left: pad,
+            .flat_map(|(i, r)| r.segments.iter().map(move |seg| (i, seg)))
+            .map(|(i, seg)| TextArea {
+                buffer: &seg.buffer,
+                left: pad + seg.col as f32 * cw + seg.offset_x,
                 top: pad + i as f32 * ch,
                 scale: 1.0,
                 bounds: TextBounds {
@@ -327,62 +394,193 @@ impl Renderer {
 
     fn update_rows(&mut self, snap: &ScreenSnapshot) {
         let metrics = self.metrics();
-        let width = snap.cols as f32 * self.cell_w + self.cell_w;
         let cell_w = self.cell_w;
-        let family_name = self.font.family.clone();
         while self.rows.len() < snap.rows as usize {
-            let mut buffer = Buffer::new(&mut self.font_system, metrics);
-            buffer.set_wrap(Wrap::None);
-            buffer.set_monospace_width(Some(cell_w));
             self.rows.push(RowCache {
                 key: u64::MAX,
-                buffer,
+                segments: Vec::new(),
             });
         }
         for row in 0..snap.rows {
             let cells = snap.row(row);
             let key = hash_row(cells);
-            let cache = &mut self.rows[row as usize];
-            if cache.key == key {
+            if self.rows[row as usize].key == key {
                 continue;
             }
-            cache.key = key;
+            let mut segments = Vec::new();
+            for plan in plan_row(cells) {
+                let family = match (&self.font.family, &self.cjk_family) {
+                    (_, Some(cjk)) if plan.single && plan.spans[0].text.chars().all(is_cjk) => {
+                        Family::Name(cjk)
+                    }
+                    (Some(f), _) => Family::Name(f),
+                    (None, _) => Family::Monospace,
+                };
+                let base = Attrs::new().family(family);
+                let mut buffer = Buffer::new(&mut self.font_system, metrics);
+                buffer.set_wrap(Wrap::None);
+                buffer.set_monospace_width(Some(cell_w));
+                buffer.set_size(
+                    Some(cell_w * (plan.cells as f32 + 2.0)),
+                    Some(metrics.line_height),
+                );
+                let rich = plan.spans.iter().map(|sp| {
+                    let mut a = base.clone().color(to_gcolor(sp.fg));
+                    if sp.bold {
+                        a = a.weight(Weight::BOLD);
+                    }
+                    if sp.italic {
+                        a = a.style(Style::Italic);
+                    }
+                    (sp.text.as_str(), a)
+                });
+                buffer.set_rich_text(rich, &base, Shaping::Advanced, None);
+                buffer.shape_until_scroll(&mut self.font_system, false);
 
-            // Group consecutive cells with identical style into spans.
-            let mut spans: Vec<(String, Rgb, bool, bool)> = Vec::new();
-            for c in cells.iter().filter(|c| !c.flags.wide_spacer) {
-                let style = (c.fg, c.flags.bold, c.flags.italic);
-                match spans.last_mut() {
-                    Some(s) if (s.1, s.2, s.3) == style => s.0.push(c.ch),
-                    _ => spans.push((c.ch.to_string(), style.0, style.1, style.2)),
-                }
+                let offset_x = if plan.single {
+                    let advance = buffer
+                        .layout_runs()
+                        .next()
+                        .and_then(|r| r.glyphs.last().map(|g| g.x + g.w))
+                        .filter(|a| a.is_finite())
+                        .unwrap_or(0.0);
+                    ((plan.cells as f32 * cell_w - advance) / 2.0)
+                        .max(0.0)
+                        .round()
+                } else {
+                    0.0
+                };
+                segments.push(Segment {
+                    col: plan.col,
+                    offset_x,
+                    buffer,
+                });
             }
-            let family = match &family_name {
-                Some(f) => Family::Name(f),
-                None => Family::Monospace,
-            };
-            let base = Attrs::new().family(family);
-            let rich = spans.iter().map(|(text, fg, bold, italic)| {
-                let mut a = base.clone().color(to_gcolor(*fg));
-                if *bold {
-                    a = a.weight(Weight::BOLD);
-                }
-                if *italic {
-                    a = a.style(Style::Italic);
-                }
-                (text.as_str(), a)
-            });
-            cache
-                .buffer
-                .set_size(Some(width), Some(metrics.line_height));
-            cache
-                .buffer
-                .set_rich_text(rich, &base, Shaping::Advanced, None);
-            cache
-                .buffer
-                .shape_until_scroll(&mut self.font_system, false);
+            let cache = &mut self.rows[row as usize];
+            cache.key = key;
+            cache.segments = segments;
         }
     }
+}
+
+/// Preferred CJK fonts, best first. Picking one explicitly matters: left to
+/// itself, font fallback can land on unusable faces (e.g. macOS's
+/// "GB18030 Bitmap", which has no outlines and renders nothing).
+const CJK_FAMILIES: &[&str] = &[
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "Heiti SC",
+    "Microsoft YaHei",
+    "Noto Sans Mono CJK SC",
+    "Noto Sans CJK SC",
+    "Source Han Sans SC",
+    "WenQuanYi Micro Hei",
+];
+
+/// The CJK font the renderer will use: `configured` if installed, else the
+/// first installed entry of the built-in list.
+pub fn pick_cjk_family(fs: &FontSystem, configured: Option<&str>) -> Option<String> {
+    let installed = |name: &str| {
+        fs.db()
+            .faces()
+            .any(|f| f.families.iter().any(|(n, _)| n == name))
+    };
+    configured
+        .into_iter()
+        .chain(CJK_FAMILIES.iter().copied())
+        .find(|n| installed(n))
+        .map(str::to_owned)
+}
+
+/// Han, kana, hangul, CJK punctuation and full-width forms.
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x11FF
+        | 0x2E80..=0x303F
+        | 0x3040..=0x30FF
+        | 0x3100..=0x31FF
+        | 0x3200..=0x33FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xA960..=0xA97F
+        | 0xAC00..=0xD7AF
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F
+        | 0xFF00..=0xFFEF
+        | 0x20000..=0x3FFFF)
+}
+
+struct SpanPlan {
+    text: String,
+    fg: Rgb,
+    bold: bool,
+    italic: bool,
+}
+
+struct SegmentPlan {
+    col: u16,
+    /// Grid cells this segment covers.
+    cells: u16,
+    /// One non-ASCII character, to be centered in its cells.
+    single: bool,
+    spans: Vec<SpanPlan>,
+}
+
+/// Split a row into grid-anchored segments (see [`Segment`]).
+fn plan_row(cells: &[shellscape_core::ScreenCell]) -> Vec<SegmentPlan> {
+    let mut out: Vec<SegmentPlan> = Vec::new();
+    let mut run: Option<SegmentPlan> = None;
+    let flush = |run: &mut Option<SegmentPlan>, out: &mut Vec<SegmentPlan>| {
+        if let Some(r) = run.take()
+            && r.spans.iter().any(|s| s.text.chars().any(|c| c != ' '))
+        {
+            out.push(r);
+        }
+    };
+    for (col, c) in cells.iter().enumerate() {
+        if c.flags.wide_spacer {
+            continue;
+        }
+        let col = col as u16;
+        if c.ch.is_ascii() {
+            let r = run.get_or_insert_with(|| SegmentPlan {
+                col,
+                cells: 0,
+                single: false,
+                spans: Vec::new(),
+            });
+            r.cells += 1;
+            match r.spans.last_mut() {
+                Some(sp) if (sp.fg, sp.bold, sp.italic) == (c.fg, c.flags.bold, c.flags.italic) => {
+                    sp.text.push(c.ch)
+                }
+                _ => r.spans.push(SpanPlan {
+                    text: c.ch.to_string(),
+                    fg: c.fg,
+                    bold: c.flags.bold,
+                    italic: c.flags.italic,
+                }),
+            }
+        } else {
+            flush(&mut run, &mut out);
+            let wide = cells
+                .get(col as usize + 1)
+                .is_some_and(|n| n.flags.wide_spacer);
+            out.push(SegmentPlan {
+                col,
+                cells: if wide { 2 } else { 1 },
+                single: true,
+                spans: vec![SpanPlan {
+                    text: c.ch.to_string(),
+                    fg: c.fg,
+                    bold: c.flags.bold,
+                    italic: c.flags.italic,
+                }],
+            });
+        }
+    }
+    flush(&mut run, &mut out);
+    out
 }
 
 fn hash_row(cells: &[shellscape_core::ScreenCell]) -> u64 {
@@ -417,4 +615,62 @@ pub(crate) fn srgb_to_linear(c: Rgb) -> [f32; 3] {
         }
     };
     [f(c.r), f(c.g), f(c.b)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cjk_detection() {
+        assert!(is_cjk('中') && is_cjk('，') && is_cjk('あ') && is_cjk('한'));
+        assert!(!is_cjk('a') && !is_cjk('😀') && !is_cjk('─'));
+    }
+    use shellscape_core::{CellFlags, ScreenCell};
+
+    fn cell(ch: char, spacer: bool) -> ScreenCell {
+        ScreenCell {
+            ch,
+            fg: Rgb::new(1, 2, 3),
+            bg: Rgb::default(),
+            flags: CellFlags {
+                wide_spacer: spacer,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn wide_chars_are_pinned_to_their_columns() {
+        // "ab中c  " -> [ab] @0, [中] @2 (2 cells), [c] @4; trailing blanks dropped
+        let row = [
+            cell('a', false),
+            cell('b', false),
+            cell('中', false),
+            cell(' ', true),
+            cell('c', false),
+            cell(' ', false),
+            cell(' ', false),
+        ];
+        let plan = plan_row(&row);
+        let got: Vec<_> = plan
+            .iter()
+            .map(|p| {
+                (
+                    p.col,
+                    p.cells,
+                    p.single,
+                    p.spans[0].text.trim_end().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, 2, false, "ab".into()),
+                (2, 2, true, "中".into()),
+                (4, 3, false, "c".into()),
+            ]
+        );
+    }
 }

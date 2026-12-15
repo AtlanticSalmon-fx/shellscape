@@ -379,6 +379,15 @@ impl Session for TermSession {
             .contains(TermMode::APP_CURSOR)
     }
 
+    fn bracketed_paste_mode(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .term
+            .mode()
+            .contains(TermMode::BRACKETED_PASTE)
+    }
+
     fn is_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
     }

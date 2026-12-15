@@ -28,5 +28,8 @@ pub trait Session: Send {
     /// Whether the program asked for application cursor keys (DECCKM).
     fn app_cursor_mode(&self) -> bool;
 
+    /// Whether the program asked for bracketed paste (DECSET 2004).
+    fn bracketed_paste_mode(&self) -> bool;
+
     fn is_alive(&self) -> bool;
 }

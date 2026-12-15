@@ -23,6 +23,8 @@ pub struct Config {
 pub struct FontConfig {
     /// Font family; `None` = system monospace.
     pub family: Option<String>,
+    /// Font for Chinese/Japanese/Korean; `None` = pick an installed one.
+    pub cjk_family: Option<String>,
     pub size: f32,
     pub line_height: f32,
 }
@@ -58,6 +60,7 @@ impl Default for FontConfig {
     fn default() -> Self {
         Self {
             family: None,
+            cjk_family: None,
             size: 15.0,
             line_height: 1.25,
         }

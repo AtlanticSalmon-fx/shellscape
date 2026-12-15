@@ -4,6 +4,7 @@ description = "Plugin API and host. Runtime: wasmtime (WASM components), not wir
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 shellscape-core.workspace = true

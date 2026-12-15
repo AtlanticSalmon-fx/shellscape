@@ -13,7 +13,7 @@ rust-version = "1.88"
 shellscape-core = { path = "crates/shellscape-core" }
 shellscape-term = { path = "crates/shellscape-term" }
 shellscape-pty = { path = "crates/shellscape-pty" }
-shellscape-ssh = { path = "crates/shellscape-ssh" }
+# shellscape-ssh is not used by any crate yet
 shellscape-plugin = { path = "crates/shellscape-plugin" }
 shellscape-config = { path = "crates/shellscape-config" }
 shellscape-render = { path = "crates/shellscape-render" }
@@ -33,10 +33,11 @@ anyhow = "1"
 thiserror = "2"
 log = "0.4"
 env_logger = "0.11"
-crossbeam-channel = "0.5"
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 dirs = "6"
+unicode-width = "0.2"
+arboard = { version = "3", default-features = false }
 
 # planned, not yet wired in (kept out of the build until needed):
 # russh = "0.66"      -> shellscape-ssh

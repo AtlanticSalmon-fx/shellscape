@@ -4,6 +4,7 @@ description = "UI-agnostic core: session/transport traits, screen model, command
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 # Deliberately tiny dependency set: this crate must never depend on any
 # rendering, windowing, PTY or SSH library.

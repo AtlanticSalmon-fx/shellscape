@@ -29,6 +29,16 @@ fn pty_size(s: WindowSize) -> PtySize {
     }
 }
 
+/// Whether a locale is already chosen, by our environment or `extra`.
+fn has_locale(extra: &[(String, String)]) -> bool {
+    const VARS: [&str; 3] = ["LC_ALL", "LC_CTYPE", "LANG"];
+    VARS.iter()
+        .any(|v| std::env::var(v).is_ok_and(|s| !s.is_empty()))
+        || extra
+            .iter()
+            .any(|(k, v)| VARS.contains(&k.as_str()) && !v.is_empty())
+}
+
 fn err(e: impl std::fmt::Display) -> TransportError {
     TransportError::Other(e.to_string())
 }
@@ -48,6 +58,11 @@ impl LocalPty {
             cmd.cwd(cwd);
         }
         cmd.env("TERM", "xterm-256color");
+        // GUI apps often start without a locale (e.g. from Finder on macOS);
+        // a shell in the C locale mangles multi-byte input such as Chinese.
+        if cfg!(unix) && !has_locale(&opts.env) {
+            cmd.env("LANG", "en_US.UTF-8");
+        }
         cmd.env("COLORTERM", "truecolor");
         for (k, v) in &opts.env {
             cmd.env(k, v);

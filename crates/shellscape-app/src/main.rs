@@ -4,6 +4,8 @@
 //! side, `shellscape_core::Session` on the other. All terminal logic lives in
 //! the engine crates.
 
+mod clipboard;
+mod ime;
 mod input;
 
 use std::sync::Arc;
@@ -16,11 +18,11 @@ use shellscape_pty::{LocalPty, PtyOptions};
 use shellscape_render::{FontOptions, Renderer};
 use shellscape_term::{SessionConfig, TermSession};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
-use winit::keyboard::ModifiersState;
-use winit::window::{Window, WindowId};
+use winit::keyboard::{Key, ModifiersState};
+use winit::window::{ImePurpose, Window, WindowId};
 
 const APP_NAME: &str = "shellscape";
 
@@ -29,6 +31,41 @@ struct Frontend {
     renderer: Renderer,
     session: TermSession,
     grid: (u16, u16),
+    /// In-progress IME composition and caret byte offset within it.
+    preedit: String,
+    preedit_caret: Option<usize>,
+}
+
+impl Frontend {
+    fn paste(&mut self, clipboard: &mut clipboard::Clipboard) {
+        let Some(text) = clipboard.get_text() else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        let bytes = clipboard::encode_paste(&text, self.session.bracketed_paste_mode());
+        self.session.scroll(i32::MIN / 2);
+        let _ = self.session.write(&bytes);
+    }
+
+    /// Recompute the grid from the surface + cell size and tell the session
+    /// if it changed. Called on resize and on DPI changes.
+    fn sync_grid(&mut self) {
+        let grid = self.renderer.grid_size();
+        if grid == self.grid {
+            return;
+        }
+        self.grid = grid;
+        let (cw, ch) = self.renderer.cell_size();
+        log::info!("grid {}x{} (cell {cw}x{ch}px)", grid.0, grid.1);
+        let _ = self.session.resize(WindowSize {
+            cols: grid.0,
+            rows: grid.1,
+            cell_width: cw as u16,
+            cell_height: ch as u16,
+        });
+    }
 }
 
 struct App {
@@ -37,6 +74,7 @@ struct App {
     plugins: Box<dyn PluginHost>,
     ui: Option<Frontend>,
     mods: ModifiersState,
+    clipboard: clipboard::Clipboard,
     scroll_accum: f64,
 }
 
@@ -49,11 +87,14 @@ impl App {
                 self.config.window.height,
             ));
         let window = Arc::new(el.create_window(attrs)?);
+        window.set_ime_allowed(true);
+        window.set_ime_purpose(ImePurpose::Terminal);
         let size = window.inner_size();
         let scale = window.scale_factor() as f32;
 
         let font = FontOptions {
             family: self.config.font.family.clone(),
+            cjk_family: self.config.font.cjk_family.clone(),
             size: self.config.font.size,
             line_height: self.config.font.line_height,
         };
@@ -73,6 +114,11 @@ impl App {
             cell_width: cw as u16,
             cell_height: ch as u16,
         };
+        log::info!(
+            "window {}x{}px, scale {scale}, cell {cw}x{ch}px, grid {cols}x{rows}",
+            size.width,
+            size.height
+        );
 
         let pty = LocalPty::spawn(
             PtyOptions {
@@ -95,11 +141,14 @@ impl App {
                 let _ = proxy.send_event(e);
             }),
         )?;
+        log::info!("shell started");
         self.ui = Some(Frontend {
             window,
             renderer,
             session,
             grid: (cols, rows),
+            preedit: String::new(),
+            preedit_caret: None,
         });
         Ok(())
     }
@@ -129,6 +178,7 @@ impl ApplicationHandler<CoreEvent> for App {
             CoreEvent::BlockFinished(_, id, code) => {
                 log::info!("command block {id:?} finished with {code:?}")
             }
+            CoreEvent::ClipboardStore(_, text) => self.clipboard.set_text(&text),
             CoreEvent::Exited(..) => el.exit(),
             _ => {}
         }
@@ -140,24 +190,61 @@ impl ApplicationHandler<CoreEvent> for App {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(size) => {
                 ui.renderer.resize(size.width, size.height);
-                let grid = ui.renderer.grid_size();
-                if grid != ui.grid {
-                    ui.grid = grid;
-                    let (cw, ch) = ui.renderer.cell_size();
-                    let _ = ui.session.resize(WindowSize {
-                        cols: grid.0,
-                        rows: grid.1,
-                        cell_width: cw as u16,
-                        cell_height: ch as u16,
-                    });
-                }
+                ui.sync_grid();
                 ui.window.request_redraw();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                log::info!("scale factor changed to {scale_factor}");
                 ui.renderer.set_scale(scale_factor as f32);
+                ui.sync_grid();
+                ui.window.request_redraw();
             }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+            WindowEvent::Ime(ime) => {
+                match ime {
+                    Ime::Preedit(text, caret) => {
+                        ui.preedit = text;
+                        ui.preedit_caret = caret.map(|(start, _)| start);
+                    }
+                    Ime::Commit(text) => {
+                        ui.preedit.clear();
+                        ui.preedit_caret = None;
+                        ui.session.scroll(i32::MIN / 2);
+                        let _ = ui.session.write(text.as_bytes());
+                    }
+                    Ime::Disabled => {
+                        ui.preedit.clear();
+                        ui.preedit_caret = None;
+                    }
+                    Ime::Enabled => {}
+                }
+                ui.window.request_redraw();
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right | MouseButton::Middle,
+                ..
+            } => ui.paste(&mut self.clipboard),
+            // While composing, keys belong to the IME, not the program.
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed && ui.preedit.is_empty() =>
+            {
+                // App shortcuts: Cmd+V on macOS, Ctrl+Shift+V elsewhere.
+                let shortcut = if cfg!(target_os = "macos") {
+                    self.mods.super_key()
+                } else {
+                    self.mods.control_key() && self.mods.shift_key()
+                };
+                if shortcut {
+                    if let Key::Character(c) = &event.logical_key {
+                        if c.eq_ignore_ascii_case("v") {
+                            ui.paste(&mut self.clipboard);
+                        } else if cfg!(target_os = "macos") && c.eq_ignore_ascii_case("q") {
+                            el.exit();
+                        }
+                    }
+                    return;
+                }
                 if let Some(bytes) = input::encode(&event, self.mods, ui.session.app_cursor_mode())
                 {
                     ui.session.scroll(i32::MIN / 2); // jump back to the bottom on input
@@ -178,10 +265,18 @@ impl ApplicationHandler<CoreEvent> for App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                let snap = ui.session.snapshot();
+                let mut snap = ui.session.snapshot();
+                ime::overlay(&mut snap, &ui.preedit, ui.preedit_caret);
                 if let Err(e) = ui.renderer.render(&snap) {
                     log::error!("render: {e:#}");
                 }
+                // Keep the IME candidate window next to the cursor.
+                let (x, y) = ui.renderer.cell_origin(snap.cursor.col, snap.cursor.row);
+                let (cw, ch) = ui.renderer.cell_size();
+                ui.window.set_ime_cursor_area(
+                    PhysicalPosition::new(x as f64, y as f64),
+                    PhysicalSize::new(cw as f64, ch as f64),
+                );
             }
             _ => {}
         }
@@ -199,6 +294,7 @@ fn main() -> Result<()> {
         ui: None,
         mods: ModifiersState::empty(),
         scroll_accum: 0.0,
+        clipboard: clipboard::Clipboard::new(),
     };
     event_loop.run_app(&mut app)?;
     Ok(())
