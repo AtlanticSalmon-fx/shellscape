@@ -40,7 +40,29 @@ fn default_cwd() -> Option<PathBuf> {
     if cwd.as_deref().is_some_and(|p| p.parent().is_some()) {
         return cwd;
     }
-    std::env::var_os("HOME").map(PathBuf::from).or(cwd)
+    home_dir().or(cwd)
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+/// The shell to start when none is configured: `$SHELL` on Unix (via
+/// portable-pty's default). On Windows, PowerShell 7 if installed, then
+/// Windows PowerShell, like Windows Terminal; `cmd.exe` as a last resort.
+fn default_shell() -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let path = std::env::var_os("PATH")?;
+    ["pwsh.exe", "powershell.exe"].into_iter().find_map(|exe| {
+        std::env::split_paths(&path)
+            .map(|d| d.join(exe))
+            .find(|p| p.is_file())
+            .map(|p| p.to_string_lossy().into_owned())
+    })
 }
 
 /// Whether a locale is already chosen, by our environment or `extra`.
@@ -60,7 +82,8 @@ fn err(e: impl std::fmt::Display) -> TransportError {
 impl LocalPty {
     pub fn spawn(opts: PtyOptions, size: WindowSize) -> Result<Self, TransportError> {
         let pair = native_pty_system().openpty(pty_size(size)).map_err(err)?;
-        let mut cmd = match &opts.program {
+        let program = opts.program.clone().or_else(default_shell);
+        let mut cmd = match &program {
             Some(p) => {
                 let mut c = CommandBuilder::new(p);
                 c.args(&opts.args);
@@ -69,12 +92,11 @@ impl LocalPty {
             None => CommandBuilder::new_default_prog(),
         };
         if opts.shell_integration {
-            let shell = opts
-                .program
+            let shell = program
                 .clone()
                 .or_else(|| std::env::var("SHELL").ok())
                 .unwrap_or_default();
-            integration::apply(&mut cmd, &shell);
+            integration::apply(&mut cmd, &shell, !opts.args.is_empty());
         }
         if let Some(cwd) = opts.cwd.clone().or_else(default_cwd) {
             // Shells trust $PWD when it names the same directory, so a

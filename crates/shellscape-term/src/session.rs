@@ -404,6 +404,14 @@ impl State {
             }
             Mark::CommandStart => None,
             Mark::OutputStart(command) => {
+                // Shells that mark the start before the newline after the
+                // command (PowerShell's Enter handler) leave the cursor on
+                // the command line: output starts on the next one.
+                let line = if self.term.grid().cursor.point.column.0 > 0 {
+                    line + 1
+                } else {
+                    line
+                };
                 let b = self.blocks.last_mut()?;
                 b.state = BlockState::Running;
                 b.output_line = Some(line);

@@ -1,3 +1,7 @@
+// A GUI app on Windows: no console window behind it (release builds;
+// debug builds keep one for logs).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 //! shellscape desktop frontend.
 //!
 //! This crate is deliberately thin glue: window + input + renderer on one
@@ -364,7 +368,7 @@ impl Pane {
 }
 
 fn dirs_home() -> Option<String> {
-    std::env::var("HOME").ok()
+    dirs::home_dir().map(|h| h.to_string_lossy().replace('\\', "/"))
 }
 
 fn expand_home(p: &str) -> std::path::PathBuf {
@@ -394,9 +398,15 @@ fn tab_label(running: Option<&str>, cwd: Option<&str>, home: Option<&str>, title
     if let Some(cmd) = running
         && let Some(prog) = cmd.split_whitespace().next()
     {
-        return prog.rsplit('/').next().unwrap_or(prog).to_owned();
+        let name = prog.rsplit(['/', '\\']).next().unwrap_or(prog);
+        let name = name
+            .strip_suffix(".exe")
+            .or_else(|| name.strip_suffix(".EXE"))
+            .unwrap_or(name);
+        return name.to_owned();
     }
     if let Some(dir) = cwd {
+        let dir = &dir.replace('\\', "/");
         if home.is_some_and(|h| h.trim_end_matches('/') == dir.trim_end_matches('/')) {
             return "~".into();
         }
@@ -1044,6 +1054,18 @@ impl App {
                     self.clipboard.set_text(&text);
                 }
             }
+            Action::CopyOrInterrupt => match pane.session.selection_text() {
+                // Windows Terminal habit: Ctrl+C copies a selection, else
+                // it is Ctrl+C for the program.
+                Some(text) => {
+                    self.clipboard.set_text(&text);
+                    pane.session.clear_selection();
+                }
+                None => {
+                    pane.session.scroll(i32::MIN / 2);
+                    let _ = pane.session.write(b"\x03");
+                }
+            },
             Action::CopyLastOutput => {
                 if let Some(text) = blocks::last_finished(&pane.session.blocks())
                     .and_then(|id| pane.session.block_output(id))
@@ -1954,5 +1976,10 @@ mod tests {
         assert_eq!(tab_label(None, Some("/"), home, "t"), "/");
         assert_eq!(tab_label(None, None, home, "user@host: ~"), "user@host: ~");
         assert_eq!(tab_label(None, None, home, ""), "shell");
+        // Windows paths and programs.
+        let home = Some("C:/Users/x");
+        assert_eq!(tab_label(Some(r"C:\tools\vim.exe a.txt"), None, home, ""), "vim");
+        assert_eq!(tab_label(None, Some(r"C:\Users\x"), home, ""), "~");
+        assert_eq!(tab_label(None, Some("C:/Users/x/src"), home, ""), "src");
     }
 }

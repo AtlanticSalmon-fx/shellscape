@@ -207,7 +207,8 @@ impl Renderer {
         };
         surface.configure(&device, &config);
 
-        let font_system = FontSystem::new();
+        let mut font_system = FontSystem::new();
+        pick_default_monospace(&mut font_system);
         let requested = font.clone();
         let font = FontOptions {
             family: resolve_family(&font_system, font.family.as_deref()),
@@ -1048,6 +1049,37 @@ pub fn resolve_family(fs: &FontSystem, name: Option<&str>) -> Option<String> {
             log::warn!("font {name:?} is not installed; using the system monospace font");
             None
         }
+    }
+}
+
+/// Monospace families tried, in order, when the config names no font.
+const DEFAULT_MONOSPACE: &[&str] = if cfg!(target_os = "macos") {
+    &["Menlo", "SF Mono", "Monaco"]
+} else if cfg!(windows) {
+    &["Cascadia Mono", "Consolas", "Lucida Console", "Courier New"]
+} else {
+    &[
+        "DejaVu Sans Mono",
+        "Noto Sans Mono",
+        "Liberation Mono",
+        "Ubuntu Mono",
+        "Cantarell Mono",
+    ]
+};
+
+/// cosmic-text maps the generic monospace family to "Noto Sans Mono",
+/// which Windows and macOS do not ship. Point it at the platform's usual
+/// terminal font instead.
+fn pick_default_monospace(fs: &mut FontSystem) {
+    let installed = |name: &str| {
+        fs.db()
+            .faces()
+            .any(|f| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)))
+    };
+    if let Some(name) = DEFAULT_MONOSPACE.iter().find(|n| installed(n)) {
+        let name = name.to_string();
+        log::info!("default monospace font: {name}");
+        fs.db_mut().set_monospace_family(name);
     }
 }
 

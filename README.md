@@ -25,6 +25,11 @@ scripts/bundle-macos.sh --install  # 同时安装到 ~/Applications，可从启�
 
 Linux 额外依赖：一个可用的 Vulkan 或 OpenGL 驱动，以及 X11/Wayland 开发库（多数桌面发行版已自带）。
 
+### Windows 和 Linux
+
+- **Windows**：默认 shell 是 PowerShell 7（`pwsh.exe`），没装就用系统自带的 Windows PowerShell；通过 ConPTY 运行。命令块、当前目录、退出码同样可用（自动加载 PowerShell 集成脚本）。`Ctrl+C` 有选中文字时复制、否则中断命令，`Ctrl+V` 粘贴。默认字体依次尝试 Cascadia Mono、Consolas。Release 版不弹出控制台窗口。
+- **Linux**：默认字体依次尝试 DejaVu Sans Mono、Noto Sans Mono、Liberation Mono；剪贴板在 X11 和 Wayland 下都能用。
+
 ## 配置
 
 配置文件在 `~/.config/shellscape/config.toml`（Windows 是 `%APPDATA%\shellscape\config.toml`；也可以用环境变量 `SHELLSCAPE_CONFIG` 指定）。保存后立即生效，不用重启：颜色、字体、边距、快捷键马上变；shell 和回滚行数对新开的标签页生效。写错了会在右下角提示，并继续用上一份正确的设置。

@@ -146,8 +146,13 @@ fn parse(body: &[u8]) -> Option<Mark> {
     if let Some(url) = body.strip_prefix("7;") {
         // file://host/path: drop the scheme and host, keep the path.
         let path = url.strip_prefix("file://")?;
-        let path = &path[path.find('/')?..];
-        return Some(Mark::Cwd(percent_decode(path)));
+        let path = percent_decode(&path[path.find('/')?..]);
+        // Windows: file://host/C:/Users/x -> C:/Users/x
+        let b = path.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            return Some(Mark::Cwd(path[1..].to_string()));
+        }
+        return Some(Mark::Cwd(path));
     }
     let rest = body.strip_prefix("133;")?;
     let mut parts = rest.split(';');
@@ -193,6 +198,8 @@ mod tests {
         let mut s = Scanner::default();
         let m = s.scan(b"\x1b]7;file://mac.local/Users/x/my%20dir\x07");
         assert_eq!(m, vec![(38, Mark::Cwd("/Users/x/my dir".into()))]);
+        let m = s.scan(b"\x1b]7;file://PC/C:/Users/x/My%20Docs\x07");
+        assert_eq!(m[0].1, Mark::Cwd("C:/Users/x/My Docs".into()));
     }
 
     #[test]

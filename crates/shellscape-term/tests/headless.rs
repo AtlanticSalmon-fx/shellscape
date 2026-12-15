@@ -495,3 +495,16 @@ fn clear_scrollback_keeps_the_cursor_line() {
         "nothing left to scroll to"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn output_start_before_the_newline_counts_from_the_next_line() {
+    use shellscape_core::Session;
+    // PowerShell style: C is written while the cursor is still after the
+    // typed command, then the newline, then output.
+    let script = r#"printf '\033]133;A\007PS> dir\033]133;C\007\r\nout1\r\nout2\r\n\033]133;D;0\007\033]133;A\007PS> '"#;
+    let s = run_to_exit(script);
+    let b = &s.blocks()[0];
+    assert_eq!(b.output_line, Some(1));
+    assert_eq!(s.block_output(b.id).as_deref(), Some("out1\nout2"));
+}

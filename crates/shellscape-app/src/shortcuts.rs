@@ -13,6 +13,8 @@ use winit::keyboard::{KeyCode, ModifiersState};
 pub enum Action {
     Paste,
     Copy,
+    /// Copy the selection if there is one, else send Ctrl+C (Windows).
+    CopyOrInterrupt,
     CopyLastOutput,
     Quit,
     /// Jump to the previous (`true`) or next prompt.
@@ -44,6 +46,7 @@ pub enum Action {
 const NAMES: &[(&str, Action)] = &[
     ("paste", Action::Paste),
     ("copy", Action::Copy),
+    ("copy-or-interrupt", Action::CopyOrInterrupt),
     ("copy-last-output", Action::CopyLastOutput),
     ("quit", Action::Quit),
     ("prompt-up", Action::JumpPrompt(true)),
@@ -289,6 +292,11 @@ fn defaults(mac: bool) -> Vec<(String, Action)> {
         v.push(("cmd+shift+[".into(), Action::CycleTab(-1)));
         v.push(("cmd+shift+]".into(), Action::CycleTab(1)));
     } else {
+        if cfg!(windows) {
+            // Windows Terminal: Ctrl+C copies a selection, Ctrl+V pastes.
+            v.push(("ctrl+c".into(), Action::CopyOrInterrupt));
+            v.push(("ctrl+v".into(), Action::Paste));
+        }
         // Windows Terminal / GNOME Terminal habits.
         v.push(("ctrl+shift+k".into(), Action::ClearScrollback));
         v.push(("ctrl+=".into(), Action::FontSize(1)));
@@ -510,8 +518,10 @@ mod tests {
             let km = Keymap::new(mac, &user, &mut Vec::new());
             for (name, a) in NAMES {
                 let Some(accel) = km.accelerator(*a) else {
+                    // copy-or-interrupt is only bound by default on Windows.
                     assert!(
-                        matches!(a, Action::Quit | Action::ToggleFoldAll) && !mac,
+                        matches!(a, Action::CopyOrInterrupt)
+                            || matches!(a, Action::Quit | Action::ToggleFoldAll) && !mac,
                         "{name} has no shortcut (mac: {mac})"
                     );
                     continue;
