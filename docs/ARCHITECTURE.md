@@ -43,6 +43,7 @@
 | `shellscape-pty` | 本地 shell 传输层（Unix PTY / Windows ConPTY） | portable-pty |
 | `shellscape-ssh` | SSH：解析 `~/.ssh/config`、连接与认证（agent/密钥/密码，known_hosts 校验）、远程 shell 作为 `Transport`、exec 通道 | russh（ring 后端）, tokio |
 | `shellscape-plugin` | 插件契约：能力（Capability）、命令面板条目、插件动作；当前是空实现 `NullHost` | wasmtime（待接入） |
+| `shellscape-table` | 把命令块输出识别成表格（ls、ps、docker ps、kubectl、df、JSON、CSV），排序、筛选、行操作；纯数据，不依赖界面 | serde_json |
 | `shellscape-config` | 配置加载，缺项自动用默认值 | serde, toml, dirs |
 | `shellscape-render` | GPU 渲染：单元格背景/光标（自写实例化矩形管线）+ 文字（glyphon） | wgpu 30, glyphon 0.12 |
 | `shellscape-app` | 桌面前端：窗口、输入编码、把一切连起来 | winit 0.30 |
@@ -85,6 +86,15 @@ shell 集成脚本（bash/zsh/fish/pwsh 均有现成实现）会输出 OSC 133 �
 ### 折叠
 
 折叠状态存在 block 上（`CommandBlock::folded`），由引擎负责排版：`ScreenSnapshot::sources` 说明视图里每一行来自哪一个绝对行，被折叠的输出 `start..end` 合成一行 `RowSource::Fold`（单元格留空，由前端画摘要）。视图以底部为锚点向上取行，跳过折叠区；滚动、`scroll_to_line`、选区坐标都按视图行计算，所以一个折叠区只算一行。折叠只作用于主屏，全屏程序（备用屏）不受影响。鼠标上报仍按程序看到的真实屏幕坐标换算。
+
+## 命令输出变表格
+
+`shellscape-table::detect(command, output)` 拿命令块的命令行（作提示）和输出文本，认出来就返回 `Table`（列、列类型、行），认不出返回 `None`，界面就不打扰。识别顺序：先按命令名（`ls`、`ps`、`docker`/`podman`、`kubectl`、`df`/`free`），再按内容（JSON / JSON Lines、`ls -l` 形状、CSV/TSV）。经过 `grep` 等会丢表头的管道时不按命令名识别；`head`/`sort`/`less` 不影响。
+
+- 列类型（数字、大小 `1.2G`、`ls` 时间、文本）自动推断，排序按类型比较，空值总在最后；文本按"自然顺序"（`file2` < `file10`）。
+- `TableView` 保存排序和筛选，不改动原表。筛选语法：`nginx`、`user:root`、`%cpu>5`、`size>=1G`、`-idle`、`"两个 词"`。
+- `row_actions` 给出每行可做的事：进程结束/强制结束、文件打开/进入目录、容器日志/进入/重启/停止、镜像运行/删除、kubectl 详情/日志、复制。动作是数据，带 `destructive` 标记，由界面决定是否二次确认；命令里的参数都经过 shell 引号处理。
+- 原始输出始终留在终端里，表格只是它的另一种视图。
 
 ## 已验证
 

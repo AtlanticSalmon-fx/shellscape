@@ -17,6 +17,7 @@ shellscape-ssh = { path = "crates/shellscape-ssh" }
 shellscape-plugin = { path = "crates/shellscape-plugin" }
 shellscape-config = { path = "crates/shellscape-config" }
 shellscape-render = { path = "crates/shellscape-render" }
+shellscape-table = { path = "crates/shellscape-table" }
 
 # terminal core
 alacritty_terminal = "0.26"
@@ -34,6 +35,7 @@ thiserror = "2"
 log = "0.4"
 env_logger = "0.11"
 serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
 toml = "1"
 dirs = "6"
 unicode-width = "0.2"

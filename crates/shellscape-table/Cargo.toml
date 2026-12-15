@@ -1,0 +1,11 @@
+[package]
+name = "shellscape-table"
+description = "Recognise tabular command output (ls, ps, docker ps, JSON, CSV) and sort/filter it, UI-agnostic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde_json = { workspace = true }
+unicode-width.workspace = true
