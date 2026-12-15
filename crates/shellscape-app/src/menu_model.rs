@@ -141,6 +141,7 @@ pub fn menubar(keys: &Keymap, hosts: &[String]) -> Vec<(&'static str, Vec<Entry>
             vec![
                 item("palette", "命令面板…", keys),
                 item("history", "历史命令…", keys),
+                item("welcome", "新手引导…", keys),
                 Separator,
                 item("prev-prompt", "上一个提示符", keys),
                 item("next-prompt", "下一个提示符", keys),
@@ -251,6 +252,7 @@ fn keywords(id: &str) -> &'static str {
         "fold" | "fold-all" => "collapse expand unfold output",
         "prev-prompt" | "next-prompt" => "jump command block",
         "palette" => "command search",
+        "welcome" => "welcome tour onboarding help tips 欢迎 帮助 入门",
         "action:clear" => "clear cls reset scrollback buffer",
         "action:font-bigger" | "action:font-smaller" | "action:font-reset" => "zoom font size",
         "table" => "table grid sort filter ls ps docker json csv",
@@ -336,7 +338,11 @@ mod tests {
                     }
                     let a = action(&id).unwrap_or_else(|| panic!("{id} has no action"));
                     assert_eq!(accel, keys.accelerator(a), "{id}");
-                    assert!(accel.is_some(), "{id} should show a shortcut");
+                    // The tour is opened rarely; it needs no key of its own.
+                    assert!(
+                        accel.is_some() || id == "welcome",
+                        "{id} should show a shortcut"
+                    );
                 }
             }
         }

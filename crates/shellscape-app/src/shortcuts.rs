@@ -38,6 +38,8 @@ pub enum Action {
     OpenPalette,
     /// Search the shared command history.
     History,
+    /// The first-launch tour.
+    Welcome,
     /// Clear the scrollback and screen above the cursor line.
     ClearScrollback,
     /// Font size: bigger (1), smaller (-1) or back to the config (0).
@@ -80,6 +82,7 @@ const NAMES: &[(&str, Action)] = &[
     ("find-prev", Action::FindStep(false)),
     ("palette", Action::OpenPalette),
     ("history", Action::History),
+    ("welcome", Action::Welcome),
     ("clear", Action::ClearScrollback),
     ("font-bigger", Action::FontSize(1)),
     ("font-smaller", Action::FontSize(-1)),
@@ -525,7 +528,7 @@ mod tests {
                 let Some(accel) = km.accelerator(*a) else {
                     // copy-or-interrupt is only bound by default on Windows.
                     assert!(
-                        matches!(a, Action::CopyOrInterrupt)
+                        matches!(a, Action::CopyOrInterrupt | Action::Welcome)
                             || matches!(a, Action::Quit | Action::ToggleFoldAll) && !mac,
                         "{name} has no shortcut (mac: {mac})"
                     );

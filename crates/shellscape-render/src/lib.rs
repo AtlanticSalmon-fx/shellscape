@@ -21,7 +21,7 @@ use glyphon::{
 use std::collections::HashMap;
 
 use shellscape_core::{Rect as Area, Rgb, ScreenSnapshot};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use rects::{Rect, RectPipeline};
 
@@ -700,14 +700,15 @@ impl Renderer {
                     alpha: 0.35,
                 });
             }
-            let hint_cells = hint.as_deref().map_or(0, |h| h.chars().count() + 2);
+            let hint_cells = hint.as_deref().map_or(0, |h| h.width() + 2);
             let max = ((pw - 2.0 * pad_x) / cw) as usize;
             let label = truncate(label, max.saturating_sub(hint_cells));
             let buf = self.shape_line(&label, fg, pw - 2.0 * pad_x);
             self.palette_text
                 .push((buf, x + pad_x, text_y(row) + ch * 0.25));
             if let Some(hint) = hint {
-                let hw = hint.chars().count() as f32 * cw;
+                // Display width: CJK hints (history's directories) take two cells.
+                let hw = hint.width() as f32 * cw;
                 // Dimmed, but less so on the highlighted row so it stays
                 // readable against the accent.
                 let dim = if i == p.selected { 0.85 } else { 0.55 };

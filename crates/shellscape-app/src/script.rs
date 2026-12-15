@@ -114,6 +114,7 @@ pub fn parse_step(s: &str) -> Result<Step, String> {
         "find-close" => Step::FindClose,
         "palette" => Step::Action(Action::OpenPalette),
         "history" => Step::Action(Action::History),
+        "welcome" => Step::Action(Action::Welcome),
         "palette-query" => Step::PaletteQuery(arg.unwrap_or_default().to_owned()),
         "palette-run" => Step::PaletteRun,
         "accept-suggestion" => Step::AcceptSuggestion,

@@ -29,6 +29,7 @@ mod search;
 mod shortcuts;
 mod table;
 mod upload;
+mod welcome;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -879,6 +880,15 @@ impl Frontend {
         self.window.request_redraw();
     }
 
+    /// The first-launch tour (see `welcome`).
+    fn open_welcome(&mut self, keys: &Keymap) {
+        let mut p = palette::Palette::new(welcome::items(keys));
+        p.placeholder = welcome::PLACEHOLDER;
+        self.palette = Some(p);
+        self.preedit.clear();
+        self.window.request_redraw();
+    }
+
     /// Type a dropped file's path (shell-quoted) into the focused pane.
     fn drop_file(&self, path: &str) {
         let pane = self.focused();
@@ -1253,6 +1263,10 @@ impl App {
         });
         if let Some(ui) = &mut self.ui {
             ui.relayout();
+            if welcome::first_launch() {
+                log::info!("first launch: showing the tour");
+                ui.open_welcome(&self.keymap);
+            }
         }
         if let Some(msg) = self.apply_hotkey() {
             self.show_notice(notice::Notice::new(msg, true));
@@ -1380,6 +1394,11 @@ impl App {
                     ui.window.request_redraw();
                 }
             }
+            Action::Welcome => {
+                if ui.palette.take().is_none() {
+                    ui.open_welcome(&self.keymap);
+                }
+            }
             Action::ClearScrollback => {
                 let pane = ui.focused_mut();
                 pane.session.clear_scrollback();
@@ -1447,7 +1466,33 @@ impl App {
                 let _ = pane.session.write(cmd.as_bytes());
                 return;
             }
+            if let Some(step) = welcome::step(&id) {
+                self.welcome_step(step);
+                return;
+            }
             self.menu_item(el, &id);
+        }
+    }
+
+    fn welcome_step(&mut self, step: welcome::Step) {
+        let Some(ui) = &mut self.ui else { return };
+        match step {
+            welcome::Step::TryTable => {
+                let pane = ui.focused();
+                pane.session.scroll(i32::MIN / 2);
+                let _ = pane.session.write(b"ls -la\r");
+            }
+            welcome::Step::Ssh => {
+                ui.open_palette(&self.keymap);
+                if let Some(p) = &mut ui.palette {
+                    p.set_query("ssh");
+                }
+            }
+            welcome::Step::Config => match &self.config_path {
+                Some(path) => links::open(&links::Openable::File(path.clone())),
+                None => self.show_notice(notice::Notice::new("找不到配置目录", true)),
+            },
+            welcome::Step::Tip => {}
         }
     }
 
