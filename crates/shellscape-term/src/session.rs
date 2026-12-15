@@ -111,6 +111,29 @@ struct State {
     clearing: bool,
     cwd: Option<String>,
     theme: Theme,
+    /// Block positions taken when the alternate screen was entered. While
+    /// it is up the main screen can't be read but still reflows on resize,
+    /// so the blocks are re-placed from these once it comes back.
+    alt_anchors: Option<Anchors>,
+    /// The window was resized while the alternate screen was up.
+    alt_resized: bool,
+}
+
+/// Where a block mark sits in terms that survive reflow: the logical
+/// (unwrapped) line counted from the top of the scrollback, and the
+/// column offset into it.
+#[derive(Debug, Clone, Copy)]
+struct Anchor {
+    logical: usize,
+    offset: usize,
+}
+
+#[derive(Debug)]
+struct Anchors {
+    /// Per block id: prompt, output and end lines.
+    marks: Vec<(BlockId, [Option<Anchor>; 3])>,
+    /// Logical lines in the main screen and scrollback at the time.
+    total: usize,
 }
 
 /// Headroom above the configured scrollback. Every parser step is at most
@@ -136,6 +159,17 @@ impl State {
     /// scrollback ourselves so `evicted` stays exact.
     fn advance(&mut self, bytes: &[u8]) {
         self.parser.advance(&mut self.term, bytes);
+        if !self.term.mode().contains(TermMode::ALT_SCREEN)
+            && let Some(anchors) = self.alt_anchors.take()
+            && std::mem::take(&mut self.alt_resized)
+        {
+            self.place(&anchors);
+        }
+        self.trim();
+    }
+
+    /// Drop history beyond the configured scrollback, counting it.
+    fn trim(&mut self) {
         let history = self.term.grid().history_size();
         if history > self.scrollback {
             let grid = self.term.grid_mut();
@@ -143,6 +177,116 @@ impl State {
             grid.update_history(self.scrollback + SLACK);
             self.evicted += (history - self.scrollback) as i64;
         }
+    }
+
+    /// First absolute line of each logical (unwrapped) line of the main
+    /// screen and its scrollback, top to bottom. Only meaningful while the
+    /// main screen is the active one.
+    fn logical_starts(&self) -> Vec<i64> {
+        let grid = self.term.grid();
+        let cols = self.term.columns();
+        let top = -(grid.history_size() as i32);
+        let bottom = self.term.screen_lines() as i32;
+        let mut starts = Vec::new();
+        let mut continues = false;
+        for (i, l) in (top..bottom).enumerate() {
+            if !continues {
+                starts.push(self.evicted + i as i64);
+            }
+            continues = grid[Line(l)][Column(cols - 1)]
+                .flags
+                .contains(Flags::WRAPLINE);
+        }
+        starts
+    }
+
+    /// Record every block mark as an [`Anchor`], before a reflow.
+    fn anchors(&self) -> Anchors {
+        let starts = self.logical_starts();
+        let cols = self.term.columns();
+        let anchor = |abs: Option<i64>| {
+            let abs = abs?;
+            if abs < self.evicted {
+                return None;
+            }
+            let logical = starts.partition_point(|&s| s <= abs).checked_sub(1)?;
+            Some(Anchor {
+                logical,
+                offset: (abs - starts[logical]) as usize * cols,
+            })
+        };
+        Anchors {
+            marks: self
+                .blocks
+                .iter()
+                .map(|b| {
+                    (
+                        b.id,
+                        [
+                            anchor(Some(b.prompt_line)),
+                            anchor(b.output_line),
+                            anchor(b.end_line),
+                        ],
+                    )
+                })
+                .collect(),
+            total: starts.len(),
+        }
+    }
+
+    /// Put the block marks back after a reflow. Lines the reflow pushed
+    /// off the top are gone; marks in them go to the first line.
+    fn place(&mut self, anchors: &Anchors) {
+        let starts = self.logical_starts();
+        if starts.is_empty() {
+            return;
+        }
+        let cols = self.term.columns().max(1);
+        let max = self.max_line();
+        let dropped = anchors.total.saturating_sub(starts.len());
+        let line = |a: Anchor| {
+            let Some(j) = a.logical.checked_sub(dropped) else {
+                return self.evicted;
+            };
+            let Some(&start) = starts.get(j) else {
+                return max;
+            };
+            let end = starts.get(j + 1).map_or(max, |&n| n - 1);
+            (start + (a.offset / cols) as i64).min(end)
+        };
+        let by_id: std::collections::HashMap<_, _> =
+            anchors.marks.iter().map(|(id, m)| (*id, *m)).collect();
+        for b in &mut self.blocks {
+            let Some([prompt, output, end]) = by_id.get(&b.id) else {
+                continue;
+            };
+            if let Some(a) = prompt {
+                b.prompt_line = line(*a);
+            }
+            if let (Some(a), Some(_)) = (output, b.output_line) {
+                b.output_line = Some(line(*a));
+            }
+            if let (Some(a), Some(_)) = (end, b.end_line) {
+                b.end_line = Some(line(*a));
+            }
+        }
+    }
+
+    /// Resize the emulator, keeping block marks on their lines through
+    /// the reflow.
+    fn resize(&mut self, cols: usize, rows: usize) {
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.alt_resized |= cols != self.term.columns();
+            self.term.resize(Dims { cols, rows });
+            return;
+        }
+        let reflows = cols != self.term.columns();
+        let anchors = reflows.then(|| self.anchors());
+        self.term.resize(Dims { cols, rows });
+        if let Some(a) = anchors {
+            self.place(&a);
+        }
+        self.trim();
     }
 
     /// Last absolute line of the live screen.
@@ -276,6 +420,13 @@ impl State {
                 self.cwd = Some(path);
                 None
             }
+            Mark::EnterAlt => {
+                if !self.term.mode().contains(TermMode::ALT_SCREEN) {
+                    self.alt_anchors = Some(self.anchors());
+                    self.alt_resized = false;
+                }
+                None
+            }
             Mark::ClearScreen => {
                 // macOS `clear` sends 3J *then* 2J, and erasing the screen
                 // pushes it into the scrollback. Drop that too, so nothing
@@ -353,6 +504,8 @@ impl TermSession {
             clearing: false,
             cwd: None,
             theme: config.theme,
+            alt_anchors: None,
+            alt_resized: false,
         }));
         let alive = Arc::new(AtomicBool::new(true));
         let transport = Arc::new(Mutex::new(transport));
@@ -486,10 +639,10 @@ impl Session for TermSession {
         if size.cols == 0 || size.rows == 0 {
             return Ok(());
         }
-        self.state.lock().unwrap().term.resize(Dims {
-            cols: size.cols as usize,
-            rows: size.rows as usize,
-        });
+        self.state
+            .lock()
+            .unwrap()
+            .resize(size.cols as usize, size.rows as usize);
         self.transport.lock().unwrap().resize(size)
     }
 

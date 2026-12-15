@@ -68,6 +68,23 @@ fn run_to_exit(script: &str) -> TermSession {
 
 #[cfg(unix)]
 fn run_with_scrollback(script: &str, scrollback: usize) -> TermSession {
+    let (session, rx) = spawn_sh(script, scrollback);
+    wait_exit(&rx);
+    session
+}
+
+#[cfg(unix)]
+fn wait_exit(rx: &mpsc::Receiver<CoreEvent>) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(CoreEvent::Exited(..)) = rx.recv_timeout(Duration::from_millis(200)) {
+            break;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn spawn_sh(script: &str, scrollback: usize) -> (TermSession, mpsc::Receiver<CoreEvent>) {
     let size = WindowSize::cells(40, 5);
     let pty = LocalPty::spawn(
         PtyOptions {
@@ -93,13 +110,7 @@ fn run_with_scrollback(script: &str, scrollback: usize) -> TermSession {
         }),
     )
     .expect("spawn session");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if let Ok(CoreEvent::Exited(..)) = rx.recv_timeout(Duration::from_millis(200)) {
-            break;
-        }
-    }
-    session
+    (session, rx)
 }
 
 #[cfg(unix)]
@@ -327,6 +338,71 @@ fn trimmed_scrollback_keeps_block_lines_valid() {
     assert_eq!(s.block_output(blocks[2].id).unwrap().lines().count(), 20);
     s.scroll_to_line(blocks[0].prompt_line);
     assert_ne!(s.snapshot().row_text(0), "$ b1", "trimmed away");
+}
+
+/// A block whose output lines are 60 wide: two rows each at 40 columns.
+#[cfg(unix)]
+fn wide_block(n: u32) -> String {
+    let wide = "x".repeat(57);
+    format!(
+        "printf '\\033]133;A\\007$ w{n}\\r\\n\\033]133;C\\007'; \
+         for i in 1 2 3 4; do printf '%02d-{wide}\\n' $i; done; printf '\\033]133;D;0\\007'; "
+    )
+}
+
+#[cfg(unix)]
+fn assert_blocks_line_up(s: &TermSession, what: &str) {
+    let blocks = s.blocks();
+    for (i, b) in blocks.iter().filter(|b| b.end_line.is_some()).enumerate() {
+        s.scroll_to_line(b.prompt_line);
+        assert_eq!(
+            s.snapshot().row_text(0),
+            format!("$ w{}", i + 1),
+            "{what}: {blocks:?}"
+        );
+        let out = s.block_output(b.id).unwrap();
+        let lines: Vec<_> = out.lines().collect();
+        assert_eq!(lines.len(), 4, "{what}: {out:?}");
+        assert!(
+            lines[0].starts_with("01-x") && lines[3].starts_with("04-x"),
+            "{what}: {out:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn blocks_stay_on_their_lines_when_the_width_changes() {
+    let script = format!(
+        "{}{}{}printf '\\033]133;A\\007$ '",
+        wide_block(1),
+        wide_block(2),
+        wide_block(3)
+    );
+    let s = run_to_exit(&script);
+    assert_blocks_line_up(&s, "40 columns");
+    for (cols, rows) in [(80, 5), (25, 8), (100, 3), (40, 5)] {
+        s.resize(WindowSize::cells(cols, rows)).unwrap();
+        assert_blocks_line_up(&s, &format!("{cols}x{rows}"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn blocks_follow_a_reflow_that_happened_in_a_full_screen_program() {
+    // Resized while `vim` (here: the alternate screen) was up; the main
+    // screen reflowed underneath where it couldn't be read.
+    let script = format!(
+        "{}{}printf '\\033[?1049hFULL'; sleep 1; printf '\\033[?1049l'; printf '\\033]133;A\\007$ '",
+        wide_block(1),
+        wide_block(2)
+    );
+    let (s, rx) = spawn_sh(&script, SessionConfig::default().scrollback);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(s.snapshot().text().contains("FULL"));
+    s.resize(WindowSize::cells(90, 5)).unwrap();
+    wait_exit(&rx);
+    assert_blocks_line_up(&s, "after the alternate screen");
 }
 
 #[cfg(unix)]

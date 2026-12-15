@@ -23,6 +23,10 @@ pub enum Mark {
     ClearScreen,
     /// Working directory reported by the shell (OSC 7 `file://host/path`).
     Cwd(String),
+    /// A full-screen program is about to switch to the alternate screen
+    /// (`CSI ? 1049 h`, `? 1047 h`, `? 47 h`); reported just before it
+    /// applies, while the main screen can still be read.
+    EnterAlt,
 }
 
 #[derive(Default)]
@@ -104,6 +108,8 @@ impl Scanner {
                             out.push((i, Mark::ClearHistory));
                         } else if b == b'J' && self.buf == b"2" {
                             out.push((i + 1, Mark::ClearScreen));
+                        } else if b == b'h' && enters_alt(&self.buf) {
+                            out.push((i, Mark::EnterAlt));
                         }
                         State::Ground
                     }
@@ -125,6 +131,14 @@ impl Scanner {
         }
         out
     }
+}
+
+/// `? 1049`, `? 1047` or `? 47` among the parameters of a `CSI ? … h`.
+fn enters_alt(params: &[u8]) -> bool {
+    params.strip_prefix(b"?").is_some_and(|p| {
+        p.split(|&b| b == b';')
+            .any(|n| matches!(n, b"1049" | b"1047" | b"47"))
+    })
 }
 
 fn parse(body: &[u8]) -> Option<Mark> {
@@ -191,6 +205,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn spots_alt_screen_before_it_applies() {
+        let mut s = Scanner::default();
+        assert_eq!(s.scan(b"x\x1b[?1049h"), vec![(8, Mark::EnterAlt)]);
+        assert_eq!(s.scan(b"\x1b[?2004;47h"), vec![(10, Mark::EnterAlt)]);
+        assert!(s.scan(b"\x1b[?1049l\x1b[?25h\x1b[1049h").is_empty());
+    }
 
     #[test]
     fn command_line_is_decoded() {
