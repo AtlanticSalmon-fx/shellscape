@@ -1,5 +1,7 @@
 //! Proves the engine runs with no UI at all: real PTY, real shell,
 //! assertions on the UI-neutral snapshot and command blocks.
+//! Uses /bin/sh, so Unix only; tests/conpty.rs covers Windows.
+#![cfg(unix)]
 
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -9,7 +11,6 @@ use shellscape_core::{BlockState, CoreEvent, Session, SessionId, WindowSize};
 use shellscape_pty::{LocalPty, PtyOptions};
 use shellscape_term::{SessionConfig, TermSession};
 
-#[cfg(unix)]
 #[test]
 fn shell_output_and_command_blocks() {
     let script = r#"printf '\033]133;A\007$ '; printf '\033]133;C\007'; echo hello-from-pty; printf '\033]133;D;3\007'"#;
@@ -61,12 +62,10 @@ fn shell_output_and_command_blocks() {
     assert!(exited);
 }
 
-#[cfg(unix)]
 fn run_to_exit(script: &str) -> TermSession {
     run_with_scrollback(script, SessionConfig::default().scrollback)
 }
 
-#[cfg(unix)]
 fn run_with_scrollback(script: &str, scrollback: usize) -> TermSession {
     let (session, rx) = spawn_sh(script, scrollback);
     wait_exit(&rx);
@@ -113,7 +112,6 @@ fn spawn_sh(script: &str, scrollback: usize) -> (TermSession, mpsc::Receiver<Cor
     (session, rx)
 }
 
-#[cfg(unix)]
 #[test]
 fn selection_by_char_word_and_line() {
     use shellscape_core::{CellSide, GridPoint, SelectionKind};
@@ -138,7 +136,6 @@ fn selection_by_char_word_and_line() {
     assert_eq!(s.selection_text(), None);
 }
 
-#[cfg(unix)]
 #[test]
 fn mouse_mode_follows_decset() {
     let s = run_to_exit("printf '\\033[?1002h\\033[?1006h'");
@@ -146,7 +143,6 @@ fn mouse_mode_follows_decset() {
     assert!(m.drag && m.sgr && !m.motion);
 }
 
-#[cfg(unix)]
 #[test]
 fn unterminated_sync_update_is_flushed() {
     // Begin a synchronized update and never end it.
@@ -155,7 +151,6 @@ fn unterminated_sync_update_is_flushed() {
     assert!(s.snapshot().text().contains("stuck"));
 }
 
-#[cfg(unix)]
 #[test]
 fn block_output_and_command_text() {
     use shellscape_core::Session;
@@ -172,7 +167,6 @@ fn block_output_and_command_text() {
     assert_eq!(s.snapshot().top_line(), 0);
 }
 
-#[cfg(unix)]
 #[test]
 fn scroll_to_line_puts_line_at_top() {
     use shellscape_core::Session;
@@ -188,7 +182,6 @@ fn scroll_to_line_puts_line_at_top() {
     assert_eq!(s.snapshot().top_line(), bottom);
 }
 
-#[cfg(unix)]
 #[test]
 fn folded_output_takes_one_row() {
     use shellscape_core::{CellSide, GridPoint, RowSource, SelectionKind, Session};
@@ -239,7 +232,6 @@ fn folded_output_takes_one_row() {
     assert_eq!(s.snapshot().text(), "17\n18\n19\n20\n$");
 }
 
-#[cfg(unix)]
 #[test]
 fn scrolling_steps_over_folds() {
     use shellscape_core::{RowSource, Session};
@@ -281,14 +273,12 @@ fn scrolling_steps_over_folds() {
 }
 
 /// One finished block: prompt line, 20 lines of output.
-#[cfg(unix)]
 fn seq_block(n: u32) -> String {
     format!(
         "printf '\\033]133;A\\007$ b{n}\\r\\n\\033]133;C\\007'; seq 1 20; printf '\\033]133;D;0\\007'; "
     )
 }
 
-#[cfg(unix)]
 #[test]
 fn clear_keeps_block_lines_consistent() {
     // `clear` as ncurses sends it (macOS: 3J first; elsewhere 2J first).
@@ -297,7 +287,6 @@ fn clear_keeps_block_lines_consistent() {
     }
 }
 
-#[cfg(unix)]
 fn check_clear(seq: &str) {
     use shellscape_core::Session;
     let script = format!(
@@ -326,7 +315,6 @@ fn check_clear(seq: &str) {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn trimmed_scrollback_keeps_block_lines_valid() {
     use shellscape_core::Session;

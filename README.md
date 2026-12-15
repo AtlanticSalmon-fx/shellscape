@@ -6,7 +6,7 @@
 
 ## 运行
 
-需要 Rust 1.88+（推荐最新 stable）。
+需要 Rust 1.95+（推荐最新 stable）。
 
 ```bash
 cargo run -p shellscape-app            # 打开窗口，启动默认 shell

@@ -77,6 +77,8 @@ fn listing_and_metadata() {
     let names: Vec<_> = list.iter().map(|e| e.name.as_str()).collect();
     #[cfg(unix)]
     assert_eq!(names, vec!["sub", ".hidden", "A.bin", "b.txt", "link"]);
+    #[cfg(not(unix))]
+    assert_eq!(names, vec!["sub", ".hidden", "A.bin", "b.txt"]);
     let a = list.iter().find(|e| e.name == "A.bin").unwrap();
     assert_eq!(a.kind, EntryKind::File);
     assert_eq!(a.size, 300_000);
