@@ -1,0 +1,67 @@
+# 版本与发布
+
+## 版本号
+
+遵循[语义化版本](https://semver.org/lang/zh-CN/) `主版本.次版本.修订号`，全工作区共用一个版本号（根目录 `Cargo.toml` 的 `[workspace.package] version`）。
+
+1.0 之前：
+
+| 变化 | 改哪一位 | 例子 |
+|---|---|---|
+| 新功能，或配置文件 / 快捷键有不兼容的改动 | 次版本 | 0.1.3 → 0.2.0 |
+| 只修 bug、性能改进 | 修订号 | 0.2.0 → 0.2.1 |
+| 预览版 | 加后缀 | 0.3.0-beta.1 |
+
+1.0 之后：配置、快捷键、插件接口出现不兼容改动才升主版本。
+
+带 `-` 后缀的标签（如 `v0.3.0-beta.1`）发布为 GitHub 预发布版本。
+
+## 更新日志
+
+[CHANGELOG.md](../CHANGELOG.md) 记录用户能感知到的变化。每个 PR 把条目写进 `## [Unreleased]` 下的 `新增` / `变更` / `修复` / `移除`。纯内部重构、测试、CI 改动可以不写。
+
+## 发版步骤
+
+1. 确认 `main` 上 CI 全绿，在 Mac 上用 `scripts/bundle-macos.sh --install` 实际用一遍。
+2. 开一个发版 PR：
+   - 根目录 `Cargo.toml` 的 `version` 改成新版本，运行 `cargo check` 让 `Cargo.lock` 同步；
+   - `CHANGELOG.md` 里把 `## [Unreleased]` 改成 `## [0.2.0] - 2027-01-10`，上方再加一个空的 `## [Unreleased]`。
+3. 合并后在 `main` 上打标签并推送：
+
+   ```bash
+   git pull
+   git tag v0.2.0
+   git push origin v0.2.0
+   ```
+
+4. 标签触发 `.github/workflows/release.yml`：
+   - 检查标签和 `Cargo.toml` 的版本一致，不一致直接失败；
+   - 四个平台并行打包；
+   - 用 `scripts/changelog-section.sh` 取出该版本的更新日志作为发布说明，连同 `SHA256SUMS.txt` 一起发布到 GitHub Releases。
+
+## 安装包
+
+由 [cargo-packager](https://github.com/crabnebula-dev/cargo-packager) 生成，配置在 `crates/shellscape-app/Cargo.toml` 的 `[package.metadata.packager]`。
+
+| 平台 | 文件 |
+|---|---|
+| macOS Apple 芯片 | `Shellscape-aarch64.dmg` |
+| macOS Intel | `Shellscape-x86_64.dmg` |
+| Windows | `Shellscape-x86_64.msi`、`Shellscape-x86_64-setup.exe` |
+| Linux | `Shellscape-x86_64.deb`、`Shellscape-x86_64.AppImage` |
+
+本地打包：
+
+```bash
+cargo install cargo-packager --locked
+cargo build --release --locked -p shellscape-app --target <目标三元组>
+cd crates/shellscape-app && cargo packager --release --target <目标三元组> --formats dmg
+```
+
+改了 `release.yml`、`packaging/` 或 `scripts/changelog-section.sh` 的 PR 会自动跑一遍打包（不发布）；也可以在 Actions 页面手动运行 Release workflow。安装包在该次运行的 artifacts 里，可下载试装。
+
+## 还没做
+
+- **代码签名**：macOS 安装包目前只有临时签名，首次打开需要在"系统设置 → 隐私与安全性"里点"仍要打开"；正式分发需要 Apple Developer ID 签名和公证（notarization），Windows 需要代码签名证书。证书准备好后放进仓库 Secrets，在 `release.yml` 里加签名步骤。
+- **应用内自动更新**：cargo-packager 自带更新签名（`cargo packager signer`），等有正式用户后再接。
+- 应用图标：现在是占位图标（`packaging/icons/`），设计好正式图标后替换同名文件即可。

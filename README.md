@@ -200,4 +200,4 @@ Shellscape 会自动给 zsh 和 fish 注入 shell 集成，不需要改任何配
 
 bash 需要手动启用：在 `~/.bashrc` 里加一行 `[[ -n "$SHELLSCAPE_SHELL_DIR" ]] && source "$SHELLSCAPE_SHELL_DIR/shellscape.bash"`。
 
-架构说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+架构说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，开发指南见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)，发版流程见 [docs/RELEASING.md](docs/RELEASING.md)，更新日志见 [CHANGELOG.md](CHANGELOG.md)。

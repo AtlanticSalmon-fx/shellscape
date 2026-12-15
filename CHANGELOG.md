@@ -1,0 +1,25 @@
+# 更新日志
+
+本文件记录每个版本中用户能感知到的变化。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)，规则见 [docs/RELEASING.md](docs/RELEASING.md)。
+
+每个 PR 把自己的变化写进 `Unreleased`；发版时把它改名为新版本号。
+
+## [Unreleased]
+
+### 新增
+
+- 窗口程序：GPU 渲染（Metal / Vulkan / DX12）、HiDPI、中文字体自动回退、输入法（IME）、粘贴；打包成 macOS 应用。
+- 选区与复制：拖选、双击选词、三击选行、Alt 矩形选择；鼠标上报；同步更新超时保护。
+- 命令块：zsh / fish / PowerShell 自动注入 shell 集成，状态竖条，点击选中输出，复制上一条输出，在提示符间跳转；折叠命令输出；窗口改宽度后命令块仍在原位。
+- 多标签和分屏；重开后恢复标签、分屏、目录和 SSH 窗格。
+- 回滚区搜索：Cmd+F，高亮，上一个 / 下一个，正则。
+- 命令面板；菜单显示快捷键，右键菜单，拖放文件。
+- 配置：TOML 设置颜色主题、字体、快捷键，修改后立即生效；内置配色方案；首次启动可导入 iTerm2、WezTerm、Alacritty 的设置。
+- 命令输出变表格：识别 ls、ps、docker ps、lsof、netstat、ss、JSON、CSV 等输出，支持排序、筛选和行操作。
+- SSH：读取 `~/.ssh/config` 列出连接，`shellscape ssh <host>` 打开远程标签，ProxyJump，同一目标复用一条连接，连接菜单。
+- 远程文件：SFTP 浏览、预览、上传下载目录，拖放上传；远程文件浏览窗格；表格里直接打开远程文件。
+- 远程资源监控：在 SSH 窗格旁显示服务器 CPU、内存等，服务器上不用装任何东西。
+- Cmd+点击打开链接：网址、OSC 8 超链接和文件路径。
+- 所有窗格、标签、窗口和 SSH 会话共享命令历史。
+- Windows 和 Linux：PowerShell 集成，各平台默认字体，Wayland 剪贴板。
+- 工程：macOS / Windows / Linux 三端 CI，Dependabot 依赖更新，开发和发版文档。
