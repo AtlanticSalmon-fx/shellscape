@@ -84,11 +84,8 @@ impl Spawner {
             // Connects in the background; host-key questions and passwords
             // are asked inside the pane.
             Some(dest) => {
-                let host = SshConfig::load_user().resolve_destination(dest);
-                Box::new(shellscape_ssh::connect_in_terminal(
-                    ConnectOptions::new(host),
-                    size,
-                ))
+                let opts = ConnectOptions::for_destination(&SshConfig::load_user(), dest);
+                Box::new(shellscape_ssh::connect_in_terminal(opts, size))
             }
             None => Box::new(LocalPty::spawn(
                 PtyOptions {

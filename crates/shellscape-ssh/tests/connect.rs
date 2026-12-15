@@ -204,3 +204,26 @@ fn shell_is_a_transport() {
     }
     assert_eq!(sh.try_wait(), Some(5));
 }
+
+#[test]
+fn proxy_jump_tunnels_through_another_host() {
+    let Some(srv) = TestServer::start("jump") else {
+        return;
+    };
+    let mut o = srv.options();
+    // Jump through the server to itself: same keys, same known_hosts.
+    let mut jump = srv.host();
+    jump.alias = "bastion".into();
+    o.jumps = vec![jump.clone(), jump];
+    let c = SshClient::connect(&o).expect("connect via two jumps");
+    let out = c.exec("echo $SSH_CONNECTION").unwrap().stdout_str();
+    // The final hop arrives from the server itself, over the tunnel.
+    assert!(out.starts_with("127.0.0.1 "), "{out:?}");
+    let mut sh = c.open_shell(WindowSize::cells(80, 24)).unwrap();
+    let r = pump(sh.take_reader().unwrap());
+    sh.take_writer()
+        .unwrap()
+        .write_all(b"echo hop-ok\n")
+        .unwrap();
+    assert!(read_until(&r, Some("hop-ok\r\n")).contains("hop-ok"));
+}

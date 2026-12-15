@@ -156,3 +156,34 @@ fn no_password_prompt_when_the_server_refuses_passwords() {
     assert!(out.contains("authentication failed"), "{out:?}");
     assert_eq!(sh.try_wait(), Some(255));
 }
+
+#[test]
+fn second_pane_reuses_the_connection() {
+    let Some(srv) = TestServer::start("ia-pool") else {
+        return;
+    };
+    let o = srv.options();
+    let conn = |sh: &mut shellscape_ssh::SshShell| {
+        let r = pump(sh.take_reader().unwrap());
+        let mut w = sh.take_writer().unwrap();
+        w.write_all(b"echo \"conn=$SSH_CONNECTION=\"\n").unwrap();
+        let (out, _) = read_until(&r, Some("=\r\n"));
+        // Shells may put title escapes before the output on the same line
+        // (zsh/oh-my-zsh), so search inside lines; skip the echoed command.
+        let line = out
+            .split(['\r', '\n'])
+            .filter_map(|l| l.rfind("conn=").map(|i| &l[i..]))
+            .rfind(|l| !l.contains('$'))
+            .unwrap_or_default()
+            .to_string();
+        (line, out, r, w)
+    };
+    let mut a = connect_in_terminal(o.clone(), WindowSize::cells(80, 24));
+    let (ca, _, _ra, _wa) = conn(&mut a);
+    let mut b = connect_in_terminal(o, WindowSize::cells(80, 24));
+    let (cb, out_b, _rb, _wb) = conn(&mut b);
+    assert!(ca.starts_with("conn=127.0.0.1 "), "{ca:?} {out_b:?}");
+    // Same client port: the same TCP connection.
+    assert_eq!(ca, cb);
+    assert!(!out_b.contains("Connecting to"), "{out_b:?}");
+}

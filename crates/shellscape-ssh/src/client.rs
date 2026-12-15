@@ -19,7 +19,7 @@ use russh::{ChannelMsg, Disconnect};
 use russh::{MethodKind, MethodSet};
 use tokio::runtime::Runtime;
 
-use crate::config::HostConfig;
+use crate::config::{HostConfig, SshConfig};
 
 /// Errors from connecting, authenticating or running remote work.
 #[derive(Debug, thiserror::Error)]
@@ -116,6 +116,8 @@ pub enum AgentSource {
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
     pub host: HostConfig,
+    /// ProxyJump chain, outermost first. Empty = connect directly.
+    pub jumps: Vec<HostConfig>,
     pub host_key: HostKeyPolicy,
     pub agent: AgentSource,
     /// Tried after keys, if the server allows passwords.
@@ -131,6 +133,7 @@ impl ConnectOptions {
     pub fn new(host: HostConfig) -> Self {
         Self {
             host,
+            jumps: Vec::new(),
             host_key: HostKeyPolicy::strict_default(),
             agent: AgentSource::Default,
             password: None,
@@ -138,6 +141,35 @@ impl ConnectOptions {
             connect_timeout: Duration::from_secs(15),
             keepalive: Some(Duration::from_secs(30)),
         }
+    }
+}
+
+impl ConnectOptions {
+    /// Options for what the user would type after `ssh`, with its
+    /// ProxyJump chain resolved from `config` (jump hosts' own ProxyJump
+    /// lines are followed too).
+    pub fn for_destination(config: &SshConfig, dest: &str) -> Self {
+        let host = config.resolve_destination(dest);
+        let mut jumps = Vec::new();
+        collect_jumps(config, host.proxy_jump.as_deref(), &mut jumps, 0);
+        let mut o = Self::new(host);
+        o.jumps = jumps;
+        o
+    }
+}
+
+/// Resolve a ProxyJump value (`a,b,c`; each `[user@]host[:port]`) into
+/// hosts, outermost first.
+fn collect_jumps(config: &SshConfig, spec: Option<&str>, out: &mut Vec<HostConfig>, depth: usize) {
+    let Some(spec) = spec else { return };
+    if depth > 8 {
+        return;
+    }
+    for hop in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let h = config.resolve_destination(hop);
+        // A jump host may itself sit behind another one.
+        collect_jumps(config, h.proxy_jump.as_deref(), out, depth + 1);
+        out.push(h);
     }
 }
 
@@ -256,6 +288,8 @@ pub struct SshClient {
     pub(crate) handle: Arc<Handle<ClientHandler>>,
     host: HostConfig,
     user: String,
+    /// Connections to ProxyJump hosts the session is tunnelled through.
+    _jumps: Vec<Arc<Handle<ClientHandler>>>,
 }
 
 impl std::fmt::Debug for SshClient {
@@ -274,73 +308,20 @@ impl SshClient {
     }
 
     pub(crate) async fn connect_async(opts: ConnectOptions) -> Result<Self, SshError> {
-        let host = opts.host.clone();
-        if host.proxy_jump.is_some() {
-            log::warn!(
-                "ProxyJump for {} is not supported yet; connecting directly",
-                host.alias
-            );
+        // Hop through the jump hosts first (ProxyJump), each one tunnelling
+        // the next connection through a direct-tcpip channel.
+        let mut jumps: Vec<Arc<Handle<ClientHandler>>> = Vec::new();
+        for j in &opts.jumps {
+            let (h, _) = open_hop(j, &opts, jumps.last().map(|h| &**h), false).await?;
+            jumps.push(Arc::new(h));
         }
-        let user = host.user.clone().unwrap_or_else(local_user);
-        let addr = format!("{}:{}", host.hostname, host.port);
-
-        let config = Arc::new(client::Config {
-            keepalive_interval: opts.keepalive,
-            keepalive_max: 3,
-            ..Default::default()
-        });
-        let rejection = Arc::new(std::sync::Mutex::new(None));
-        let handler = ClientHandler {
-            host: host.hostname.clone(),
-            port: host.port,
-            policy: opts.host_key.clone(),
-            rejection: rejection.clone(),
-        };
-
-        let tcp = tokio::time::timeout(
-            opts.connect_timeout,
-            tokio::net::TcpStream::connect((host.hostname.as_str(), host.port)),
-        )
-        .await
-        .map_err(|_| SshError::Timeout(addr.clone()))?
-        .map_err(|source| SshError::Connect {
-            addr: addr.clone(),
-            source,
-        })?;
-        tcp.set_nodelay(true).ok();
-
-        let handshake = client::connect_stream(config, tcp, handler);
-        let mut handle = match tokio::time::timeout(opts.connect_timeout, handshake).await {
-            Err(_) => return Err(SshError::Timeout(addr)),
-            Ok(Ok(h)) => h,
-            Ok(Err(e)) => {
-                return Err(rejection.lock().unwrap().take().unwrap_or(e.into()));
-            }
-        };
-
-        let mut tried = Vec::new();
-        let mut methods = None;
-        if authenticate(&mut handle, &user, &opts, &mut tried, &mut methods).await? {
-            Ok(Self {
-                handle: Arc::new(handle),
-                host,
-                user,
-            })
-        } else {
-            let password_allowed = methods.as_ref().is_none_or(|m: &MethodSet| {
-                m.contains(&MethodKind::Password) || m.contains(&MethodKind::KeyboardInteractive)
-            });
-            Err(SshError::AuthFailed {
-                user,
-                host: host.alias,
-                password_allowed,
-                tried: if tried.is_empty() {
-                    "nothing".into()
-                } else {
-                    tried.join(", ")
-                },
-            })
-        }
+        let (handle, user) = open_hop(&opts.host, &opts, jumps.last().map(|h| &**h), true).await?;
+        Ok(Self {
+            handle: Arc::new(handle),
+            host: opts.host,
+            user,
+            _jumps: jumps,
+        })
     }
 
     pub fn host(&self) -> &HostConfig {
@@ -376,12 +357,143 @@ impl SshClient {
         Ok(out)
     }
 
+    /// A reference that doesn't keep the connection open.
+    pub fn downgrade(&self) -> WeakSshClient {
+        WeakSshClient {
+            handle: Arc::downgrade(&self.handle),
+            jumps: self._jumps.iter().map(Arc::downgrade).collect(),
+            host: self.host.clone(),
+            user: self.user.clone(),
+        }
+    }
+
+    /// Whether the connection has gone away (network drop, server exit).
+    pub fn is_closed(&self) -> bool {
+        self.handle.is_closed()
+    }
+
     /// Close the connection politely. Dropping all clones also closes it.
     pub fn disconnect(&self) {
         let h = self.handle.clone();
         runtime().block_on(async move {
             let _ = h.disconnect(Disconnect::ByApplication, "", "en").await;
         });
+    }
+}
+
+/// Connect to one host, directly or through `via`, and authenticate.
+/// Only the final hop (`last`) may use the password from `opts`.
+async fn open_hop(
+    host: &HostConfig,
+    opts: &ConnectOptions,
+    via: Option<&Handle<ClientHandler>>,
+    last: bool,
+) -> Result<(Handle<ClientHandler>, String), SshError> {
+    let user = host.user.clone().unwrap_or_else(local_user);
+    let addr = format!("{}:{}", host.hostname, host.port);
+    let config = Arc::new(client::Config {
+        keepalive_interval: opts.keepalive,
+        keepalive_max: 3,
+        ..Default::default()
+    });
+    let rejection = Arc::new(std::sync::Mutex::new(None));
+    let handler = ClientHandler {
+        host: host.hostname.clone(),
+        port: host.port,
+        policy: opts.host_key.clone(),
+        rejection: rejection.clone(),
+    };
+
+    let handshake = async {
+        match via {
+            Some(jump) => {
+                let ch = jump
+                    .channel_open_direct_tcpip(
+                        host.hostname.clone(),
+                        host.port.into(),
+                        "127.0.0.1",
+                        0,
+                    )
+                    .await
+                    .map_err(|e| SshError::Connect {
+                        addr: addr.clone(),
+                        source: std::io::Error::other(e.to_string()),
+                    })?;
+                client::connect_stream(config, ch.into_stream(), handler)
+                    .await
+                    .map_err(|e| rejection.lock().unwrap().take().unwrap_or(e.into()))
+            }
+            None => {
+                let tcp = tokio::net::TcpStream::connect((host.hostname.as_str(), host.port))
+                    .await
+                    .map_err(|source| SshError::Connect {
+                        addr: addr.clone(),
+                        source,
+                    })?;
+                tcp.set_nodelay(true).ok();
+                client::connect_stream(config, tcp, handler)
+                    .await
+                    .map_err(|e| rejection.lock().unwrap().take().unwrap_or(e.into()))
+            }
+        }
+    };
+    let mut handle = tokio::time::timeout(opts.connect_timeout, handshake)
+        .await
+        .map_err(|_| SshError::Timeout(addr))??;
+
+    let mut tried = Vec::new();
+    let mut methods = None;
+    // Each hop authenticates with its own keys; only the destination
+    // gets the password the user typed.
+    let auth_opts = &ConnectOptions {
+        host: host.clone(),
+        password: if last { opts.password.clone() } else { None },
+        ..opts.clone()
+    };
+    if authenticate(&mut handle, &user, auth_opts, &mut tried, &mut methods).await? {
+        return Ok((handle, user));
+    }
+    let password_allowed = last
+        && methods.as_ref().is_none_or(|m: &MethodSet| {
+            m.contains(&MethodKind::Password) || m.contains(&MethodKind::KeyboardInteractive)
+        });
+    Err(SshError::AuthFailed {
+        user,
+        host: host.alias.clone(),
+        password_allowed,
+        tried: if tried.is_empty() {
+            "nothing".into()
+        } else {
+            tried.join(", ")
+        },
+    })
+}
+
+/// See [`SshClient::downgrade`].
+#[derive(Clone)]
+pub struct WeakSshClient {
+    handle: std::sync::Weak<Handle<ClientHandler>>,
+    jumps: Vec<std::sync::Weak<Handle<ClientHandler>>>,
+    host: HostConfig,
+    user: String,
+}
+
+impl WeakSshClient {
+    /// The client, if some clone still holds it open and it is alive.
+    pub fn upgrade(&self) -> Option<SshClient> {
+        let handle = self.handle.upgrade()?;
+        let jumps = self
+            .jumps
+            .iter()
+            .map(std::sync::Weak::upgrade)
+            .collect::<Option<Vec<_>>>()?;
+        let c = SshClient {
+            handle,
+            host: self.host.clone(),
+            user: self.user.clone(),
+            _jumps: jumps,
+        };
+        (!c.is_closed()).then_some(c)
     }
 }
 
@@ -580,4 +692,40 @@ async fn connect_agent(src: &AgentSource) -> Option<Agent> {
     keys::agent::client::AgentClient::connect_named_pipe(pipe)
         .await
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_jump_chains_are_resolved() {
+        let cfg = SshConfig::parse(
+            "Host target\n  HostName 10.0.0.9\n  ProxyJump bastion,ops@inner:2222\n\
+             Host bastion\n  HostName b.example.com\n  User jump\n\
+             Host inner\n  ProxyJump edge\n\
+             Host direct\n  ProxyJump none\n",
+            None,
+        );
+        let o = ConnectOptions::for_destination(&cfg, "target");
+        let hops: Vec<(String, Option<String>, u16)> = o
+            .jumps
+            .iter()
+            .map(|h| (h.hostname.clone(), h.user.clone(), h.port))
+            .collect();
+        assert_eq!(
+            hops,
+            vec![
+                ("b.example.com".into(), Some("jump".into()), 22),
+                ("edge".into(), None, 22),
+                ("inner".into(), Some("ops".into()), 2222),
+            ]
+        );
+        assert_eq!(o.host.hostname, "10.0.0.9");
+        assert!(
+            ConnectOptions::for_destination(&cfg, "direct")
+                .jumps
+                .is_empty()
+        );
+    }
 }

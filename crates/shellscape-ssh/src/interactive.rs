@@ -8,16 +8,54 @@
 //!
 //! [`Transport`]: shellscape_core::Transport
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
 use shellscape_core::WindowSize;
 
-use crate::client::{ConnectOptions, HostKeyPolicy, SshClient, SshError, runtime};
+use crate::client::{ConnectOptions, HostKeyPolicy, SshClient, SshError, WeakSshClient, runtime};
 use crate::shell::{Cmd, Input, Output, SshShell, attach_shell, pipes};
 
 /// How many wrong passwords before giving up (OpenSSH's default).
 const PASSWORD_TRIES: usize = 3;
 
+/// Open connections, so another tab or split to the same place reuses the
+/// connection (no second password prompt, instant start), like OpenSSH's
+/// ControlMaster. Weak: a connection closes with its last session.
+fn pool() -> &'static Mutex<HashMap<String, WeakSshClient>> {
+    static POOL: OnceLock<Mutex<HashMap<String, WeakSshClient>>> = OnceLock::new();
+    POOL.get_or_init(Default::default)
+}
+
+/// Same user, host, port and route = same connection.
+fn pool_key(o: &ConnectOptions) -> String {
+    let hop = |h: &crate::HostConfig| {
+        format!(
+            "{}@{}:{}",
+            h.user.as_deref().unwrap_or(""),
+            h.hostname,
+            h.port
+        )
+    };
+    let mut key = hop(&o.host);
+    for j in &o.jumps {
+        key.push_str(" via ");
+        key.push_str(&hop(j));
+    }
+    key
+}
+
+fn pooled(key: &str) -> Option<SshClient> {
+    let mut pool = pool().lock().unwrap();
+    let c = pool.get(key).and_then(WeakSshClient::upgrade);
+    if c.is_none() {
+        pool.remove(key);
+    }
+    c
+}
+
 /// Start connecting and return the shell transport at once. See the module
-/// docs.
+/// docs. A live connection to the same destination is reused.
 pub fn connect_in_terminal(opts: ConnectOptions, size: WindowSize) -> SshShell {
     let (parts, output, input) = pipes();
     let exit = parts.exit.clone();
@@ -29,7 +67,14 @@ pub fn connect_in_terminal(opts: ConnectOptions, size: WindowSize) -> SshShell {
             size,
             line_dirty: false,
         };
-        match t.connect(opts).await {
+        let key = pool_key(&opts);
+        let connected = match pooled(&key) {
+            Some(c) => Ok(c),
+            None => t.connect(opts).await.inspect(|c| {
+                pool().lock().unwrap().insert(key, c.downgrade());
+            }),
+        };
+        match connected {
             Ok(client) => {
                 t.clear_status();
                 let Term {
