@@ -21,6 +21,7 @@ mod mouse;
 mod notice;
 mod overlay;
 mod palette;
+mod remote_open;
 mod restore;
 mod script;
 mod search;
@@ -274,7 +275,12 @@ impl Pane {
     }
 
     /// Carry out what the table view asked for.
-    fn table_outcome(&mut self, outcome: table::Outcome, clipboard: &mut clipboard::Clipboard) {
+    fn table_outcome(
+        &mut self,
+        outcome: table::Outcome,
+        clipboard: &mut clipboard::Clipboard,
+        proxy: &EventLoopProxy<UserEvent>,
+    ) {
         use shellscape_table::ActionKind;
         let action = match outcome {
             table::Outcome::Close => {
@@ -304,6 +310,23 @@ impl Pane {
                     t.set_flash(format!("已复制：{}", text.lines().next().unwrap_or("")));
                 }
             }
+            ActionKind::Open(name) if self.remote.is_some() => {
+                let dest = self.remote.clone().unwrap_or_default();
+                let ls_dir = self
+                    .table
+                    .as_ref()
+                    .and_then(|t| listed_dir(&t.table().source));
+                remote_open::start(
+                    dest.clone(),
+                    self.session.cwd(),
+                    ls_dir,
+                    name.clone(),
+                    proxy.clone(),
+                );
+                if let Some(t) = &mut self.table {
+                    t.set_flash(format!("正在从 {dest} 下载 {name}，下好就打开"));
+                }
+            }
             ActionKind::Open(name) => {
                 let msg = match self.resolve_path(&name) {
                     Some(path) => match open_path(&path) {
@@ -324,14 +347,14 @@ impl Pane {
     fn resolve_path(&self, name: &str) -> Option<std::path::PathBuf> {
         use std::path::PathBuf;
         let mut base = self.session.cwd().map(PathBuf::from).unwrap_or_default();
-        if let Some(t) = &self.table {
-            let src = &t.table().source;
-            let dirs: Vec<&String> = src.args.iter().filter(|a| !a.starts_with('-')).collect();
-            if let [dir] = dirs.as_slice() {
-                let dir = expand_home(dir);
-                if dir.is_dir() {
-                    base = base.join(dir);
-                }
+        if let Some(dir) = self
+            .table
+            .as_ref()
+            .and_then(|t| listed_dir(&t.table().source))
+        {
+            let dir = expand_home(&dir);
+            if dir.is_dir() {
+                base = base.join(dir);
             }
         }
         let path = base.join(expand_home(name));
@@ -376,6 +399,15 @@ fn dirs_home() -> Option<String> {
     dirs::home_dir().map(|h| h.to_string_lossy().replace('\\', "/"))
 }
 
+/// The one directory a listing command was given (`ls -l logs`), if any.
+fn listed_dir(src: &shellscape_table::CommandLine) -> Option<String> {
+    let dirs: Vec<&String> = src.args.iter().filter(|a| !a.starts_with('-')).collect();
+    match dirs.as_slice() {
+        [dir] => Some((*dir).clone()),
+        _ => None,
+    }
+}
+
 fn expand_home(p: &str) -> std::path::PathBuf {
     match (p.strip_prefix("~/"), dirs_home()) {
         (Some(rest), Some(home)) => std::path::Path::new(&home).join(rest),
@@ -385,7 +417,7 @@ fn expand_home(p: &str) -> std::path::PathBuf {
 }
 
 /// Open a file or folder with the system's default app.
-fn open_path(path: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn open_path(path: &std::path::Path) -> std::io::Result<()> {
     let mut cmd = if cfg!(target_os = "macos") {
         std::process::Command::new("open")
     } else if cfg!(windows) {
@@ -1428,12 +1460,13 @@ impl App {
             return false;
         }
         let (at, _) = ui.pointer_cell(pane, self.mouse_pos);
+        let proxy = ui.spawner.proxy.clone();
         let pane = ui.panes.get_mut(&id).expect("focused pane exists");
         let left = button == mouse::Button::Left && pressed;
         if let Some(t) = &mut pane.table {
             if left {
                 let outcome = t.click(at.col, at.row, pane.view.cols, pane.view.rows);
-                pane.table_outcome(outcome, &mut self.clipboard);
+                pane.table_outcome(outcome, &mut self.clipboard, &proxy);
                 ui.window.request_redraw();
             }
             return true;
@@ -1456,12 +1489,13 @@ impl App {
     /// table is open.
     fn table_key(&mut self, key: table::TableKey) -> bool {
         let Some(ui) = &mut self.ui else { return false };
+        let proxy = ui.spawner.proxy.clone();
         let pane = ui.focused_mut();
         let Some(t) = &mut pane.table else {
             return false;
         };
         let outcome = t.key(key);
-        pane.table_outcome(outcome, &mut self.clipboard);
+        pane.table_outcome(outcome, &mut self.clipboard, &proxy);
         ui.window.request_redraw();
         true
     }
