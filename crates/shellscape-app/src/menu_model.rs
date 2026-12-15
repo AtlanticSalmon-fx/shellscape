@@ -59,6 +59,9 @@ pub fn ssh_destination(id: &str) -> Option<&str> {
 /// Opens the resource monitor for the focused pane's server.
 pub const REMOTE_MONITOR: &str = "remote-monitor";
 
+/// Opens the file browser for the focused pane's server.
+pub const REMOTE_FILES: &str = "remote-files";
+
 /// "连接" menu: the monitor for the current server, then one item per host
 /// alias in `~/.ssh/config`.
 pub fn connections(hosts: &[String]) -> Vec<Entry> {
@@ -66,6 +69,12 @@ pub fn connections(hosts: &[String]) -> Vec<Entry> {
         Entry::Item {
             id: REMOTE_MONITOR.into(),
             label: "当前服务器的资源监控".into(),
+            accel: None,
+            enabled: true,
+        },
+        Entry::Item {
+            id: REMOTE_FILES.into(),
+            label: "浏览当前服务器的文件".into(),
             accel: None,
             enabled: true,
         },
@@ -274,6 +283,9 @@ pub fn palette_items(
                     None if id == REMOTE_MONITOR => {
                         "monitor cpu memory disk network top process server ssh".into()
                     }
+                    None if id == REMOTE_FILES => {
+                        "files browse sftp download preview finder server ssh".into()
+                    }
                     None => format!("{} {}", id.replace('-', " "), keywords(&id)),
                 };
                 out.push(crate::palette::Item {
@@ -318,7 +330,8 @@ mod tests {
         for (_, entries) in menubar(&keys, &["web".into()]) {
             for e in entries {
                 if let Entry::Item { id, accel, .. } = e {
-                    if ssh_destination(&id).is_some() || id == REMOTE_MONITOR {
+                    if ssh_destination(&id).is_some() || id == REMOTE_MONITOR || id == REMOTE_FILES
+                    {
                         continue;
                     }
                     let a = action(&id).unwrap_or_else(|| panic!("{id} has no action"));
@@ -348,7 +361,8 @@ mod tests {
             assert!(
                 action(&i.id).is_some()
                     || ssh_destination(&i.id).is_some()
-                    || i.id == REMOTE_MONITOR,
+                    || i.id == REMOTE_MONITOR
+                    || i.id == REMOTE_FILES,
                 "{} runs nothing",
                 i.id
             );
@@ -420,6 +434,7 @@ mod tests {
             ids,
             vec![
                 (REMOTE_MONITOR.into(), true),
+                (REMOTE_FILES.into(), true),
                 ("ssh:web".into(), true),
                 ("ssh:db-1".into(), true)
             ]

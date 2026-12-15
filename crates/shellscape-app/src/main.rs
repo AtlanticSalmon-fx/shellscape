@@ -42,7 +42,7 @@ use shellscape_core::{
 use shellscape_plugin::{NullHost, PluginHost};
 use shellscape_pty::{LocalPty, PtyOptions};
 use shellscape_render::{FontOptions, Frame, PaletteView, PaneView, Renderer, TabBar};
-use shellscape_ssh::{ConnectOptions, SshConfig};
+use shellscape_ssh::{ConnectOptions, SshClient, SshConfig};
 use shellscape_term::{SessionConfig, TermSession};
 use shortcuts::{Action, Bound, Keymap};
 use winit::application::ApplicationHandler;
@@ -610,25 +610,57 @@ impl Frontend {
         self.add_pane(started, size, remote)
     }
 
-    /// Open the resource monitor for the focused pane's server as a split.
-    /// `Err` explains why it can't (not a remote pane, not connected).
-    fn open_monitor(&mut self) -> std::result::Result<(), String> {
+    /// The focused pane's server connection, for side panes.
+    fn focused_server(&self, what: &str) -> std::result::Result<(String, SshClient), String> {
         let Some(dest) = self.focused().remote.clone() else {
-            return Err("资源监控需要先连上服务器（当前是本地窗格）".into());
+            return Err(format!("{what}需要先连上服务器（当前是本地窗格）"));
         };
         let opts = ConnectOptions::for_destination(&SshConfig::load_user(), &dest);
-        let Some(client) = shellscape_ssh::shared_client(&opts) else {
-            return Err(format!("还没连上 {dest}"));
-        };
-        let size = self.focused_size();
-        let pane = shellscape_ssh::MonitorPane::open(client, size);
-        let started = self.spawner.start(size, Box::new(pane));
+        match shellscape_ssh::shared_client(&opts) {
+            Some(c) => Ok((dest, c)),
+            None => Err(format!("还没连上 {dest}")),
+        }
+    }
+
+    /// Open a side pane beside the focused one.
+    fn open_side_pane(
+        &mut self,
+        dest: String,
+        transport: Box<dyn Transport>,
+        size: WindowSize,
+    ) -> std::result::Result<(), String> {
+        let started = self.spawner.start(size, transport);
         let id = self
             .add_pane(started, size, Some(dest))
-            .ok_or("资源监控没能打开")?;
+            .ok_or("窗格没能打开")?;
         self.workspace.split(id, SplitDir::Right);
         self.relayout();
         Ok(())
+    }
+
+    /// Open the resource monitor for the focused pane's server as a split.
+    /// `Err` explains why it can't (not a remote pane, not connected).
+    fn open_monitor(&mut self) -> std::result::Result<(), String> {
+        let (dest, client) = self.focused_server("资源监控")?;
+        let size = self.focused_size();
+        let pane = shellscape_ssh::MonitorPane::open(client, size);
+        self.open_side_pane(dest, Box::new(pane), size)
+    }
+
+    /// Browse the focused pane's server (from its directory if known).
+    fn open_files(&mut self) -> std::result::Result<(), String> {
+        let (dest, client) = self.focused_server("文件浏览")?;
+        let size = self.focused_size();
+        let session = &self.focused().session;
+        // OSC 7 if the remote shell sends it, else the "user@host: dir" title.
+        let start = session
+            .cwd()
+            .or_else(|| shellscape_ssh::browser_view::dir_from_title(&session.title()));
+        let downloads = dirs::download_dir()
+            .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+            .unwrap_or_else(std::env::temp_dir);
+        let pane = shellscape_ssh::FileBrowserPane::open(client, start, downloads, size);
+        self.open_side_pane(dest, Box::new(pane), size)
     }
 
     fn add_pane(
@@ -1421,8 +1453,13 @@ impl App {
     fn menu_item(&mut self, el: &ActiveEventLoop, id: &str) {
         if let Some(dest) = menu_model::ssh_destination(id) {
             self.open_ssh_tab(dest);
-        } else if id == menu_model::REMOTE_MONITOR {
-            let r = self.ui.as_mut().map(Frontend::open_monitor);
+        } else if id == menu_model::REMOTE_MONITOR || id == menu_model::REMOTE_FILES {
+            let open = if id == menu_model::REMOTE_MONITOR {
+                Frontend::open_monitor
+            } else {
+                Frontend::open_files
+            };
+            let r = self.ui.as_mut().map(open);
             if let Some(Err(msg)) = r {
                 self.show_notice(notice::Notice::new(msg, true));
             }

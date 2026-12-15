@@ -1,0 +1,799 @@
+//! A remote file browser as a terminal pane.
+//!
+//! Like [`crate::monitor_view`], [`FileBrowserPane`] is a [`Transport`]
+//! whose output is drawn with ANSI text, so the terminal renderer shows it
+//! and no extra UI toolkit is needed. It browses the server over SFTP on
+//! the pane's shared SSH connection, previews text files, and downloads
+//! files or folders to the local Downloads folder.
+//!
+//! Keys: ↑/↓ or j/k move, Enter/→ opens a folder (or previews a file),
+//! ←/Backspace goes up, PgUp/PgDn, g/G, `.` shows hidden files,
+//! `d` downloads, `r` refreshes, `q`/Esc closes.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use shellscape_core::{Transport, TransportError, TransportKind, WindowSize};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::client::{SshClient, SshError};
+use crate::monitor_view::human_bytes;
+use crate::sftp::{EntryKind, RemoteEntry, RemoteFs, remote_parent};
+
+/// Bytes read for a text preview.
+const PREVIEW_BYTES: usize = 16 * 1024;
+
+// --------------------------------------------------------------- keys
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+    Open,
+    Back,
+    ToggleHidden,
+    Download,
+    Refresh,
+    Quit,
+}
+
+/// Decode terminal input bytes into keys (arrows in normal and
+/// application cursor mode, a few letters).
+pub fn parse_keys(bytes: &[u8]) -> Vec<Key> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        let (key, len) = match rest {
+            [0x1b, b'[' | b'O', b'A', ..] => (Some(Key::Up), 3),
+            [0x1b, b'[' | b'O', b'B', ..] => (Some(Key::Down), 3),
+            [0x1b, b'[' | b'O', b'C', ..] => (Some(Key::Open), 3),
+            [0x1b, b'[' | b'O', b'D', ..] => (Some(Key::Back), 3),
+            [0x1b, b'[' | b'O', b'H', ..] => (Some(Key::Top), 3),
+            [0x1b, b'[' | b'O', b'F', ..] => (Some(Key::Bottom), 3),
+            [0x1b, b'[', b'5', b'~', ..] => (Some(Key::PageUp), 4),
+            [0x1b, b'[', b'6', b'~', ..] => (Some(Key::PageDown), 4),
+            [0x1b, b'[', ..] => {
+                // Unknown CSI: skip to its final byte.
+                let end = rest[2..]
+                    .iter()
+                    .position(|b| (0x40..=0x7e).contains(b))
+                    .map_or(rest.len(), |p| p + 3);
+                (None, end)
+            }
+            [0x1b, ..] => (Some(Key::Quit), 1),
+            [b'k', ..] => (Some(Key::Up), 1),
+            [b'j', ..] => (Some(Key::Down), 1),
+            [b'\r' | b'\n' | b'l', ..] => (Some(Key::Open), 1),
+            [0x7f | 0x08 | b'h' | b'-', ..] => (Some(Key::Back), 1),
+            [b'g', ..] => (Some(Key::Top), 1),
+            [b'G', ..] => (Some(Key::Bottom), 1),
+            [b'.', ..] => (Some(Key::ToggleHidden), 1),
+            [b'd', ..] => (Some(Key::Download), 1),
+            [b'r', ..] => (Some(Key::Refresh), 1),
+            [b'q' | b'Q' | 0x03, ..] => (Some(Key::Quit), 1),
+            _ => (None, 1),
+        };
+        out.extend(key);
+        i += len;
+    }
+    out
+}
+
+/// Guess the remote working directory from a shell window title such as
+/// `user@host: ~/src` (bash, zsh defaults). Used when the shell does not
+/// report its directory with OSC 7. `~` paths are resolved later.
+pub fn dir_from_title(title: &str) -> Option<String> {
+    let at = title.find('@')?;
+    let rest = &title[at..];
+    let colon = rest.find(':')?;
+    let dir = rest[colon + 1..].trim();
+    let dir = dir.split(" — ").next().unwrap_or(dir).trim();
+    (dir.starts_with('/') || dir == "~" || dir.starts_with("~/")).then(|| dir.to_string())
+}
+
+// -------------------------------------------------------------- state
+
+/// I/O the browser asks for; done off the drawing thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Job {
+    List(String),
+    Preview(String),
+    Download(String),
+}
+
+/// Pure browser state: what is listed, selected and shown.
+#[derive(Debug, Default)]
+pub struct Browser {
+    pub cwd: String,
+    entries: Vec<RemoteEntry>,
+    pub show_hidden: bool,
+    pub selected: usize,
+    scroll: usize,
+    /// Name to select after the next listing (coming back up a level).
+    reselect: Option<String>,
+    pub preview: Option<(String, Vec<String>)>,
+    pub status: String,
+    pub loading: bool,
+}
+
+impl Browser {
+    pub fn new(start: &str) -> (Self, Job) {
+        let b = Self {
+            cwd: start.to_string(),
+            loading: true,
+            ..Self::default()
+        };
+        (b, Job::List(start.to_string()))
+    }
+
+    pub fn visible(&self) -> Vec<&RemoteEntry> {
+        self.entries
+            .iter()
+            .filter(|e| self.show_hidden || !e.is_hidden())
+            .collect()
+    }
+
+    pub fn current(&self) -> Option<&RemoteEntry> {
+        self.visible().get(self.selected).copied()
+    }
+
+    pub fn listed(&mut self, dir: String, r: Result<Vec<RemoteEntry>, String>) {
+        self.loading = false;
+        match r {
+            Ok(entries) => {
+                self.cwd = dir;
+                self.entries = entries;
+                self.selected = 0;
+                self.scroll = 0;
+                self.preview = None;
+                if let Some(name) = self.reselect.take()
+                    && let Some(i) = self.visible().iter().position(|e| e.name == name)
+                {
+                    self.selected = i;
+                }
+                self.status.clear();
+            }
+            Err(e) => self.status = format!("打不开 {dir}：{e}"),
+        }
+    }
+
+    /// Apply a key. Returns I/O to start, and whether to close.
+    pub fn key(&mut self, k: Key, page: usize) -> (Option<Job>, bool) {
+        let n = self.visible().len();
+        let last = n.saturating_sub(1);
+        let page = page.max(1);
+        match k {
+            Key::Up => self.selected = self.selected.saturating_sub(1),
+            Key::Down => self.selected = (self.selected + 1).min(last),
+            Key::PageUp => self.selected = self.selected.saturating_sub(page),
+            Key::PageDown => self.selected = (self.selected + page).min(last),
+            Key::Top => self.selected = 0,
+            Key::Bottom => self.selected = last,
+            Key::ToggleHidden => {
+                let name = self.current().map(|e| e.name.clone());
+                self.show_hidden = !self.show_hidden;
+                self.selected = name
+                    .and_then(|nm| self.visible().iter().position(|e| e.name == nm))
+                    .unwrap_or(0);
+            }
+            Key::Refresh => {
+                self.reselect = self.current().map(|e| e.name.clone());
+                self.loading = true;
+                return (Some(Job::List(self.cwd.clone())), false);
+            }
+            Key::Back => {
+                if self.cwd == "/" {
+                    return (None, false);
+                }
+                self.reselect = Some(crate::sftp::remote_name(&self.cwd).to_string());
+                self.loading = true;
+                return (Some(Job::List(remote_parent(&self.cwd))), false);
+            }
+            Key::Open => {
+                let Some(e) = self.current() else {
+                    return (None, false);
+                };
+                let path = e.path.clone();
+                return match e.kind {
+                    // Symlinks may point at folders; listing tells.
+                    EntryKind::Dir | EntryKind::Symlink => {
+                        self.loading = true;
+                        (Some(Job::List(path)), false)
+                    }
+                    _ => (Some(Job::Preview(path)), false),
+                };
+            }
+            Key::Download => {
+                return (self.current().map(|e| Job::Download(e.path.clone())), false);
+            }
+            Key::Quit => return (None, true),
+        }
+        // Moving clears a preview of another file.
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|(p, _)| Some(p) != self.current().map(|e| &e.path))
+        {
+            self.preview = None;
+        }
+        (None, false)
+    }
+
+    /// Keep the selection on screen for a list `height` rows tall.
+    fn scroll_into_view(&mut self, height: usize) {
+        let height = height.max(1);
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + height {
+            self.scroll = self.selected + 1 - height;
+        }
+    }
+
+    /// Full-screen frame.
+    pub fn render(&mut self, size: WindowSize) -> String {
+        let cols = size.cols.max(10) as usize;
+        let rows = size.rows.max(4) as usize;
+        let mut lines: Vec<String> = Vec::new();
+        let title = format!(" {}{}", self.cwd, if self.loading { "  …" } else { "" });
+        lines.push(format!("\x1b[7m{}\x1b[0m", pad(&title, cols)));
+
+        let preview_rows = match &self.preview {
+            Some(_) => (rows.saturating_sub(3)) / 2,
+            None => 0,
+        };
+        let list_h = rows.saturating_sub(2 + preview_rows);
+        self.scroll_into_view(list_h);
+        let visible = self.visible();
+        let name_w = cols.saturating_sub(26).max(8);
+        if visible.is_empty() && !self.loading {
+            lines.push("\x1b[90m  （空文件夹）\x1b[0m".into());
+        }
+        for (i, e) in visible.iter().enumerate().skip(self.scroll).take(list_h) {
+            let color = match e.kind {
+                EntryKind::Dir => "\x1b[1;34m",
+                EntryKind::Symlink => "\x1b[36m",
+                EntryKind::File if e.mode.is_some_and(|m| m & 0o111 != 0) => "\x1b[32m",
+                _ => "",
+            };
+            let mark = if i == self.selected { "›" } else { " " };
+            let size = if e.is_dir() {
+                String::new()
+            } else {
+                human_bytes(e.size as f64)
+            };
+            let name = match e.kind {
+                EntryKind::Dir => format!("{}/", e.name),
+                EntryKind::Symlink => format!("{} ↪", e.name),
+                _ => e.name.clone(),
+            };
+            let body = format!(
+                "{mark} {color}{}\x1b[0m {:>7}  {}",
+                pad(&name, name_w),
+                size,
+                pad(&age(e.modified), cols.saturating_sub(name_w + 12))
+            );
+            if i == self.selected {
+                let body = body.replace("\x1b[0m", "\x1b[0;48;5;238m");
+                lines.push(format!("\x1b[48;5;238m{body}\x1b[K\x1b[0m"));
+            } else {
+                lines.push(body);
+            }
+        }
+        if let Some((path, text)) = &self.preview {
+            while lines.len() < rows.saturating_sub(1 + preview_rows) {
+                lines.push(String::new());
+            }
+            lines.push(format!(
+                "\x1b[90m{}\x1b[0m",
+                fit(&format!("── {} ", crate::sftp::remote_name(path)), cols)
+                    + &"─".repeat(
+                        cols.saturating_sub(
+                            format!("── {} ", crate::sftp::remote_name(path)).width()
+                        )
+                    )
+            ));
+            for l in text.iter().take(preview_rows.saturating_sub(1)) {
+                lines.push(l.clone());
+            }
+        }
+
+        let mut out = String::from("\x1b[H");
+        for i in 0..rows - 1 {
+            let l = lines.get(i).map(String::as_str).unwrap_or("");
+            out.push_str(&clip_ansi(l, cols));
+            out.push_str("\x1b[0m\x1b[K\r\n");
+        }
+        let foot = if self.status.is_empty() {
+            " ↑↓ 选择 · Enter 打开 · ← 上一级 · d 下载 · . 隐藏文件 · r 刷新 · q 关闭".to_string()
+        } else {
+            format!(" {}", self.status)
+        };
+        out.push_str(&format!("\x1b[90m{}\x1b[0m\x1b[K", fit(&foot, cols)));
+        out
+    }
+}
+
+fn age(t: Option<SystemTime>) -> String {
+    let Some(t) = t else { return String::new() };
+    let Ok(d) = SystemTime::now().duration_since(t) else {
+        return "刚刚".into();
+    };
+    let s = d.as_secs();
+    match s {
+        0..60 => "刚刚".into(),
+        60..3600 => format!("{}分钟前", s / 60),
+        3600..86_400 => format!("{}小时前", s / 3600),
+        86_400..2_592_000 => format!("{}天前", s / 86_400),
+        _ => format!("{}个月前", s / 2_592_000),
+    }
+}
+
+/// Text preview lines, or a note for binary files.
+pub fn preview_lines(bytes: &[u8], width: usize) -> Vec<String> {
+    if bytes.contains(&0) {
+        return vec![format!(
+            "\x1b[90m（二进制文件，{}）\x1b[0m",
+            human_bytes(bytes.len() as f64)
+        )];
+    }
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(|l| {
+            fit(
+                &l.replace('\t', "    ")
+                    .replace(|c: char| c.is_control(), ""),
+                width,
+            )
+        })
+        .collect()
+}
+
+fn fit(s: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut w = 0;
+    for c in s.chars() {
+        let cw = c.width().unwrap_or(0);
+        if w + cw > width {
+            break;
+        }
+        w += cw;
+        out.push(c);
+    }
+    out
+}
+
+fn pad(s: &str, width: usize) -> String {
+    let f = fit(s, width);
+    let w = f.width();
+    format!("{f}{}", " ".repeat(width.saturating_sub(w)))
+}
+
+fn clip_ansi(s: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut w = 0;
+    let mut in_esc = false;
+    for c in s.chars() {
+        if in_esc {
+            out.push(c);
+            if c.is_ascii_alphabetic() {
+                in_esc = false;
+            }
+        } else if c == '\x1b' {
+            in_esc = true;
+            out.push(c);
+        } else {
+            let cw = c.width().unwrap_or(0);
+            if w + cw <= width {
+                w += cw;
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// A free local path for a download: `name`, `name (1)`, …
+pub fn unique_local_path(dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (name.to_string(), String::new()),
+    };
+    (1..)
+        .map(|i| dir.join(format!("{stem} ({i}){ext}")))
+        .find(|p| !p.exists())
+        .expect("some free name")
+}
+
+// --------------------------------------------------------------- pane
+
+enum Msg {
+    Keys(Vec<u8>),
+    Resize(WindowSize),
+    Listed(String, Result<Vec<RemoteEntry>, String>),
+    Previewed(String, Result<Vec<u8>, String>),
+    Status(String),
+}
+
+/// See the module docs.
+pub struct FileBrowserPane {
+    host: String,
+    tx: mpsc::Sender<Msg>,
+    reader: Option<PaneReader>,
+    exit: Arc<Mutex<Option<i32>>>,
+}
+
+impl FileBrowserPane {
+    /// Browse `client` starting at `start` (the login directory if `None`);
+    /// downloads go to `downloads`.
+    pub fn open(
+        client: SshClient,
+        start: Option<String>,
+        downloads: PathBuf,
+        size: WindowSize,
+    ) -> Self {
+        let host = client.host().alias.clone();
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let exit = Arc::new(Mutex::new(None));
+
+        // I/O worker: one SFTP session, jobs in order.
+        let back = tx.clone();
+        std::thread::spawn(move || io_worker(client, start, downloads, job_rx, back));
+
+        let exit_w = exit.clone();
+        let title = host.clone();
+        std::thread::spawn(move || {
+            let mut size = size;
+            let mut b = Browser {
+                cwd: "…".into(),
+                loading: true,
+                ..Browser::default()
+            };
+            let _ =
+                out_tx.send(format!("\x1b[?1049h\x1b[?25l\x1b]0;{title} 文件\x07").into_bytes());
+            let _ = out_tx.send(b.render(size).into_bytes());
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    Msg::Keys(bytes) => {
+                        let page = size.rows.saturating_sub(3) as usize;
+                        let mut quit = false;
+                        for k in parse_keys(&bytes) {
+                            let (job, q) = b.key(k, page);
+                            quit |= q;
+                            if let Some(j) = job {
+                                let _ = job_tx.send(j);
+                            }
+                        }
+                        if quit {
+                            break;
+                        }
+                    }
+                    Msg::Resize(s) => size = s,
+                    Msg::Listed(dir, r) => b.listed(dir, r),
+                    Msg::Previewed(path, r) => match r {
+                        Ok(bytes) => {
+                            let lines = preview_lines(&bytes, size.cols as usize);
+                            b.preview = Some((path, lines));
+                        }
+                        Err(e) => b.status = format!("预览失败：{e}"),
+                    },
+                    Msg::Status(s) => b.status = s,
+                }
+                if out_tx.send(b.render(size).into_bytes()).is_err() {
+                    break;
+                }
+            }
+            *exit_w.lock().unwrap() = Some(0);
+            let _ = out_tx.send(b"\x1b[?25h\x1b[?1049l".to_vec());
+        });
+
+        Self {
+            host,
+            tx,
+            reader: Some(PaneReader {
+                rx: out_rx,
+                pending: Vec::new(),
+                pos: 0,
+            }),
+            exit,
+        }
+    }
+}
+
+fn io_worker(
+    client: SshClient,
+    start: Option<String>,
+    downloads: PathBuf,
+    jobs: mpsc::Receiver<Job>,
+    back: mpsc::Sender<Msg>,
+) {
+    let fs: RemoteFs = match client.sftp() {
+        Ok(fs) => fs,
+        Err(e) => {
+            let _ = back.send(Msg::Listed("?".into(), Err(e.to_string())));
+            return;
+        }
+    };
+    let home = fs.home().ok();
+    let start = match start {
+        Some(s) if s.starts_with('/') => s,
+        Some(s) if s == "~" || s.starts_with("~/") => match &home {
+            Some(h) => format!("{h}{}", &s[1..]),
+            None => "/".into(),
+        },
+        _ => home.unwrap_or_else(|| "/".into()),
+    };
+    let list = |dir: String| {
+        let r = fs.list(&dir).map_err(|e: SshError| e.to_string());
+        let dir = fs.canonicalize(&dir).unwrap_or(dir);
+        Msg::Listed(dir, r)
+    };
+    if back.send(list(start)).is_err() {
+        return;
+    }
+    while let Ok(job) = jobs.recv() {
+        let msg = match job {
+            Job::List(dir) => list(dir),
+            Job::Preview(path) => {
+                let r = fs
+                    .read_head(&path, PREVIEW_BYTES)
+                    .map_err(|e| e.to_string());
+                Msg::Previewed(path, r)
+            }
+            Job::Download(path) => {
+                let name = crate::sftp::remote_name(&path).to_string();
+                let _ = std::fs::create_dir_all(&downloads);
+                let target = unique_local_path(&downloads, &name);
+                let mut last = Instant::now();
+                let back_p = back.clone();
+                let r = fs.download(&path, &target, &mut |p| {
+                    if last.elapsed() >= Duration::from_millis(300) {
+                        last = Instant::now();
+                        let pct = p.total.filter(|t| *t > 0).map_or(100, |t| p.done * 100 / t);
+                        let _ = back_p.send(Msg::Status(format!("正在下载 {name}：{pct}%")));
+                    }
+                    true
+                });
+                Msg::Status(match r {
+                    Ok(n) => format!(
+                        "已下载 {}（{}）到 {}",
+                        target
+                            .file_name()
+                            .map_or(name.clone(), |f| f.to_string_lossy().into_owned()),
+                        human_bytes(n as f64),
+                        downloads.display()
+                    ),
+                    Err(e) => format!("下载 {name} 失败：{e}"),
+                })
+            }
+        };
+        if back.send(msg).is_err() {
+            return;
+        }
+    }
+}
+
+impl Transport for FileBrowserPane {
+    fn kind(&self) -> TransportKind {
+        TransportKind::Other(format!("files:{}", self.host))
+    }
+
+    fn take_reader(&mut self) -> Result<Box<dyn Read + Send>, TransportError> {
+        self.reader
+            .take()
+            .map(|r| Box::new(r) as Box<dyn Read + Send>)
+            .ok_or_else(|| TransportError::Other("reader already taken".into()))
+    }
+
+    fn take_writer(&mut self) -> Result<Box<dyn Write + Send>, TransportError> {
+        Ok(Box::new(KeyWriter {
+            tx: self.tx.clone(),
+        }))
+    }
+
+    fn resize(&mut self, size: WindowSize) -> Result<(), TransportError> {
+        let _ = self.tx.send(Msg::Resize(size));
+        Ok(())
+    }
+
+    fn try_wait(&mut self) -> Option<i32> {
+        *self.exit.lock().unwrap()
+    }
+}
+
+struct PaneReader {
+    rx: mpsc::Receiver<Vec<u8>>,
+    pending: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for PaneReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.pos >= self.pending.len() {
+            match self.rx.recv() {
+                Ok(c) => {
+                    self.pending = c;
+                    self.pos = 0;
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = buf.len().min(self.pending.len() - self.pos);
+        buf[..n].copy_from_slice(&self.pending[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+struct KeyWriter {
+    tx: mpsc::Sender<Msg>,
+}
+
+impl Write for KeyWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = self.tx.send(Msg::Keys(buf.to_vec()));
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn e(name: &str, kind: EntryKind, size: u64) -> RemoteEntry {
+        RemoteEntry {
+            name: name.into(),
+            path: format!("/srv/{name}"),
+            kind,
+            size,
+            modified: Some(SystemTime::now() - Duration::from_secs(7200)),
+            mode: Some(0o644),
+            owner: None,
+            group: None,
+        }
+    }
+
+    fn browser() -> Browser {
+        let (mut b, job) = Browser::new("/srv");
+        assert_eq!(job, Job::List("/srv".into()));
+        b.listed(
+            "/srv".into(),
+            Ok(vec![
+                e("app", EntryKind::Dir, 0),
+                e(".env", EntryKind::File, 10),
+                e("notes.txt", EntryKind::File, 2048),
+                e("run.sh", EntryKind::File, 99),
+            ]),
+        );
+        b
+    }
+
+    #[test]
+    fn directory_from_window_title() {
+        assert_eq!(
+            dir_from_title("root@vm: ~/demo-files").as_deref(),
+            Some("~/demo-files")
+        );
+        assert_eq!(
+            dir_from_title("me@box:/srv/app").as_deref(),
+            Some("/srv/app")
+        );
+        assert_eq!(dir_from_title("me@box: ~").as_deref(), Some("~"));
+        assert_eq!(dir_from_title("vim notes.txt"), None);
+        assert_eq!(dir_from_title("me@box: htop"), None);
+    }
+
+    #[test]
+    fn keys_are_decoded() {
+        assert_eq!(
+            parse_keys(b"\x1b[A\x1bOBjk\r\x7f.dq\x1b[5~\x1b[1;5C"),
+            vec![
+                Key::Up,
+                Key::Down,
+                Key::Down,
+                Key::Up,
+                Key::Open,
+                Key::Back,
+                Key::ToggleHidden,
+                Key::Download,
+                Key::Quit,
+                Key::PageUp,
+            ]
+        );
+        assert_eq!(parse_keys(b"\x1b"), vec![Key::Quit]);
+    }
+
+    #[test]
+    fn navigation_and_jobs() {
+        let mut b = browser();
+        assert_eq!(b.visible().len(), 3, "hidden files are hidden by default");
+        assert_eq!(b.key(Key::Open, 10).0, Some(Job::List("/srv/app".into())));
+        b.key(Key::Down, 10);
+        assert_eq!(
+            b.key(Key::Open, 10).0,
+            Some(Job::Preview("/srv/notes.txt".into()))
+        );
+        assert_eq!(
+            b.key(Key::Download, 10).0,
+            Some(Job::Download("/srv/notes.txt".into()))
+        );
+        b.key(Key::ToggleHidden, 10);
+        assert_eq!(b.current().unwrap().name, "notes.txt", "selection kept");
+        b.key(Key::Bottom, 10);
+        assert_eq!(b.current().unwrap().name, "run.sh");
+        b.key(Key::Down, 10);
+        assert_eq!(b.current().unwrap().name, "run.sh", "stops at the end");
+        assert_eq!(b.key(Key::Back, 10).0, Some(Job::List("/".into())));
+        // Coming back up selects the folder we came from.
+        b.listed(
+            "/".into(),
+            Ok(vec![
+                e("etc", EntryKind::Dir, 0),
+                e("srv", EntryKind::Dir, 0),
+            ]),
+        );
+        assert_eq!(b.current().unwrap().name, "srv");
+        assert_eq!(b.key(Key::Back, 10).0, None, "already at /");
+        assert!(b.key(Key::Quit, 10).1);
+    }
+
+    #[test]
+    fn render_fits_and_shows_entries() {
+        let mut b = browser();
+        b.preview = Some(("/srv/notes.txt".into(), preview_lines(b"hello\nworld", 40)));
+        for cols in [24u16, 40, 100] {
+            let f = b.render(WindowSize::cells(cols, 12));
+            assert!(f.contains("app/"));
+            assert_eq!(f.matches("\r\n").count(), 11);
+            for line in f.split("\r\n") {
+                let plain: String = {
+                    let mut s = String::new();
+                    let mut esc = false;
+                    for c in line.chars() {
+                        if esc {
+                            esc = !c.is_ascii_alphabetic();
+                        } else if c == '\x1b' {
+                            esc = true;
+                        } else {
+                            s.push(c);
+                        }
+                    }
+                    s
+                };
+                assert!(plain.width() <= cols as usize, "{cols}: {plain:?}");
+            }
+        }
+        let f = b.render(WindowSize::cells(80, 12));
+        assert!(f.contains("2小时前") && f.contains("2.0K") && f.contains("world"));
+    }
+
+    #[test]
+    fn previews_and_download_names() {
+        assert_eq!(preview_lines(b"a\tb\nc", 80), vec!["a    b", "c"]);
+        assert!(preview_lines(b"\x00\x01", 80)[0].contains("二进制"));
+        let dir = std::env::temp_dir().join(format!("ss-dl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(unique_local_path(&dir, "a.txt"), dir.join("a.txt"));
+        std::fs::write(dir.join("a.txt"), "").unwrap();
+        assert_eq!(unique_local_path(&dir, "a.txt"), dir.join("a (1).txt"));
+        assert_eq!(unique_local_path(&dir, "README"), dir.join("README"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

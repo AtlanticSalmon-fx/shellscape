@@ -19,6 +19,7 @@
 //!
 //! [`Transport`]: shellscape_core::Transport
 
+pub mod browser_view;
 pub mod client;
 pub mod config;
 pub mod interactive;
@@ -27,6 +28,7 @@ pub mod monitor_view;
 pub mod sftp;
 pub mod shell;
 
+pub use browser_view::FileBrowserPane;
 pub use client::{
     AgentSource, ConnectOptions, ExecOutput, HostKeyPolicy, SshClient, SshError, WeakSshClient,
 };
