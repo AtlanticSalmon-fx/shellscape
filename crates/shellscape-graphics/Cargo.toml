@@ -8,9 +8,9 @@ rust-version.workspace = true
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
-base64 = "0.22"
+base64 = "0.23"
 flate2 = "1"
 
 [dev-dependencies]
-base64 = "0.22"
+base64 = "0.23"
 flate2 = "1"
