@@ -92,6 +92,12 @@ pub enum Key {
     Cancel,
     /// Show the last download in the file manager.
     Reveal,
+    /// Delete the selection (asks first).
+    Delete,
+    /// Rename the selection.
+    Rename,
+    /// Make a folder here.
+    NewFolder,
     Quit,
 }
 
@@ -111,6 +117,8 @@ pub fn parse_keys(bytes: &[u8]) -> Vec<Key> {
             [0x1b, b'[' | b'O', b'F', ..] => (Some(Key::Bottom), 3),
             [0x1b, b'[', b'5', b'~', ..] => (Some(Key::PageUp), 4),
             [0x1b, b'[', b'6', b'~', ..] => (Some(Key::PageDown), 4),
+            [0x1b, b'[', b'3', b'~', ..] => (Some(Key::Delete), 4),
+            [0x1b, b'O', b'Q', ..] => (Some(Key::Rename), 3),
             [0x1b, b'[', ..] => {
                 // Unknown CSI: skip to its final byte.
                 let end = rest[2..]
@@ -131,6 +139,9 @@ pub fn parse_keys(bytes: &[u8]) -> Vec<Key> {
             [b'r', ..] => (Some(Key::Refresh), 1),
             [b'x', ..] => (Some(Key::Cancel), 1),
             [b'o', ..] => (Some(Key::Reveal), 1),
+            [b'D', ..] => (Some(Key::Delete), 1),
+            [b'R', ..] => (Some(Key::Rename), 1),
+            [b'n', ..] => (Some(Key::NewFolder), 1),
             [b'q' | b'Q' | 0x03, ..] => (Some(Key::Quit), 1),
             _ => (None, 1),
         };
@@ -160,6 +171,36 @@ pub enum Job {
     List(String),
     Preview(String),
     Download(String),
+    /// Remove a file or (`folder`) a whole folder, then list `dir` again.
+    Delete {
+        path: String,
+        dir: String,
+        folder: bool,
+    },
+    Rename {
+        from: String,
+        to: String,
+        dir: String,
+    },
+    Mkdir {
+        path: String,
+        dir: String,
+    },
+}
+
+/// A question in the footer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Prompt {
+    /// "Delete X? (y/N)" for this path.
+    Delete {
+        path: String,
+        name: String,
+        dir: bool,
+    },
+    /// New name for this path; `input` starts as the old name.
+    Rename { path: String, input: String },
+    /// Name of a new folder.
+    Mkdir { input: String },
 }
 
 /// Pure browser state: what is listed, selected and shown.
@@ -174,6 +215,7 @@ pub struct Browser {
     reselect: Option<String>,
     pub preview: Option<(String, Vec<String>)>,
     pub image: Option<PreviewImage>,
+    pub prompt: Option<Prompt>,
     images_sent: u32,
     pub status: String,
     pub loading: bool,
@@ -271,6 +313,24 @@ impl Browser {
                 return (self.current().map(|e| Job::Download(e.path.clone())), false);
             }
             Key::Cancel | Key::Reveal => {}
+            Key::Delete => {
+                self.prompt = self.current().map(|e| Prompt::Delete {
+                    path: e.path.clone(),
+                    name: e.name.clone(),
+                    dir: e.is_dir(),
+                });
+            }
+            Key::Rename => {
+                self.prompt = self.current().map(|e| Prompt::Rename {
+                    path: e.path.clone(),
+                    input: e.name.clone(),
+                });
+            }
+            Key::NewFolder => {
+                self.prompt = Some(Prompt::Mkdir {
+                    input: String::new(),
+                })
+            }
             Key::Quit => return (None, true),
         }
         // Moving clears a preview of another file.
@@ -283,6 +343,87 @@ impl Browser {
             self.image = None;
         }
         (None, false)
+    }
+
+    /// Typed bytes while a prompt is open. Returns a job once answered.
+    pub fn prompt_input(&mut self, bytes: &[u8]) -> Option<Job> {
+        let prompt = self.prompt.take()?;
+        let dir = self.cwd.clone();
+        if let Prompt::Delete {
+            path,
+            name,
+            dir: folder,
+        } = prompt
+        {
+            if matches!(bytes.first(), Some(b'y' | b'Y')) {
+                self.reselect = None;
+                self.status = format!("正在删除 {name}…");
+                return Some(Job::Delete { path, dir, folder });
+            }
+            self.status = "已取消".into();
+            return None;
+        }
+        let (mut input, rename_from) = match prompt {
+            Prompt::Rename { path, input } => (input, Some(path)),
+            Prompt::Mkdir { input } => (input, None),
+            Prompt::Delete { .. } => unreachable!(),
+        };
+        let reopen = |input: String, from: &Option<String>| match from {
+            Some(path) => Prompt::Rename {
+                path: path.clone(),
+                input,
+            },
+            None => Prompt::Mkdir { input },
+        };
+        let text = String::from_utf8_lossy(bytes);
+        // A lone Esc (not an arrow key's sequence), Ctrl+C: give up.
+        if bytes == [0x1b] || bytes.contains(&0x03) {
+            self.status = "已取消".into();
+            return None;
+        }
+        if bytes.first() == Some(&0x1b) {
+            self.prompt = Some(reopen(input, &rename_from));
+            return None;
+        }
+        let mut in_escape = false;
+        for c in text.chars() {
+            if in_escape {
+                // Skip arrow keys and other sequences up to their final byte.
+                in_escape = !(c.is_ascii_alphabetic() || c == '~');
+                continue;
+            }
+            match c {
+                '\x1b' => in_escape = true,
+                '\r' | '\n' => {
+                    let name = input.trim().to_string();
+                    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+                        self.status = "名字不能为空，也不能含 /".into();
+                        self.prompt = Some(reopen(input, &rename_from));
+                        return None;
+                    }
+                    let target = crate::sftp::remote_join(&dir, &name);
+                    self.reselect = Some(name);
+                    return Some(match rename_from {
+                        Some(from) if from == target => return None,
+                        Some(from) => Job::Rename {
+                            from,
+                            to: target,
+                            dir,
+                        },
+                        None => Job::Mkdir { path: target, dir },
+                    });
+                }
+                '\x7f' | '\x08' => {
+                    input.pop();
+                }
+                // Ctrl+U: clear the line.
+                '\x15' => input.clear(),
+                c if !c.is_control() => input.push(c),
+                _ => {}
+            }
+        }
+        self.prompt = Some(reopen(input, &rename_from));
+        None
     }
 
     /// Show `bytes` (the start of `path`, or all of it for images).
@@ -393,8 +534,29 @@ impl Browser {
             out.push_str(&clip_ansi(l, cols));
             out.push_str("\x1b[0m\x1b[K\r\n");
         }
-        let foot = if self.status.is_empty() {
-            " ↑↓ 选择 · Enter 打开 · ← 上一级 · d 下载 · x 取消 · o 显示下载 · . 隐藏文件 · r 刷新 · q 关闭"
+        let foot = if let Some(p) = &self.prompt {
+            match p {
+                Prompt::Delete { name, dir, .. } => format!(
+                    " \x1b[33m删除{} {name}？\x1b[0m\x1b[90m y 确定，其他键取消",
+                    if *dir {
+                        "文件夹（含里面所有文件）"
+                    } else {
+                        ""
+                    }
+                ),
+                Prompt::Rename { input, .. } => {
+                    format!(
+                        " 重命名为：\x1b[0m{input}\x1b[7m \x1b[0m\x1b[90m  Enter 确定 · Esc 取消"
+                    )
+                }
+                Prompt::Mkdir { input } => {
+                    format!(
+                        " 新文件夹名：\x1b[0m{input}\x1b[7m \x1b[0m\x1b[90m  Enter 确定 · Esc 取消"
+                    )
+                }
+            }
+        } else if self.status.is_empty() {
+            " ↑↓ 选择 · Enter 打开 · ← 上一级 · d 下载 · x 取消 · o 显示下载 · D 删除 · R 重命名 · n 新文件夹 · . 隐藏 · r 刷新 · q 关闭"
                 .to_string()
         } else {
             format!(" {}", self.status)
@@ -567,6 +729,11 @@ impl FileBrowserPane {
             let mut last_download: Option<PathBuf> = None;
             while let Ok(msg) = rx.recv() {
                 match msg {
+                    Msg::Keys(bytes) if b.prompt.is_some() => {
+                        if let Some(j) = b.prompt_input(&bytes) {
+                            let _ = job_tx.send(j);
+                        }
+                    }
                     Msg::Keys(bytes) => {
                         let page = size.rows.saturating_sub(3) as usize;
                         let mut quit = false;
@@ -690,6 +857,41 @@ fn io_worker(
     while let Ok(job) = jobs.recv() {
         let msg = match job {
             Job::List(dir) => list(dir),
+            Job::Delete { path, dir, folder } => {
+                let name = crate::sftp::remote_name(&path).to_string();
+                // Symlinks are listed as links, never as folders: removing
+                // one never touches what it points to.
+                let r = if folder {
+                    fs.remove_all(&path)
+                } else {
+                    fs.remove_file(&path)
+                };
+                let _ = back.send(list(dir));
+                Msg::Status(match r {
+                    Ok(()) => format!("已删除 {name}"),
+                    Err(e) => format!("删除 {name} 失败：{e}"),
+                })
+            }
+            Job::Rename { from, to, dir } => {
+                let r = if fs.stat(&to).ok().flatten().is_some() {
+                    Err(format!("{} 已存在", crate::sftp::remote_name(&to)))
+                } else {
+                    fs.rename(&from, &to).map_err(|e| e.to_string())
+                };
+                let _ = back.send(list(dir));
+                Msg::Status(match r {
+                    Ok(()) => format!("已重命名为 {}", crate::sftp::remote_name(&to)),
+                    Err(e) => format!("重命名失败：{e}"),
+                })
+            }
+            Job::Mkdir { path, dir } => {
+                let r = fs.create_dir(&path);
+                let _ = back.send(list(dir));
+                Msg::Status(match r {
+                    Ok(()) => format!("已新建文件夹 {}", crate::sftp::remote_name(&path)),
+                    Err(e) => format!("新建文件夹失败：{e}"),
+                })
+            }
             Job::Preview(path) => {
                 let r = fs
                     .read_head(
@@ -883,6 +1085,65 @@ mod tests {
         let t = kitty_transmit(9, &vec![7u8; 10_000]);
         assert_eq!(t.matches("\x1b_G").count(), 4);
         assert!(t.contains("m=0;"));
+    }
+
+    #[test]
+    fn delete_rename_and_new_folder_prompts() {
+        let mut b = Browser::default();
+        b.listed(
+            "/srv".into(),
+            Ok(vec![
+                e("app", EntryKind::Dir, 0),
+                e("notes.txt", EntryKind::File, 5),
+            ]),
+        );
+        b.key(Key::Down, 10);
+        // Delete asks first; anything but y cancels.
+        b.key(Key::Delete, 10);
+        assert!(matches!(b.prompt, Some(Prompt::Delete { .. })));
+        assert_eq!(b.prompt_input(b"n"), None);
+        assert!(b.prompt.is_none());
+        b.key(Key::Delete, 10);
+        assert_eq!(
+            b.prompt_input(b"y"),
+            Some(Job::Delete {
+                path: "/srv/notes.txt".into(),
+                dir: "/srv".into(),
+                folder: false
+            })
+        );
+        // Rename starts from the old name; backspace, UTF-8, Enter.
+        b.key(Key::Rename, 10);
+        assert_eq!(b.prompt_input("\x7f\x7f\x7f说明".as_bytes()), None);
+        assert!(b.render(WindowSize::cells(80, 10)).contains("notes.说明"));
+        assert_eq!(
+            b.prompt_input(b"\r"),
+            Some(Job::Rename {
+                from: "/srv/notes.txt".into(),
+                to: "/srv/notes.说明".into(),
+                dir: "/srv".into()
+            })
+        );
+        // New folder; arrow keys are ignored, Esc cancels, / is refused.
+        b.key(Key::NewFolder, 10);
+        assert_eq!(b.prompt_input(b"a/b\x1b[A"), None);
+        assert!(matches!(&b.prompt, Some(Prompt::Mkdir { input }) if input == "a/b"));
+        assert_eq!(b.prompt_input(b"\r"), None);
+        assert!(b.status.contains('/'), "{}", b.status);
+        assert_eq!(b.prompt_input(&[0x1b]), None);
+        assert!(b.prompt.is_none());
+        b.key(Key::NewFolder, 10);
+        assert_eq!(
+            b.prompt_input("新建\r".as_bytes()),
+            Some(Job::Mkdir {
+                path: "/srv/新建".into(),
+                dir: "/srv".into()
+            })
+        );
+        assert_eq!(
+            parse_keys(b"\x1b[3~DRn"),
+            vec![Key::Delete, Key::Delete, Key::Rename, Key::NewFolder]
+        );
     }
 
     #[test]
