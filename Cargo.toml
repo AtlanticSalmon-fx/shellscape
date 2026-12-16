@@ -56,5 +56,5 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "fs", "sync", "ti
 
 # plugins: plain WASM modules, compiled with Cranelift on first use.
 # (47 is the newest release whose MSRV fits rust-version above.)
-wasmtime = { version = "47", default-features = false, features = ["cranelift", "runtime", "std"] }
+wasmtime = { version = "48", default-features = false, features = ["cranelift", "runtime", "std"] }
 wat = "1"
