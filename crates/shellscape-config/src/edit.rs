@@ -56,9 +56,37 @@ pub fn set_in(text: &str, key: &str, v: &Value) -> Result<String, String> {
         }
         _ => {
             table.insert(leaf, new);
+            // The template lists every setting commented out; drop that
+            // example line now that the real one is there.
+            let section = key[..key.len() - leaf.len()].trim_end_matches('.');
+            return Ok(drop_example(&doc.to_string(), section, leaf));
         }
     }
     Ok(doc.to_string())
+}
+
+/// `text` without the first commented-out `# leaf = …` line of table
+/// `section` (`""` for top-level keys).
+fn drop_example(text: &str, section: &str, leaf: &str) -> String {
+    let mut current = String::new();
+    let mut dropped = false;
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let t = line.trim();
+        if t.starts_with('[') && !t.starts_with("[[") {
+            current = t.trim_matches(['[', ']']).trim().to_owned();
+        } else if !dropped
+            && current == section
+            && let Some(rest) = t.strip_prefix('#')
+            && let Some(after) = rest.trim_start().strip_prefix(leaf)
+            && after.trim_start().starts_with('=')
+        {
+            dropped = true;
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 /// Set `key` in the file at `path` (created if missing).
@@ -106,6 +134,19 @@ mod tests {
         );
         let out = set_in("", "scrollback", &Value::Int(5000)).unwrap();
         assert_eq!(out.trim(), "scrollback = 5000");
+    }
+
+    #[test]
+    fn replaces_the_templates_example_line() {
+        let template = crate::import::template();
+        let out = set_in(&template, "font.size", &Value::Float(16.0)).unwrap();
+        assert!(out.contains("size = 16.0"), "{out}");
+        assert!(!out.contains("# size ="), "{out}");
+        // Other examples, and the same name in other tables, stay.
+        assert!(out.contains("# line_height ="));
+        let out = set_in(&template, "scrollback", &Value::Int(5000)).unwrap();
+        assert!(!out.contains("# scrollback ="), "{out}");
+        assert_eq!(crate::Config::parse(&out).unwrap().scrollback, 5000);
     }
 
     #[test]
