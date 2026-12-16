@@ -10,3 +10,7 @@ rust-version.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 base64 = "0.22"
 flate2 = "1"
+
+[dev-dependencies]
+base64 = "0.22"
+flate2 = "1"

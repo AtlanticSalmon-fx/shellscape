@@ -491,10 +491,11 @@ impl TableUi {
         fill(snap, 0, 0, cols, BAR_BG);
         let shown = self.view.rows().len();
         let total = self.table.rows.len();
+        let more = if self.table.truncated { "+" } else { "" };
         let count = if shown == total {
-            format!("{total} 行")
+            format!("{total}{more} 行")
         } else {
-            format!("{shown}/{total} 行")
+            format!("{shown}/{total}{more} 行")
         };
         let close = close_label();
         let mut x = put(snap, 0, 1, "⊞ ", ACCENT, bold, BAR_BG);

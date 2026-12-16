@@ -18,6 +18,8 @@ static NEXT_IMAGE: AtomicU64 = AtomicU64::new(1);
 
 /// Kitty images a program may keep around for later `a=p` commands.
 const MAX_STORED: usize = 64;
+/// And how much pixel data they may hold together.
+const MAX_STORED_BYTES: usize = 256 * 1024 * 1024;
 
 fn image(b: Bitmap) -> Arc<Image> {
     Arc::new(Image {
@@ -128,6 +130,17 @@ impl Graphics {
         }
     }
 
+    /// Forget the oldest stored images until both limits hold.
+    fn evict(&mut self) {
+        let bytes = |s: &HashMap<u32, Arc<Image>>| s.values().map(|i| i.rgba.len()).sum::<usize>();
+        while self.stored.len() > MAX_STORED || bytes(&self.stored) > MAX_STORED_BYTES {
+            let Some(&old) = self.stored.iter().min_by_key(|(_, i)| i.id).map(|(k, _)| k) else {
+                break;
+            };
+            self.stored.remove(&old);
+        }
+    }
+
     fn kitty(&mut self, cmd: kitty::Command) -> (Option<Op>, Option<Vec<u8>>) {
         let mut id = cmd.id;
         if id == 0 && cmd.number != 0 && matches!(cmd.action, 't' | 'T') {
@@ -164,15 +177,8 @@ impl Graphics {
                 Ok(b) => {
                     let img = image(b);
                     if id != 0 {
-                        if self.stored.len() >= MAX_STORED && !self.stored.contains_key(&id) {
-                            // Forget the oldest.
-                            if let Some(&old) =
-                                self.stored.iter().min_by_key(|(_, i)| i.id).map(|(k, _)| k)
-                            {
-                                self.stored.remove(&old);
-                            }
-                        }
                         self.stored.insert(id, img.clone());
+                        self.evict();
                     }
                     let op = (cmd.action == 'T').then(|| place(img));
                     (op, kitty::reply(&cmd, id, &Ok(())))

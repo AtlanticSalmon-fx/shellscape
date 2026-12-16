@@ -101,6 +101,9 @@ pub struct Table {
     /// The command that produced it (empty when unknown); row actions use
     /// it to talk to the same tool (`podman` vs `docker`, `kubectl -n x`).
     pub source: CommandLine,
+    /// The output had more rows than [`MAX_ROWS`]; only the first ones
+    /// are here.
+    pub truncated: bool,
 }
 
 impl Table {
@@ -155,6 +158,7 @@ impl Table {
             columns,
             rows,
             source: CommandLine::default(),
+            truncated: false,
         }
     }
 }
@@ -162,6 +166,20 @@ impl Table {
 /// Largest output (in bytes) worth parsing; beyond this the table would be
 /// unusable anyway and parsing would stall the UI.
 pub const MAX_INPUT: usize = 8 * 1024 * 1024;
+
+/// Most rows a table keeps; more would make sorting and filtering laggy.
+pub const MAX_ROWS: usize = 100_000;
+
+/// Most columns a table keeps (a CSV line full of commas isn't a table).
+pub const MAX_COLUMNS: usize = 512;
+
+/// `output` cut after its first `lines` lines, if it has more.
+fn first_lines(output: &str, lines: usize) -> Option<&str> {
+    output
+        .match_indices('\n')
+        .nth(lines)
+        .map(|(i, _)| &output[..=i])
+}
 
 /// Try to turn a command's output into a table.
 ///
@@ -173,7 +191,22 @@ pub fn detect(command: Option<&str>, output: &str) -> Option<Table> {
         return None;
     }
     let cmd = command.map(CommandLine::parse).unwrap_or_default();
+    // Line-based output: don't parse what would be cut anyway. (JSON can
+    // spread one row over many lines, so it is parsed whole.)
+    let json = output.trim_start().starts_with(['[', '{']);
+    let (output, cut) = match first_lines(output, MAX_ROWS + 64) {
+        Some(head) if !json => (head, true),
+        _ => (output, false),
+    };
     let mut table = by_command(&cmd, output).or_else(|| by_content(&cmd, output))?;
+    if table.columns.len() > MAX_COLUMNS {
+        return None;
+    }
+    if table.rows.len() > MAX_ROWS {
+        table.rows.truncate(MAX_ROWS);
+        table.truncated = true;
+    }
+    table.truncated |= cut;
     table.source = cmd;
     (!table.rows.is_empty() && !table.columns.is_empty()).then_some(table)
 }

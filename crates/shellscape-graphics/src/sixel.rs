@@ -90,7 +90,7 @@ pub fn decode(params: &[u8], data: &[u8], background: [u8; 3]) -> Result<Bitmap,
                 i += 1;
                 let v = params_list(&mut i);
                 if let (Some(&w), Some(&h)) = (v.get(2), v.get(3)) {
-                    if (w as u64) * (h as u64) > MAX_PIXELS {
+                    if (w as u64).saturating_mul(h as u64) > MAX_PIXELS {
                         return Err(Error::TooLarge);
                     }
                     width = width.max(w);
@@ -145,6 +145,11 @@ pub fn decode(params: &[u8], data: &[u8], background: [u8; 3]) -> Result<Bitmap,
     if width == 0 || height == 0 {
         return Err(Error::Invalid("empty sixel image".into()));
     }
+    // Each painted pixel was checked, but a wide first band and a tall
+    // narrow column together can still make a huge rectangle.
+    if (width as u64).saturating_mul(height as u64) > MAX_PIXELS {
+        return Err(Error::TooLarge);
+    }
     let bg = if transparent {
         [0, 0, 0, 0]
     } else {
@@ -174,7 +179,7 @@ fn pct(v: usize) -> u8 {
 
 /// DEC HLS (hue 0 = blue) to RGB.
 fn hls(h: usize, l: usize, s: usize) -> [u8; 3] {
-    let h = ((h + 240) % 360) as f64;
+    let h = ((h % 360 + 240) % 360) as f64;
     let (l, s) = (l.min(100) as f64 / 100.0, s.min(100) as f64 / 100.0);
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
     let hp = h / 60.0;
@@ -231,6 +236,16 @@ mod tests {
             "raster attributes set the size"
         );
         assert_eq!(at(&b, 2, 6), [9, 9, 9, 255]);
+    }
+
+    #[test]
+    fn wide_band_and_tall_column_cannot_make_a_huge_image() {
+        // 1M px wide on row 0, then 3000 bands down at x=0: each pixel is
+        // in bounds, the rectangle (1M x 18k) is not.
+        let mut data = b"!1000000@".to_vec();
+        data.extend(std::iter::repeat_n(b'-', 3000));
+        data.push(b'@');
+        assert!(matches!(decode(b"", &data, [0; 3]), Err(Error::TooLarge)));
     }
 
     #[test]

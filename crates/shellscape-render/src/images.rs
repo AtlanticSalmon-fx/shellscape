@@ -48,12 +48,16 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
 
 struct Cached {
     bind_group: wgpu::BindGroup,
+    /// Texture size in bytes.
+    bytes: usize,
     /// Frame it was last drawn in.
     used: u64,
 }
 
 /// Unused textures are dropped after this many frames.
 const KEEP_FRAMES: u64 = 600;
+/// GPU memory kept for unused textures; the least recently drawn go first.
+const KEEP_BYTES: usize = 256 * 1024 * 1024;
 
 pub struct ImagePipeline {
     pipeline: wgpu::RenderPipeline,
@@ -178,7 +182,12 @@ impl ImagePipeline {
         }
     }
 
-    fn upload(&self, device: &wgpu::Device, queue: &wgpu::Queue, img: &Image) -> wgpu::BindGroup {
+    fn upload(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        img: &Image,
+    ) -> (wgpu::BindGroup, usize) {
         let max = device.limits().max_texture_dimension_2d;
         let (w, h, rgba) = fit(img, max);
         let size = wgpu::Extent3d {
@@ -202,7 +211,7 @@ impl ImagePipeline {
             &rgba,
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.tex_layout,
             entries: &[
@@ -215,7 +224,8 @@ impl ImagePipeline {
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
             ],
-        })
+        });
+        (group, rgba.len())
     }
 
     pub fn prepare(
@@ -238,11 +248,12 @@ impl ImagePipeline {
                 continue;
             }
             if !self.cache.contains_key(&img.id) {
-                let bind_group = self.upload(device, queue, img);
+                let (bind_group, bytes) = self.upload(device, queue, img);
                 self.cache.insert(
                     img.id,
                     Cached {
                         bind_group,
+                        bytes,
                         used: 0,
                     },
                 );
@@ -254,6 +265,25 @@ impl ImagePipeline {
         let frame = self.frame;
         self.cache
             .retain(|_, c| frame.saturating_sub(c.used) < KEEP_FRAMES);
+        let mut idle: Vec<(u64, u64, usize)> = self
+            .cache
+            .iter()
+            .filter(|(_, c)| c.used != frame)
+            .map(|(id, c)| (c.used, *id, c.bytes))
+            .collect();
+        let mut over = idle
+            .iter()
+            .map(|e| e.2)
+            .sum::<usize>()
+            .saturating_sub(KEEP_BYTES);
+        idle.sort_unstable();
+        for (_, id, bytes) in idle {
+            if over == 0 {
+                break;
+            }
+            self.cache.remove(&id);
+            over = over.saturating_sub(bytes);
+        }
         self.instances = (!data.is_empty()).then(|| {
             let bytes: Vec<u8> = data.iter().flat_map(|f| f.to_ne_bytes()).collect();
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

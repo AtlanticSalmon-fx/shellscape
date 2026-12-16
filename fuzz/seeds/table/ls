@@ -1,0 +1,6 @@
+ls -la
+total 12
+drwxr-xr-x  3 alice staff   96 Dec 15 21:34 .
+-rw-r--r--  1 alice staff 1.2K Dec 15  2025 notes.txt
+lrwxr-xr-x  1 alice staff   11 Dec  1 09:00 link -> notes.txt
+-rw-r--r--  1 alice staff    0 Dec  1 09:00 my file

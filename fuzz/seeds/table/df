@@ -1,0 +1,4 @@
+df -h
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/sda1        50G   20G   28G  42% /
+tmpfs           2.0G     0  2.0G   0% /dev/shm

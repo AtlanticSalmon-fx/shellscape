@@ -21,6 +21,10 @@ RUST_LOG=debug cargo run -p shellscape-app                    # 打开调试日�
 scripts/bundle-macos.sh --install                             # 打成 .app 装到 ~/Applications
 ```
 
+## 模糊测试
+
+解析外部输入的代码（表格识别、图片协议）有 cargo-fuzz 目标，见 [fuzz/README.md](../fuzz/README.md)。改了这些解析器，就把相应目标跑一分钟；发现的崩溃修好后加进 `tests/malformed.rs`。解析器都有上限：表格最多 8 MiB 输入、10 万行、512 列；图片最多 1600 万像素，kitty 暂存 256 MiB，每个会话 384 MiB，GPU 纹理缓存 256 MiB。
+
 ## 加一个功能：放在哪一层
 
 先判断功能属于哪一层，再动手。规则只有一条：**依赖只能向下指**，`shellscape-core` 不依赖任何 UI、PTY、SSH 库。

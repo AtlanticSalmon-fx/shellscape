@@ -295,6 +295,7 @@ pub(crate) fn parse_long(output: &str) -> Option<Table> {
         })
         .collect();
     Some(Table {
+        truncated: false,
         kind: TableKind::LsLong,
         columns,
         rows,
@@ -429,6 +430,7 @@ pub(crate) fn parse_names(output: &str) -> Option<Table> {
         columns.push(Column::new("Type", ColumnKind::Text));
     }
     Some(Table {
+        truncated: false,
         kind: TableKind::Ls,
         columns,
         rows,

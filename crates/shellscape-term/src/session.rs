@@ -162,6 +162,10 @@ struct Anchors {
     total: usize,
 }
 
+/// Most images kept per session, and their pixel data in bytes.
+const MAX_PLACEMENTS: usize = 256;
+const MAX_IMAGE_BYTES: usize = 384 * 1024 * 1024;
+
 /// Headroom above the configured scrollback. Every parser step is at most
 /// one read (64 KiB), which can't push more lines than this.
 const SLACK: usize = 64 * 1024;
@@ -232,6 +236,27 @@ impl State {
         self.prune_images();
     }
 
+    /// Keep image memory bounded: at most [`MAX_PLACEMENTS`] placements
+    /// and [`MAX_IMAGE_BYTES`] of pixels (an image shown twice counts
+    /// once); the oldest go first.
+    fn limit_images(&mut self) {
+        loop {
+            let mut seen = std::collections::HashSet::new();
+            let bytes: usize = self
+                .images
+                .iter()
+                .filter(|i| seen.insert(i.image.id))
+                .map(|i| i.image.rgba.len())
+                .sum();
+            if self.images.len() <= MAX_PLACEMENTS && bytes <= MAX_IMAGE_BYTES
+                || self.images.len() <= 1
+            {
+                break;
+            }
+            self.images.remove(0);
+        }
+    }
+
     /// Forget images whose lines have all left the scrollback.
     fn prune_images(&mut self) {
         let top = self.evicted;
@@ -281,10 +306,7 @@ impl State {
             kitty_id: p.kitty_id,
             keep_aspect: p.keep_aspect,
         });
-        // Keep memory bounded: at most 256 placements.
-        if self.images.len() > 256 {
-            self.images.remove(0);
-        }
+        self.limit_images();
         self.trim();
     }
 

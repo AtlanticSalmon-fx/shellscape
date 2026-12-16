@@ -1,0 +1,52 @@
+[package]
+name = "shellscape-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+shellscape-table = { path = "../crates/shellscape-table" }
+shellscape-graphics = { path = "../crates/shellscape-graphics" }
+
+# Not part of the main workspace (needs nightly or RUSTC_BOOTSTRAP).
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "table"
+path = "fuzz_targets/table.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kitty"
+path = "fuzz_targets/kitty.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "iterm"
+path = "fuzz_targets/iterm.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sixel"
+path = "fuzz_targets/sixel.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "image"
+path = "fuzz_targets/image.rs"
+test = false
+doc = false
+bench = false
