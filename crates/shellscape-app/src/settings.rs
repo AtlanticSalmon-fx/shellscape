@@ -219,12 +219,24 @@ pub fn choose(id: &str, config: &Config) -> Option<Choice> {
     })
 }
 
+/// The scheme a palette row would set: `Some(Some(name))`, or
+/// `Some(None)` for the default colors. `None` for any other row.
+pub fn scheme_row(id: &str) -> Option<Option<String>> {
+    let value = id.strip_prefix(PREFIX)?.strip_prefix("colors.scheme=")?;
+    match value {
+        "unset" => Some(None),
+        v => v.strip_prefix("s:").map(|n| Some(n.to_owned())),
+    }
+}
+
 /// The choices for `key`, the current one marked, and the free-input
 /// prefix (so another value can be typed).
+/// `plugin_schemes` are color schemes from plugins, listed first.
 pub fn options(
     key: &str,
     config: &Config,
     fonts: &[String],
+    plugin_schemes: &[String],
 ) -> (Vec<Item>, Option<String>, String) {
     let Some(s) = find(key) else {
         return (Vec::new(), None, PLACEHOLDER.into());
@@ -287,8 +299,10 @@ pub fn options(
         }
         Kind::FontFamily | Kind::Scheme => {
             let names: Vec<String> = if s.kind == Kind::Scheme {
-                shellscape_config::schemes::names()
-                    .map(str::to_owned)
+                plugin_schemes
+                    .iter()
+                    .cloned()
+                    .chain(shellscape_config::schemes::names().map(str::to_owned))
                     .collect()
             } else {
                 fonts.to_vec()
@@ -298,13 +312,17 @@ pub fn options(
             } else {
                 "系统默认等宽字体"
             };
+            let names_len = names.len();
             let mut items = vec![row("unset".into(), default.into(), now_str.is_none())];
             items.extend(names.into_iter().map(|n| {
                 let cur = now_str.as_deref() == Some(n.as_str());
                 row(format!("s:{n}"), n.clone(), cur)
             }));
             let hint = if s.kind == Kind::Scheme {
-                "配色方案：输入名称搜索".to_owned()
+                format!(
+                    "配色方案（{} 套）：上下键实时预览，回车套用，Esc 取消",
+                    names_len
+                )
             } else {
                 "字体：输入名称搜索已安装的等宽字体，或输入任意字体名后回车".to_owned()
             };
@@ -347,7 +365,7 @@ mod tests {
             choose("settings:accessibility.high_contrast", &c),
             Some(Choice::Open("accessibility.high_contrast"))
         );
-        let (items, free, _) = options("accessibility.high_contrast", &c, &[]);
+        let (items, free, _) = options("accessibility.high_contrast", &c, &[], &[]);
         assert!(free.is_none());
         let labels: Vec<_> = items.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(labels, ["跟随系统", "开", "关"]);
@@ -395,17 +413,21 @@ mod tests {
     #[test]
     fn options_mark_the_current_value_and_take_typed_ones() {
         let c = Config::default();
-        let (items, free, _) = options("font.size", &c, &[]);
+        let (items, free, _) = options("font.size", &c, &[], &[]);
         let marked: Vec<_> = items.iter().filter(|i| i.hint.is_some()).collect();
         assert_eq!(marked.len(), 1);
         assert_eq!(free.as_deref(), Some("settings:font.size=n:"));
-        let (items, free, _) = options("font.family", &c, &["Menlo".into()]);
+        let (items, free, _) = options("font.family", &c, &["Menlo".into()], &[]);
         assert_eq!(items[0].hint.as_deref(), Some("当前"));
         assert_eq!(items[1].id, "settings:font.family=s:Menlo");
         assert!(free.is_some());
-        let (items, free, _) = options("colors.scheme", &c, &[]);
-        assert!(items.len() > 10);
+        let (items, free, _) = options("colors.scheme", &c, &[], &["Mine".into()]);
+        assert!(items.len() > 300);
+        assert_eq!(items[1].id, "settings:colors.scheme=s:Mine");
         assert!(free.is_none());
+        assert_eq!(scheme_row(&items[1].id), Some(Some("Mine".into())));
+        assert_eq!(scheme_row(&items[0].id), Some(None));
+        assert_eq!(scheme_row("settings:font.size=n:14"), None);
     }
 
     #[test]

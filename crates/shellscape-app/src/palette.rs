@@ -150,6 +150,11 @@ fn score(terms: &[String], item: &Item) -> Option<i32> {
             return None;
         };
     }
+    // The exact name wins over longer ones that start with it
+    // ("dracula": Dracula before Dracula+).
+    if !terms.is_empty() && terms.join(" ") == label.trim() {
+        total += 50;
+    }
     Some(total)
 }
 
@@ -161,6 +166,13 @@ fn is_subsequence(needle: &str, hay: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_names_come_first() {
+        let mut p = Palette::new(vec![item("a", "Dracula+", ""), item("b", "Dracula", "")]);
+        p.set_query("dracula");
+        assert_eq!(p.chosen().map(|i| i.id.as_str()), Some("b"));
+    }
 
     fn item(id: &str, label: &str, keywords: &str) -> Item {
         Item {

@@ -343,6 +343,12 @@ pub fn palette_items(
         keywords: format!("settings {}", keywords("settings")),
         hint: keys.accelerator(Action::Settings),
     });
+    out.push(crate::palette::Item {
+        id: "settings:colors.scheme".into(),
+        label: "Shellscape：浏览配色方案（实时预览）…".into(),
+        keywords: "theme themes gallery color scheme colors preview 配色 主题 颜色 预览".into(),
+        hint: None,
+    });
     for (i, title) in tabs.iter().enumerate() {
         out.push(crate::palette::Item {
             id: format!("tab:{}", i + 1),

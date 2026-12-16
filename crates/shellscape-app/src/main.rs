@@ -499,6 +499,9 @@ struct Frontend {
     context: Option<ContextTarget>,
     /// The command palette, while open.
     palette: Option<palette::Palette>,
+    /// Scheme shown while browsing the scheme list (`Some(None)` = the
+    /// default colors); `None` when the configured theme is showing.
+    theme_preview: Option<Option<String>>,
     /// Font size change from Cmd+= / Cmd+- (points), on top of the config.
     font_zoom: f32,
     /// Every pane was closed (nothing worth restoring next time).
@@ -928,7 +931,14 @@ impl Frontend {
     /// The choices for one setting.
     fn open_setting(&mut self, key: &str, config: &Config) {
         let fonts = self.renderer.font_families();
-        let (items, free, placeholder) = settings::options(key, config, &fonts);
+        let schemes: Vec<String> = self
+            .spawner
+            .plugins
+            .themes()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        let (items, free, placeholder) = settings::options(key, config, &fonts, &schemes);
         let mut p = palette::Palette::new(items);
         p.placeholder = placeholder.into();
         p.free_input = free;
@@ -1420,6 +1430,7 @@ impl App {
             menus: menu::Menus::install(self.proxy.clone(), &self.keymap),
             context: None,
             palette: None,
+            theme_preview: None,
             font_zoom: 0.0,
             empty: false,
             suggestion: None,
@@ -1766,6 +1777,33 @@ impl App {
         pane.session.scroll(i32::MIN / 2);
         let _ = pane.session.write(rest.as_bytes());
         true
+    }
+
+    /// While the scheme list is open, show the highlighted scheme live;
+    /// put the configured colors back once it closes or moves on.
+    fn sync_theme_preview(&mut self) {
+        let Some(ui) = &mut self.ui else { return };
+        let want = ui
+            .palette
+            .as_ref()
+            .and_then(|p| p.chosen())
+            .and_then(|i| settings::scheme_row(&i.id));
+        if want == ui.theme_preview {
+            return;
+        }
+        let theme = match &want {
+            Some(name) => {
+                let mut config = self.config.clone();
+                config.colors.scheme = name.clone();
+                resolve_theme(&config, &self.plugins, false, &mut Vec::new())
+            }
+            None => self.theme,
+        };
+        ui.theme_preview = want;
+        for pane in ui.panes.values() {
+            pane.session.set_theme(theme);
+        }
+        ui.renderer.set_colors(theme.cursor, theme.selection);
     }
 
     fn settings_choice(&mut self, choice: settings::Choice) {
@@ -2699,6 +2737,7 @@ impl ApplicationHandler<UserEvent> for App {
             // Files dropped on the window: insert their paths.
             WindowEvent::DroppedFile(path) => ui.drop_file(&path.to_string_lossy()),
             WindowEvent::RedrawRequested => {
+                self.sync_theme_preview();
                 let suggestion = self.suggestion();
                 if let Some(ui) = &mut self.ui {
                     ui.suggestion = suggestion;
