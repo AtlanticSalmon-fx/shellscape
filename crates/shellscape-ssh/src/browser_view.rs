@@ -25,6 +25,53 @@ use crate::sftp::{EntryKind, RemoteEntry, RemoteFs, remote_parent};
 
 /// Bytes read for a text preview.
 const PREVIEW_BYTES: usize = 16 * 1024;
+/// Biggest image shown inline in the preview.
+const IMAGE_PREVIEW_BYTES: usize = 16 << 20;
+/// Kitty image ids used by browser panes (any value works; these are
+/// easy to recognise in logs).
+const IMAGE_ID_BASE: u32 = 0x5353_0000;
+
+/// Image files shown as pictures (decoded by the terminal's kitty
+/// graphics support).
+pub fn is_image(path: &str) -> bool {
+    let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    matches!(
+        ext.as_deref(),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
+    )
+}
+
+/// An image in the preview area: sent to the terminal once (by id), then
+/// placed on every frame.
+#[derive(Debug, Default)]
+pub struct PreviewImage {
+    pub id: u32,
+    pub path: String,
+    /// Bytes not yet sent to the terminal.
+    pub pending: Option<Vec<u8>>,
+}
+
+/// Kitty graphics: store `data` (any common image format) as image `id`,
+/// in chunks, with no replies.
+fn kitty_transmit(id: u32, data: &[u8]) -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(data);
+    let chunks: Vec<&str> = b64
+        .as_bytes()
+        .chunks(4096)
+        .map(|c| std::str::from_utf8(c).unwrap_or(""))
+        .collect();
+    let mut out = String::new();
+    for (i, c) in chunks.iter().enumerate() {
+        let more = u8::from(i + 1 < chunks.len());
+        if i == 0 {
+            out.push_str(&format!("\x1b_Ga=t,f=100,i={id},q=2,m={more};{c}\x1b\\"));
+        } else {
+            out.push_str(&format!("\x1b_Gm={more};{c}\x1b\\"));
+        }
+    }
+    out
+}
 
 // --------------------------------------------------------------- keys
 
@@ -126,6 +173,8 @@ pub struct Browser {
     /// Name to select after the next listing (coming back up a level).
     reselect: Option<String>,
     pub preview: Option<(String, Vec<String>)>,
+    pub image: Option<PreviewImage>,
+    images_sent: u32,
     pub status: String,
     pub loading: bool,
 }
@@ -160,6 +209,7 @@ impl Browser {
                 self.selected = 0;
                 self.scroll = 0;
                 self.preview = None;
+                self.image = None;
                 if let Some(name) = self.reselect.take()
                     && let Some(i) = self.visible().iter().position(|e| e.name == name)
                 {
@@ -230,8 +280,29 @@ impl Browser {
             .is_some_and(|(p, _)| Some(p) != self.current().map(|e| &e.path))
         {
             self.preview = None;
+            self.image = None;
         }
         (None, false)
+    }
+
+    /// Show `bytes` (the start of `path`, or all of it for images).
+    pub fn previewed(&mut self, path: String, bytes: Vec<u8>, width: usize) {
+        if is_image(&path) && !bytes.is_empty() {
+            self.images_sent += 1;
+            let info = format!(
+                "\x1b[90m（图片，{}）\x1b[0m",
+                human_bytes(bytes.len() as f64)
+            );
+            self.image = Some(PreviewImage {
+                id: IMAGE_ID_BASE + self.images_sent,
+                path: path.clone(),
+                pending: Some(bytes),
+            });
+            self.preview = Some((path, vec![info]));
+        } else {
+            self.image = None;
+            self.preview = Some((path.clone(), preview_lines(&bytes, width)));
+        }
     }
 
     /// Keep the selection on screen for a list `height` rows tall.
@@ -294,10 +365,12 @@ impl Browser {
                 lines.push(body);
             }
         }
+        let mut image_row = None;
         if let Some((path, text)) = &self.preview {
             while lines.len() < rows.saturating_sub(1 + preview_rows) {
                 lines.push(String::new());
             }
+            image_row = Some(lines.len() + 2);
             lines.push(format!(
                 "\x1b[90m{}\x1b[0m",
                 fit(&format!("── {} ", crate::sftp::remote_name(path)), cols)
@@ -312,7 +385,9 @@ impl Browser {
             }
         }
 
-        let mut out = String::from("\x1b[H");
+        // Pictures sit on top of the text grid: drop last frame's, then
+        // place the current one (sent once, kept by id).
+        let mut out = String::from("\x1b_Ga=d,d=a,q=2\x1b\\\x1b[H");
         for i in 0..rows - 1 {
             let l = lines.get(i).map(String::as_str).unwrap_or("");
             out.push_str(&clip_ansi(l, cols));
@@ -325,6 +400,19 @@ impl Browser {
             format!(" {}", self.status)
         };
         out.push_str(&format!("\x1b[90m{}\x1b[0m\x1b[K", fit(&foot, cols)));
+        if let (Some(img), Some(row)) = (&mut self.image, image_row) {
+            if let Some(data) = img.pending.take() {
+                out.push_str(&kitty_transmit(img.id, &data));
+            }
+            // Below the preview's title and info line; height only, so the
+            // shape is kept and the width never exceeds the pane.
+            let h = preview_rows.saturating_sub(2).max(1);
+            out.push_str(&format!(
+                "\x1b[{};1H\x1b_Ga=p,i={},r={h},C=1,q=2\x1b\\",
+                row + 1,
+                img.id
+            ));
+        }
         out
     }
 }
@@ -513,10 +601,7 @@ impl FileBrowserPane {
                     Msg::Resize(s) => size = s,
                     Msg::Listed(dir, r) => b.listed(dir, r),
                     Msg::Previewed(path, r) => match r {
-                        Ok(bytes) => {
-                            let lines = preview_lines(&bytes, size.cols as usize);
-                            b.preview = Some((path, lines));
-                        }
+                        Ok(bytes) => b.previewed(path, bytes, size.cols as usize),
                         Err(e) => b.status = format!("预览失败：{e}"),
                     },
                     Msg::Status(s) => b.status = s,
@@ -530,7 +615,7 @@ impl FileBrowserPane {
                 }
             }
             *exit_w.lock().unwrap() = Some(0);
-            let _ = out_tx.send(b"\x1b[?25h\x1b[?1049l".to_vec());
+            let _ = out_tx.send(b"\x1b_Ga=d,d=A,q=2\x1b\\\x1b[?25h\x1b[?1049l".to_vec());
         });
 
         Self {
@@ -607,7 +692,14 @@ fn io_worker(
             Job::List(dir) => list(dir),
             Job::Preview(path) => {
                 let r = fs
-                    .read_head(&path, PREVIEW_BYTES)
+                    .read_head(
+                        &path,
+                        if is_image(&path) {
+                            IMAGE_PREVIEW_BYTES
+                        } else {
+                            PREVIEW_BYTES
+                        },
+                    )
                     .map_err(|e| e.to_string());
                 Msg::Previewed(path, r)
             }
@@ -771,6 +863,29 @@ mod tests {
     }
 
     #[test]
+    fn images_are_sent_once_and_placed_every_frame() {
+        assert!(is_image("/srv/a.PNG") && is_image("x.jpeg") && !is_image("notes.txt"));
+        let mut b = Browser::default();
+        b.listed("/srv".into(), Ok(vec![e("cat.png", EntryKind::File, 3)]));
+        b.previewed("/srv/cat.png".into(), vec![1, 2, 3], 80);
+        let size = WindowSize::cells(80, 24);
+        let first = b.render(size);
+        assert!(first.contains("a=t,f=100,i="), "transmitted");
+        assert!(first.contains("a=p,i="), "placed");
+        let second = b.render(size);
+        assert!(!second.contains("a=t,"), "not sent twice");
+        assert!(second.contains("a=p,i=") && second.starts_with("\x1b_Ga=d,d=a"));
+        // Moving away drops it.
+        b.key(Key::Down, 10);
+        b.listed("/srv".into(), Ok(vec![]));
+        assert!(!b.render(size).contains("a=p,"));
+        // Chunked: big payloads split, last chunk m=0.
+        let t = kitty_transmit(9, &vec![7u8; 10_000]);
+        assert_eq!(t.matches("\x1b_G").count(), 4);
+        assert!(t.contains("m=0;"));
+    }
+
+    #[test]
     fn keys_are_decoded() {
         assert_eq!(
             parse_keys(b"\x1b[A\x1bOBjk\r\x7f.dq\x1b[5~\x1b[1;5C"),
@@ -833,6 +948,12 @@ mod tests {
             assert!(f.contains("app/"));
             assert_eq!(f.matches("\r\n").count(), 11);
             for line in f.split("\r\n") {
+                // Drop kitty graphics commands (APC … ST).
+                let mut line = line.to_string();
+                while let Some(a) = line.find("\x1b_") {
+                    let end = line[a..].find("\x1b\\").map_or(line.len(), |e| a + e + 2);
+                    line.replace_range(a..end, "");
+                }
                 let plain: String = {
                     let mut s = String::new();
                     let mut esc = false;
