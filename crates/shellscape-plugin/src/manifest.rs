@@ -1,6 +1,6 @@
 //! `plugin.toml`.
 
-use std::path::Path;
+use std::path::{Component, Path};
 
 use serde::Deserialize;
 
@@ -95,10 +95,12 @@ impl Manifest {
         }
         for path in std::iter::once(&m.wasm).chain(m.themes.iter().map(|t| &t.file)) {
             let p = Path::new(path);
-            if p.is_absolute()
-                || p.components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
+            // Only plain names: no `..`, no root (`/x` is not absolute on
+            // Windows but still leaves the folder), no drive prefix.
+            let escapes = p
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir));
+            if escapes || path.starts_with(['/', '\\']) || path.contains(':') {
                 return Err(format!("{path:?}: must stay inside the plugin folder"));
             }
         }

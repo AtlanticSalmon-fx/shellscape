@@ -186,6 +186,13 @@ impl Renderer {
             })
             .await
             .context("no suitable GPU adapter")?;
+        let info = adapter.get_info();
+        log::info!(
+            "GPU: {} ({:?}, {:?})",
+            info.name,
+            info.backend,
+            info.device_type
+        );
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor::default())
             .await

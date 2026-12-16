@@ -54,6 +54,21 @@ scripts/bundle-macos.sh --install                             # 打成 .app 装�
 - 涉及真实 shell 的测试用 `/bin/sh` 并设置超时，不依赖用户的 shell 配置。
 - 修 bug 先写一个能复现它的测试。
 
+### 在 Linux 上检查 Windows 版
+
+没有 Windows 机器时，可以交叉编译并用 Wine 跑单元测试（Ubuntu：`apt install mingw-w64 wine64`，`rustup target add x86_64-pc-windows-gnu`）：
+
+```bash
+cargo clippy --all-targets --target x86_64-pc-windows-gnu
+cargo test --no-run --target x86_64-pc-windows-gnu
+# 某些环境变量会让 Wine 9 启动即崩溃（free(): invalid pointer），用干净环境运行：
+for t in target/x86_64-pc-windows-gnu/debug/deps/*.exe; do
+  env -i HOME=$HOME PATH=/usr/bin:/bin WINEPREFIX=/tmp/wp WINEDEBUG=-all wine64 "$t"
+done
+```
+
+Wine 的局限：它的 ConPTY 不完整（`ResizePseudoConsole` 未实现，conhost 不认 `--inheritcursor`），所以 `tests/conpty.rs` 和窗口版里的 shell 在 Wine 下跑不起来；这两项只能在真 Windows 上验证。窗口、GPU（`WGPU_BACKEND=vulkan` 走 lavapipe）、字体和插件在 Wine 下可以检查，前提是把字体拷进 `$WINEPREFIX/drive_c/windows/Fonts`。
+
 ## 提交和合并
 
 - 一个功能一个分支、一个 PR，PR 里写清楚改了什么、怎么验证的。

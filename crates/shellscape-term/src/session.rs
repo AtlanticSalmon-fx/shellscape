@@ -718,7 +718,11 @@ impl TermSession {
     ) -> Result<Self, TransportError> {
         let reader = transport.take_reader()?;
         let writer: SharedWriter = Arc::new(Mutex::new(transport.take_writer()?));
-        transport.resize(config.size)?;
+        // The transport was usually opened at this size already; a backend
+        // that can't resize (Wine's ConPTY) should still get a working pane.
+        if let Err(e) = transport.resize(config.size) {
+            log::warn!("initial resize failed: {e}");
+        }
 
         let title = Arc::new(Mutex::new(String::new()));
         let listener = Listener {

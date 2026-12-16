@@ -217,6 +217,8 @@ fn plugins_cannot_import_anything_else() {
 fn manifests_stay_inside_their_folder() {
     assert!(Manifest::parse("id = \"x\"\nwasm = \"../evil.wasm\"").is_err());
     assert!(Manifest::parse("id = \"x\"\nwasm = \"/abs.wasm\"").is_err());
+    assert!(Manifest::parse("id = \"x\"\nwasm = \"C:\\\\x.wasm\"").is_err());
+    assert!(Manifest::parse("id = \"x\"\nwasm = \"./sub/x.wasm\"").is_ok());
     assert!(Manifest::parse("id = \"x\"\nunknown = 1").is_err());
     let m = Manifest::parse("id = \"x\"").unwrap();
     assert_eq!((m.name.as_str(), m.wasm.as_str()), ("x", "plugin.wasm"));
