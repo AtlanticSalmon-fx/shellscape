@@ -38,12 +38,23 @@ __shellscape_preexec() {
 __shellscape_line_init() {
     builtin print -rn -- $'\e]133;B\a' >"${TTY:-/dev/tty}"
 }
+# The same mark at the end of the prompt itself, so it is sent again
+# whenever zsh redraws the prompt (`zle reset-prompt`: oh-my-zsh's async
+# git status fills in after line-init and shifts where typing starts).
+# Re-added before every prompt, after the theme's hooks, because themes
+# rebuild PROMPT in precmd.
+__shellscape_prompt_mark() {
+    [[ $PS1 == *$'\e]133;B'* ]] || PS1+=$'%{\e]133;B\a%}'
+}
 # Hooked in from the first prompt, not now: this file loads before
 # ~/.zshrc, and frameworks there (oh-my-zsh's key-bindings) replace
 # zle-line-init outright. Added afterwards, add-zle-hook-widget keeps
 # their widget and calls ours too.
 __shellscape_hook_line_init() {
     precmd_functions=(${precmd_functions:#__shellscape_hook_line_init})
+    # Last, so it sees the PROMPT a theme builds in its own precmd.
+    precmd_functions=(${precmd_functions:#__shellscape_prompt_mark} __shellscape_prompt_mark)
+    __shellscape_prompt_mark
     # zle loads lazily: without a .zshrc that binds keys it isn't loaded
     # yet at the first prompt, and add-zle-hook-widget then does nothing.
     zmodload zsh/zle 2>/dev/null
