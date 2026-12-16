@@ -44,6 +44,9 @@ __shellscape_line_init() {
 # their widget and calls ours too.
 __shellscape_hook_line_init() {
     precmd_functions=(${precmd_functions:#__shellscape_hook_line_init})
+    # zle loads lazily: without a .zshrc that binds keys it isn't loaded
+    # yet at the first prompt, and add-zle-hook-widget then does nothing.
+    zmodload zsh/zle 2>/dev/null
     autoload -Uz add-zle-hook-widget 2>/dev/null || return 0
     add-zle-hook-widget line-init __shellscape_line_init
 }

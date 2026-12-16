@@ -11,6 +11,7 @@
 mod a11y;
 mod blocks;
 mod clipboard;
+mod complete;
 mod diag;
 mod first_run;
 mod history;
@@ -1273,6 +1274,8 @@ struct App {
     keymap: Keymap,
     /// Commands from every pane, for the history palette.
     history: history::History,
+    /// Path hints at the prompt (see `complete`).
+    paths: complete::Cache,
     /// The global show/hide shortcut, once the loop runs.
     hotkey: Option<hotkey::Hotkey>,
     /// The window has keyboard focus.
@@ -1758,12 +1761,21 @@ impl App {
         if !input.at_end {
             return None;
         }
-        let rest = self.history.suggest(
-            &input.text,
-            pane.session.cwd().as_deref(),
-            pane.remote.as_deref(),
-        )?;
-        Some((id, rest.to_owned()))
+        let cwd = pane.session.cwd();
+        if let Some(rest) =
+            self.history
+                .suggest(&input.text, cwd.as_deref(), pane.remote.as_deref())
+        {
+            return Some((id, rest.to_owned()));
+        }
+        // Nothing in history: complete the path being typed (local only).
+        if pane.remote.is_some() {
+            return None;
+        }
+        let rest = self
+            .paths
+            .suggest(&input.text, std::path::Path::new(cwd.as_deref()?))?;
+        Some((id, rest))
     }
 
     /// Type the rest of the suggested command. `false` if there is none.
@@ -2329,6 +2341,8 @@ impl ApplicationHandler<UserEvent> for App {
             }
             CoreEvent::BlockFinished(sid, id, code) => {
                 log::info!("command block {id:?} finished with {code:?}");
+                // A command may have created or removed files.
+                self.paths.clear();
                 if let Some(pane) = ui.panes.get(&sid)
                     && let Some(b) = pane.session.blocks().into_iter().find(|b| b.id == id)
                     && let Some(cmd) = b.command.clone()
@@ -2873,6 +2887,7 @@ fn main() -> Result<()> {
         high_contrast,
         keymap,
         history: history::History::load(),
+        paths: complete::Cache::default(),
         hotkey: None,
         window_focused: true,
         config_path,
