@@ -78,8 +78,7 @@ Wine 的局限：它的 ConPTY 不完整（`ResizePseudoConsole` 未实现，con
 - 一个功能一个分支、一个 PR，PR 里写清楚改了什么、怎么验证的。
 - 每个 PR 和每次推送到 `main` 都会跑 CI（`.github/workflows/ci.yml`）：
   - `rustfmt` 格式检查
-  - `clippy -D warnings` 和 `cargo test`：PR 上只跑 Linux；推送到 `main`、每晚 02:00（北京时间）、手动触发时跑 macOS、Windows、Linux 三端。macOS 按 10 倍、Windows 按 2 倍计费，所以 PR 默认不跑。
-  - 改动涉及平台相关代码（快捷键、路径、PTY、剪贴板、字体）时，给 PR 加上 `full-ci` 标签，就会在 PR 上跑三端。Dependabot 的 PR 总是跑三端。
+  - `clippy -D warnings` 和 `cargo test`：macOS、Windows、Linux 三端都跑（仓库公开，GitHub 托管的 runner 免费）；另外每晚 02:00（北京时间）和手动触发时也会跑。
   - 用最低 Rust 版本（MSRV）`cargo check`
 - CI 全绿、真机验证过之后 squash 合并，合并后删除分支。
 - 合并前先 rebase 到最新的 `main`，避免和其他 PR 冲突。

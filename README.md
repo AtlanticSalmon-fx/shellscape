@@ -1,8 +1,13 @@
 # Shellscape
 
-跨平台终端，融合终端与桌面的长处：**命令驱动，图形增强**。
+[![CI](https://github.com/AtlanticSalmon-fx/shellscape/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AtlanticSalmon-fx/shellscape/actions/workflows/ci.yml)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-> 状态：项目骨架。已能打开窗口、运行本机 shell、渲染彩色输出、识别命令块（OSC 133）。
+跨平台终端（macOS、Windows、Linux），融合终端与桌面的长处：**命令驱动，图形增强**。连上远程服务器也像在本地一样好用：文件管理、拖拽上传下载、预览、系统监控，服务器上什么都不用装；命令输出可以直接变成能排序、筛选的表格。
+
+*A cross-platform terminal where remote servers feel local: SSH file manager, drag-and-drop transfers, previews and monitoring with nothing installed on the server, plus command output as interactive tables. Written in Rust.*
+
+> 状态：早期开发中，还没有正式发布版本。
 
 ## 运行
 
@@ -241,3 +246,11 @@ high_contrast = "auto"   # "auto" 跟随系统，"on" 总是开，"off" 总是�
 插件可以往命令面板里加命令、把某个程序的输出解析成表格、提供配色方案。命令和解析器是 WebAssembly 模块，在沙箱里运行（不能读写文件、不能联网），用到时才加载。插件往命令行里填的文字不会自动回车。写法和安装见 [docs/PLUGINS.md](docs/PLUGINS.md)，示例在 `examples/plugins/hello`。
 
 架构说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，开发指南见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)，发版流程见 [docs/RELEASING.md](docs/RELEASING.md)，更新日志见 [CHANGELOG.md](CHANGELOG.md)。
+
+## 参与贡献
+
+欢迎提 issue 和 PR，流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 许可证
+
+Shellscape 以 [GNU 通用公共许可证 第 3 版或更高版本](LICENSE)（GPL-3.0-or-later）发布。插件示例 `examples/plugins/hello` 单独以 MIT OR Apache-2.0 发布，可以随意拿来改成你自己的插件。第三方数据的许可证见 [THIRD_PARTY.md](THIRD_PARTY.md)。

@@ -1,13 +1,11 @@
 name: CI
 
-# Minutes matter (macOS bills 10x, Windows 2x): pull requests run Linux only;
-# macOS and Windows run on pushes to main, nightly, on demand, and on PRs
-# labelled "full-ci", and on Dependabot PRs (they merge themselves).
+# The repository is public, so GitHub-hosted runners are free: every pull
+# request and every push to main runs the full Linux/macOS/Windows matrix.
 on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
   schedule:
     - cron: "0 18 * * *" # 02:00 Beijing time
   workflow_dispatch:
@@ -24,7 +22,6 @@ env:
 jobs:
   fmt:
     name: rustfmt
-    if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -35,11 +32,10 @@ jobs:
 
   check:
     name: ${{ matrix.os }}
-    if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && github.event.pull_request.user.login != 'dependabot[bot]' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -57,7 +53,6 @@ jobs:
 
   msrv:
     name: MSRV (rust-version)
-    if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
