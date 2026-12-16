@@ -15,8 +15,19 @@ fn samples_the_server() {
     let client = SshClient::connect(&srv.options()).unwrap();
     let mut m = Monitor::new(client.clone());
     let first = m.sample();
+    // The test server is this machine.
+    if cfg!(target_os = "macos") {
+        let s = first.unwrap();
+        assert_eq!(s.os, "Darwin");
+        assert!(s.cores >= 1 && s.mem_total > 0 && s.mem_used <= s.mem_total);
+        assert!(s.cpu_percent.is_some_and(|c| (0.0..=100.0).contains(&c)));
+        assert!(s.process_count > 0 && !s.top.is_empty());
+        assert!(s.disks.iter().any(|d| d.mount == "/"));
+        assert!(s.uptime.as_secs() > 0);
+        assert!(!s.net.is_empty(), "{:?}", s.net);
+        return;
+    }
     if !cfg!(target_os = "linux") {
-        // The test server is this machine; only Linux has /proc.
         assert!(matches!(first, Err(SshError::Unsupported(_))), "{first:?}");
         return;
     }
