@@ -81,11 +81,6 @@ impl Palette {
         (!q.is_empty()).then(|| format!("{prefix}{q}"))
     }
 
-    /// Select the row with `id`, if it is showing.
-    pub fn select_id(&mut self, id: &str) {
-        self.select_where(|item| item.id == id);
-    }
-
     /// Select the first showing row that `f` accepts.
     pub fn select_where(&mut self, f: impl Fn(&Item) -> bool) {
         if let Some(pos) = self.matches.iter().position(|&i| f(&self.items[i])) {

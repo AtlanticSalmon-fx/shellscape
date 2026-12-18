@@ -92,6 +92,10 @@ const NAMES: &[(&str, Action)] = &[
     ("font-reset", Action::FontSize(0)),
 ];
 
+pub fn action_name(action: Action) -> Option<&'static str> {
+    NAMES.iter().find(|(_, a)| *a == action).map(|(n, _)| *n)
+}
+
 pub fn action_by_name(name: &str) -> Option<Action> {
     NAMES.iter().find(|(n, _)| *n == name).map(|(_, a)| *a)
 }
@@ -254,6 +258,38 @@ fn key_label(key: KeyCode) -> Option<String> {
     )
 }
 
+/// How a combo is shown, e.g. `Cmd+Shift+D` (modifiers `Cmd`, `Ctrl`,
+/// `Alt`, `Shift`, then the key); [`parse_combo`] reads it back.
+pub fn combo_label(combo: Combo) -> Option<String> {
+    let m = combo.mods;
+    let mut parts: Vec<&str> = Vec::new();
+    for (on, name) in [
+        (m.cmd, "Cmd"),
+        (m.ctrl, "Ctrl"),
+        (m.alt, "Alt"),
+        (m.shift, "Shift"),
+    ] {
+        if on {
+            parts.push(name);
+        }
+    }
+    let key = key_label(combo.key)?;
+    Some(format!(
+        "{}{}{key}",
+        parts.join("+"),
+        if parts.is_empty() { "" } else { "+" }
+    ))
+}
+
+/// The built-in shortcuts of `action`, as written in `[keybindings]`.
+pub fn default_combos(mac: bool, action: Action) -> Vec<String> {
+    defaults(mac)
+        .into_iter()
+        .filter(|(_, a)| *a == action)
+        .map(|(c, _)| c)
+        .collect()
+}
+
 /// Built-in shortcuts. `p` is the platform's shortcut prefix and `x` its
 /// second modifier: Cmd and Shift on macOS, Ctrl+Shift and Alt elsewhere.
 fn defaults(mac: bool) -> Vec<(String, Action)> {
@@ -384,24 +420,12 @@ impl Keymap {
             .filter(|(c, b)| **b == Bound::Action(action) && key_label(c.key).is_some())
             .map(|(c, _)| c)
             .max_by_key(|c| self.order.get(c).copied().unwrap_or(0))?;
-        let m = combo.mods;
-        let mut parts: Vec<&str> = Vec::new();
-        for (on, name) in [
-            (m.cmd, "Cmd"),
-            (m.ctrl, "Ctrl"),
-            (m.alt, "Alt"),
-            (m.shift, "Shift"),
-        ] {
-            if on {
-                parts.push(name);
-            }
-        }
-        let key = key_label(combo.key)?;
-        Some(format!(
-            "{}{}{key}",
-            parts.join("+"),
-            if parts.is_empty() { "" } else { "+" }
-        ))
+        combo_label(*combo)
+    }
+
+    /// What `combo` does now.
+    pub fn get(&self, combo: &Combo) -> Option<&Bound> {
+        self.map.get(combo)
     }
 
     pub fn lookup(&self, key: KeyCode, mods: ModifiersState) -> Option<&Bound> {

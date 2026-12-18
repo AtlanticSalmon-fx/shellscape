@@ -54,6 +54,9 @@ pub enum Step {
     TableText(String),
     /// A key in the open table (`down`, `tab`, `enter`, `esc`, …).
     TableKey(crate::table::TableKey),
+    /// A key on the open settings page (`down`, `right`, `tab`, `enter`,
+    /// `esc`, or a combination like `cmd+shift+k` while recording).
+    SettingsKey(crate::settings_page::PageKey),
     /// Left click on a cell (`col x row`) of the focused pane.
     Click(u16, u16),
     /// Hover the link at a cell of the focused pane as if Cmd were held
@@ -118,6 +121,9 @@ pub fn parse_step(s: &str) -> Result<Step, String> {
         "palette" => Step::Action(Action::OpenPalette),
         "history" => Step::Action(Action::History),
         "settings" => Step::Action(Action::Settings),
+        "settings-key" => Step::SettingsKey(
+            crate::settings_page::PageKey::parse(arg.ok_or_else(bad)?).ok_or_else(bad)?,
+        ),
         "welcome" => Step::Action(Action::Welcome),
         "palette-query" => Step::PaletteQuery(arg.unwrap_or_default().to_owned()),
         "palette-run" => Step::PaletteRun,

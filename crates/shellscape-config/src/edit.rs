@@ -89,14 +89,63 @@ fn drop_example(text: &str, section: &str, leaf: &str) -> String {
     out
 }
 
+/// Change `[keybindings]` in the TOML `text`: each `(combo, Some(action))`
+/// binds the combo (written exactly as given), `(combo, None)` removes the
+/// entry. Combos aren't dotted keys (`"cmd+."`), so this doesn't go
+/// through [`set_in`].
+pub fn set_keybindings_in(
+    text: &str,
+    changes: &[(String, Option<String>)],
+) -> Result<String, String> {
+    let mut doc: DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
+    if !doc.contains_key("keybindings") {
+        if changes.iter().all(|(_, a)| a.is_none()) {
+            return Ok(doc.to_string());
+        }
+        let mut t = Table::new();
+        t.set_implicit(false);
+        doc.insert("keybindings", Item::Table(t));
+    }
+    let table = doc["keybindings"]
+        .as_table_mut()
+        .ok_or("keybindings is not a table")?;
+    for (combo, action) in changes {
+        match action {
+            Some(a) => match table.get_mut(combo) {
+                Some(Item::Value(old)) => {
+                    let decor = old.decor().clone();
+                    *old = value(a.as_str()).into_value().expect("a value");
+                    *old.decor_mut() = decor;
+                }
+                _ => {
+                    table.insert(combo, value(a.as_str()));
+                }
+            },
+            None => {
+                table.remove(combo);
+            }
+        }
+    }
+    Ok(doc.to_string())
+}
+
 /// Set `key` in the file at `path` (created if missing).
 pub fn set(path: &Path, key: &str, v: &Value) -> Result<(), String> {
+    rewrite(path, |text| set_in(text, key, v))
+}
+
+/// [`set_keybindings_in`] on the file at `path` (created if missing).
+pub fn set_keybindings(path: &Path, changes: &[(String, Option<String>)]) -> Result<(), String> {
+    rewrite(path, |text| set_keybindings_in(text, changes))
+}
+
+fn rewrite(path: &Path, edit: impl FnOnce(&str) -> Result<String, String>) -> Result<(), String> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    let out = set_in(&text, key, v)?;
+    let out = edit(&text)?;
     // Check before writing so a bad edit can never break the file.
     crate::Config::parse(&out)?;
     if let Some(dir) = path.parent() {
@@ -154,6 +203,39 @@ mod tests {
         let out = set_in(TEXT, "font.family", &Value::Unset).unwrap();
         assert!(!out.contains("Menlo"));
         assert_eq!(set_in(TEXT, "shell.program", &Value::Unset).unwrap(), TEXT);
+    }
+
+    #[test]
+    fn keybindings_with_dots_and_removal() {
+        let text = "[keybindings]\n\"cmd+k\" = \"none\" # mine\n";
+        let out = set_keybindings_in(
+            text,
+            &[
+                ("cmd+.".into(), Some("settings".into())),
+                ("cmd+k".into(), Some("clear".into())),
+            ],
+        )
+        .unwrap();
+        let c = crate::Config::parse(&out).unwrap();
+        assert_eq!(
+            c.keybindings["cmd+."],
+            crate::Binding::Action("settings".into())
+        );
+        assert_eq!(
+            c.keybindings["cmd+k"],
+            crate::Binding::Action("clear".into())
+        );
+        assert!(out.contains("# mine"), "{out}");
+        let out = set_keybindings_in(&out, &[("cmd+k".into(), None)]).unwrap();
+        assert!(
+            !crate::Config::parse(&out)
+                .unwrap()
+                .keybindings
+                .contains_key("cmd+k")
+        );
+        let out = set_keybindings_in("", &[("ctrl+alt+t".into(), Some("new-tab".into()))]).unwrap();
+        assert!(out.contains("[keybindings]"), "{out}");
+        assert_eq!(set_keybindings_in("", &[("x".into(), None)]).unwrap(), "");
     }
 
     #[test]

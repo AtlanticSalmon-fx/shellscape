@@ -30,6 +30,7 @@ mod restore;
 mod script;
 mod search;
 mod settings;
+mod settings_page;
 mod shortcuts;
 mod sysprefs;
 mod table;
@@ -503,6 +504,8 @@ struct Frontend {
     /// Scheme shown while browsing the scheme list (`Some(None)` = the
     /// default colors); `None` when the configured theme is showing.
     theme_preview: Option<Option<String>>,
+    /// The settings page, while open (drawn over the focused pane).
+    settings: Option<settings_page::SettingsPage>,
     /// Font size change from Cmd+= / Cmd+- (points), on top of the config.
     font_zoom: f32,
     /// Every pane was closed (nothing worth restoring next time).
@@ -917,14 +920,12 @@ impl Frontend {
         self.window.request_redraw();
     }
 
-    /// The settings page, with `select`'s row selected.
-    fn open_settings(&mut self, config: &Config, select: Option<&str>) {
-        let mut p = palette::Palette::new(settings::page(config));
-        p.placeholder = settings::PLACEHOLDER.into();
-        if let Some(key) = select {
-            p.select_id(&format!("{}{key}", settings::PREFIX));
-        }
-        self.palette = Some(p);
+    /// Open the settings page over the focused pane.
+    fn open_settings(&mut self, config: &Config, keys: &Keymap) {
+        let fonts = self.renderer.font_families();
+        let mac = cfg!(target_os = "macos");
+        self.settings = Some(settings_page::SettingsPage::new(config, keys, mac, fonts));
+        self.palette = None;
         self.preedit.clear();
         self.window.request_redraw();
     }
@@ -1063,8 +1064,14 @@ impl Frontend {
             };
             pane.scan_tables();
             let mut snap = pane.session.snapshot();
+            let settings_here = id == focus && self.settings.is_some();
             // Full-screen programs own the whole screen: no blocks there.
-            let decorations = if snap.alt_screen {
+            let decorations = if let Some(page) = self.settings.as_mut().filter(|_| settings_here) {
+                // The page covers the pane; images would show through.
+                snap.images.clear();
+                page.draw(&mut snap);
+                Vec::new()
+            } else if snap.alt_screen {
                 Vec::new()
             } else if let Some(t) = &mut pane.table {
                 // The table covers the output; images would show through.
@@ -1109,6 +1116,7 @@ impl Frontend {
                 && pane.search.is_none()
                 && pane.table.is_none()
                 && self.palette.is_none()
+                && !settings_here
             {
                 ime::overlay(&mut snap, &self.preedit, self.preedit_caret);
             }
@@ -1434,6 +1442,7 @@ impl App {
             context: None,
             palette: None,
             theme_preview: None,
+            settings: None,
             font_zoom: 0.0,
             empty: false,
             suggestion: None,
@@ -1574,8 +1583,8 @@ impl App {
                 }
             }
             Action::Settings => {
-                if ui.palette.take().is_none() {
-                    ui.open_settings(&self.config, None);
+                if ui.settings.take().is_none() {
+                    ui.open_settings(&self.config, &self.keymap);
                 }
             }
             Action::Welcome => {
@@ -1818,6 +1827,38 @@ impl App {
         ui.renderer.set_colors(theme.cursor, theme.selection);
     }
 
+    /// Carry out what a key or click on the settings page asked for.
+    fn settings_outcome(&mut self, outcome: settings_page::Outcome) {
+        use settings_page::Outcome;
+        let Some(ui) = &mut self.ui else { return };
+        ui.window.request_redraw();
+        match outcome {
+            Outcome::Ignored | Outcome::Redraw => {}
+            Outcome::Close => ui.settings = None,
+            Outcome::Set(key, value) => self.settings_choice(settings::Choice::Set(key, value)),
+            Outcome::Open(key) => ui.open_setting(key, &self.config),
+            Outcome::OpenFile => self.settings_choice(settings::Choice::OpenFile),
+            Outcome::Keybindings(changes, note) => {
+                let Some(path) = self.config_path.clone() else {
+                    self.show_notice(notice::Notice::new("找不到配置目录", true));
+                    return;
+                };
+                log::info!("settings: keybindings {changes:?}");
+                if let Err(e) = shellscape_config::edit::set_keybindings(&path, &changes) {
+                    self.show_notice(notice::Notice::new(format!("没有保存：{e}"), true));
+                    return;
+                }
+                self.reload_config();
+                if let Some(ui) = &mut self.ui
+                    && let Some(page) = &mut ui.settings
+                {
+                    page.refresh(&self.config, &self.keymap);
+                    page.set_flash(note);
+                }
+            }
+        }
+    }
+
     fn settings_choice(&mut self, choice: settings::Choice) {
         use settings::Choice;
         let Some(ui) = &mut self.ui else { return };
@@ -1847,8 +1888,10 @@ impl App {
                 }
                 // Apply now rather than waiting for the file watcher.
                 self.reload_config();
-                if let Some(ui) = &mut self.ui {
-                    ui.open_settings(&self.config, Some(key));
+                if let Some(ui) = &mut self.ui
+                    && let Some(page) = &mut ui.settings
+                {
+                    page.refresh(&self.config, &self.keymap);
                 }
             }
         }
@@ -1947,9 +1990,16 @@ impl App {
             return false;
         }
         let (at, _) = ui.pointer_cell(pane, self.mouse_pos);
+        let left = button == mouse::Button::Left && pressed;
+        if let Some(page) = &mut ui.settings {
+            if left {
+                let outcome = page.click(at.col, at.row);
+                self.settings_outcome(outcome);
+            }
+            return true;
+        }
         let proxy = ui.spawner.proxy.clone();
         let pane = ui.panes.get_mut(&id).expect("focused pane exists");
-        let left = button == mouse::Button::Left && pressed;
         if let Some(t) = &mut pane.table {
             if left {
                 let outcome = t.click(at.col, at.row, pane.view.cols, pane.view.rows);
@@ -2007,6 +2057,9 @@ impl App {
             }
             script::Step::Dump => {
                 ui.dump();
+                if let Some(page) = &ui.settings {
+                    log::info!("dump:   settings page {}", page.describe());
+                }
                 let input = ui.focused().session.prompt_input();
                 log::info!(
                     "dump:   prompt input {input:?}, suggestion {:?}",
@@ -2067,6 +2120,12 @@ impl App {
             }
             script::Step::TableKey(key) => {
                 self.table_key(key);
+            }
+            script::Step::SettingsKey(key) => {
+                if let Some(page) = &mut ui.settings {
+                    let outcome = page.key(key);
+                    self.settings_outcome(outcome);
+                }
             }
             script::Step::Click(col, row) => {
                 let pane = ui.focused();
@@ -2403,6 +2462,10 @@ impl ApplicationHandler<UserEvent> for App {
                             t.key(table::TableKey::Text(text));
                         }
                     }
+                    Ime::Commit(_) if ui.settings.is_some() && ui.palette.is_none() => {
+                        ui.preedit.clear();
+                        ui.preedit_caret = None;
+                    }
                     Ime::Commit(text) if ui.focused().search.is_some() => {
                         ui.preedit.clear();
                         ui.preedit_caret = None;
@@ -2624,6 +2687,33 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 ui.window.request_redraw();
             }
+            // The settings page takes the keyboard; while it records a
+            // shortcut, every key goes to it.
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed
+                    && ui.preedit.is_empty()
+                    && ui.settings.is_some() =>
+            {
+                let recording = ui.settings.as_ref().is_some_and(|p| p.recording());
+                let bound = match event.physical_key {
+                    PhysicalKey::Code(code) if !recording => {
+                        self.keymap.lookup(code, self.mods).cloned()
+                    }
+                    _ => None,
+                };
+                if let Some(Bound::Action(action)) = bound {
+                    if !self.run(action) {
+                        el.exit();
+                    }
+                    return;
+                }
+                if let Some(key) = settings_page::PageKey::from_event(&event, self.mods, recording)
+                    && let Some(page) = &mut ui.settings
+                {
+                    let outcome = page.key(key);
+                    self.settings_outcome(outcome);
+                }
+            }
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && ui.preedit.is_empty() =>
             {
@@ -2708,6 +2798,13 @@ impl ApplicationHandler<UserEvent> for App {
                 let id = ui
                     .pane_at(self.mouse_pos)
                     .unwrap_or_else(|| ui.workspace.focused());
+                if id == ui.workspace.focused()
+                    && let Some(page) = &mut ui.settings
+                {
+                    page.scroll_by(whole as i32);
+                    ui.window.request_redraw();
+                    return;
+                }
                 if let Some(t) = ui.panes.get_mut(&id).and_then(|p| p.table.as_mut()) {
                     t.scroll_by(whole as i32);
                     ui.window.request_redraw();
