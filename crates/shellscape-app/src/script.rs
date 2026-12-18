@@ -50,6 +50,8 @@ pub enum Step {
     AcceptSuggestion,
     /// Open an SSH tab (like the 连接 menu).
     Ssh(String),
+    /// Preview a file from the focused pane (like right-click → 预览).
+    Preview(String),
     /// Type into the open table's filter.
     TableText(String),
     /// A key in the open table (`down`, `tab`, `enter`, `esc`, …).
@@ -168,6 +170,12 @@ pub fn parse_step(s: &str) -> Result<Step, String> {
             crate::shortcuts::action_by_name(arg.ok_or_else(bad)?.trim()).ok_or_else(bad)?,
         ),
         "ssh" => Step::Ssh(
+            arg.map(str::trim)
+                .filter(|a| !a.is_empty())
+                .ok_or_else(bad)?
+                .to_owned(),
+        ),
+        "preview" => Step::Preview(
             arg.map(str::trim)
                 .filter(|a| !a.is_empty())
                 .ok_or_else(bad)?

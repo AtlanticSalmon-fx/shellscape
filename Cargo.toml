@@ -19,6 +19,7 @@ shellscape-config = { path = "crates/shellscape-config" }
 shellscape-render = { path = "crates/shellscape-render" }
 shellscape-table = { path = "crates/shellscape-table" }
 shellscape-graphics = { path = "crates/shellscape-graphics" }
+shellscape-preview = { path = "crates/shellscape-preview" }
 
 # terminal core
 alacritty_terminal = "0.26"

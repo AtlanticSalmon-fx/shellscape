@@ -19,6 +19,7 @@ shellscape-render.workspace = true
 shellscape-plugin.workspace = true
 shellscape-ssh.workspace = true
 shellscape-table.workspace = true
+shellscape-preview.workspace = true
 winit.workspace = true
 accesskit.workspace = true
 accesskit_winit.workspace = true

@@ -211,6 +211,12 @@ pub fn detect(command: Option<&str>, output: &str) -> Option<Table> {
     (!table.rows.is_empty() && !table.columns.is_empty()).then_some(table)
 }
 
+/// A CSV/TSV file's text as a table (header row first). `delim` = `None`
+/// picks the best of `,` `\t` `;` `|`. `None` when it isn't a table.
+pub fn parse_delimited(text: &str, delim: Option<char>) -> Option<Table> {
+    csv::parse(text, delim).filter(|t| !t.columns.is_empty())
+}
+
 /// A table someone else parsed (a plugin): a header and rows of cells.
 /// Column kinds (number, size, time) are inferred as for built-in tables.
 /// `None` when there are no columns or no rows.
