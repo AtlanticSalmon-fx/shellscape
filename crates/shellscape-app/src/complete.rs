@@ -202,7 +202,9 @@ mod tests {
         // Spaces are escaped, and an escaped path keeps completing.
         assert_eq!(s("cd my").as_deref(), Some("\\ docs/"));
         assert_eq!(s("cat my\\ docs/no").as_deref(), Some("tes.txt"));
-        let abs = format!("cat {}/READ", d.display());
+        // Paths are typed with `/` (Windows accepts it too; a `\` here
+        // is an escape).
+        let abs = format!("cat {}/READ", d.display().to_string().replace('\\', "/"));
         assert_eq!(s(&abs).as_deref(), Some("ME.md"));
         std::fs::remove_dir_all(d).unwrap();
     }
