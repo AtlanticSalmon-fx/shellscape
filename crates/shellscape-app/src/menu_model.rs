@@ -161,6 +161,8 @@ pub fn menubar(keys: &Keymap, hosts: &[String]) -> Vec<(&'static str, Vec<Entry>
                 item("split-right", "左右分屏", keys),
                 item("split-down", "上下分屏", keys),
                 Separator,
+                item("guide", "常用命令向导…", keys),
+                Separator,
                 item("close", "关闭窗格", keys),
             ],
         ),
@@ -293,6 +295,9 @@ fn keywords(id: &str) -> &'static str {
         "palette" => "command search",
         "settings" => "settings preferences options font theme 偏好 设置",
         "welcome" => "welcome tour onboarding help tips 欢迎 帮助 入门",
+        "guide" => {
+            "guide wizard form builder ssh scp tar docker git find 向导 表单 生成 命令 帮我写"
+        }
         "action:clear" => "clear cls reset scrollback buffer",
         "action:font-bigger" | "action:font-smaller" | "action:font-reset" => "zoom font size",
         "table" => "table grid sort filter ls ps docker json csv",

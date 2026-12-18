@@ -46,6 +46,8 @@ pub enum Step {
     PaletteQuery(String),
     /// Run the palette's selected command.
     PaletteRun,
+    /// A key in the open palette: ±1 = ↑/↓, ±2 = ←/→, 0 = space.
+    PaletteKey(i8),
     /// Take the inline history suggestion (as → does).
     AcceptSuggestion,
     /// Open an SSH tab (like the 连接 menu).
@@ -59,6 +61,8 @@ pub enum Step {
     SettingsKey(crate::settings_page::PageKey),
     /// Left click on a cell (`col x row`) of the focused pane.
     Click(u16, u16),
+    /// A key for the completion menu (`down`, `up`, `enter`, `esc`, …).
+    CompletionKey(crate::complete_menu::Key),
     /// Click the server sidebar (`times` = 2 is a double click).
     SidebarClick {
         line: SidebarLine,
@@ -158,6 +162,15 @@ pub fn parse_step(s: &str) -> Result<Step, String> {
             Step::SidebarClick { line, times }
         }
         "sidebar-menu" => Step::SidebarMenu(arg.unwrap_or_default().trim().to_owned()),
+        "guide" => Step::Action(Action::Guide),
+        "palette-key" => Step::PaletteKey(match arg.map(str::trim) {
+            Some("up") => -1,
+            Some("down" | "tab") => 1,
+            Some("left") => -2,
+            Some("right") => 2,
+            Some("space") => 0,
+            _ => return Err(bad()),
+        }),
         "palette-query" => Step::PaletteQuery(arg.unwrap_or_default().to_owned()),
         "palette-run" => Step::PaletteRun,
         "accept-suggestion" => Step::AcceptSuggestion,
@@ -183,6 +196,9 @@ pub fn parse_step(s: &str) -> Result<Step, String> {
         "table-filter" => Step::TableText(arg.ok_or_else(bad)?.to_owned()),
         "table-key" => Step::TableKey(
             crate::table::TableKey::parse(arg.ok_or_else(bad)?.trim()).ok_or_else(bad)?,
+        ),
+        "completion-key" => Step::CompletionKey(
+            crate::complete_menu::Key::parse(arg.ok_or_else(bad)?.trim()).ok_or_else(bad)?,
         ),
         "click" => {
             let (c, r) = arg.and_then(|a| a.trim().split_once('x')).ok_or_else(bad)?;

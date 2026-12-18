@@ -84,6 +84,12 @@ pub const SETTINGS: &[Setting] = &[
         kind: Kind::Toggle,
     },
     Setting {
+        key: "shell.completion_menu",
+        label: "多个文件名都能接上时弹出补全菜单（可点击）",
+        kind: Kind::Toggle,
+        keywords: "completion menu popup tab 补全 菜单",
+    },
+    Setting {
         key: "window.hotkey",
         label: "全局快捷键（在任何地方显示/隐藏窗口）",
         kind: Kind::Hotkey,

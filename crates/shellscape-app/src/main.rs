@@ -12,8 +12,10 @@ mod a11y;
 mod blocks;
 mod clipboard;
 mod complete;
+mod complete_menu;
 mod diag;
 mod first_run;
+mod guide;
 mod history;
 mod hotkey;
 mod ime;
@@ -527,6 +529,12 @@ struct Frontend {
     empty: bool,
     /// Inline history suggestion for a pane: the rest of the command.
     suggestion: Option<(SessionId, String)>,
+    /// The completion menu under the cursor of a pane, while several
+    /// names could finish the path being typed.
+    completion: Option<(SessionId, complete_menu::Menu)>,
+    /// Prompt input the menu was closed (or used) at: it stays away
+    /// until the input changes.
+    completion_closed: Option<(SessionId, String)>,
     /// Screen reader bridge (`None` only while it is being updated).
     a11y: Option<accesskit_winit::Adapter>,
     /// Last thing announced to the screen reader.
@@ -1083,6 +1091,44 @@ impl Frontend {
         self.window.request_redraw();
     }
 
+    /// The command guide: straight into the form for the command typed
+    /// at the prompt (`docker run` → its form), else the list of forms.
+    fn open_guide(&mut self) {
+        let typed = self
+            .focused()
+            .session
+            .prompt_input()
+            .and_then(|i| guide::for_input(&i.text));
+        let p = match typed {
+            Some(t) => palette::Palette::form(guide::Form::new(t)),
+            None => {
+                let mut p = palette::Palette::new(guide::items());
+                p.placeholder = "选择要生成的命令：填几个空，自动拼好并解释每一部分".into();
+                p
+            }
+        };
+        self.palette = Some(p);
+        self.preedit.clear();
+        self.window.request_redraw();
+    }
+
+    /// Put a command from the guide at the focused prompt, in place of
+    /// what was typed there, without running it.
+    fn insert_command(&mut self, cmd: &str) {
+        let pane = self.focused();
+        pane.session.scroll(i32::MIN / 2);
+        let mut bytes = Vec::new();
+        if let Some(input) = pane.session.prompt_input()
+            && input.at_end
+        {
+            // Erase the typed text (DEL works in every shell's line editor).
+            let n = input.text.trim_end().chars().count();
+            bytes.extend(std::iter::repeat_n(0x7f, n));
+        }
+        bytes.extend_from_slice(cmd.as_bytes());
+        let _ = pane.session.write(&bytes);
+    }
+
     /// The first-launch tour (see `welcome`).
     fn open_welcome(&mut self, keys: &Keymap) {
         let mut p = palette::Palette::new(welcome::items(keys));
@@ -1266,6 +1312,15 @@ impl Frontend {
                 let fg = overlay::mix(snap.default_fg, snap.default_bg);
                 let (row, col) = (snap.cursor.row, snap.cursor.col);
                 overlay::put_text(&mut snap, row, col, rest, fg, CellFlags::default());
+            }
+            if let Some((mid, menu)) = &mut self.completion
+                && *mid == id
+            {
+                if self.preedit.is_empty() && self.palette.is_none() {
+                    menu.draw(&mut snap);
+                } else {
+                    menu.area = None;
+                }
             }
             // While the palette is open, the IME composes into it.
             if id == focus
@@ -1618,6 +1673,8 @@ impl App {
             font_zoom: 0.0,
             empty: false,
             suggestion: None,
+            completion: None,
+            completion_closed: None,
             a11y: Some(a11y),
             announcement: String::new(),
             sidebar: sidebar::Sidebar::default(),
@@ -1778,6 +1835,11 @@ impl App {
                     ui.open_welcome(&self.keymap);
                 }
             }
+            Action::Guide => {
+                if ui.palette.take().is_none() {
+                    ui.open_guide();
+                }
+            }
             Action::ClearScrollback => {
                 let pane = ui.focused_mut();
                 pane.session.clear_scrollback();
@@ -1874,7 +1936,16 @@ impl App {
                 }
             }
             (A::Click, Target::PaletteItem(i)) => {
-                if let Some(p) = &mut ui.palette {
+                if let Some(p) = &mut ui.palette
+                    && p.form.is_some()
+                {
+                    if let Some(done) = p.form_click(i) {
+                        ui.palette = None;
+                        ui.window.request_redraw();
+                        self.guide_done(done);
+                        return;
+                    }
+                } else if let Some(p) = &mut ui.palette {
                     let (_, selected) = p.visible();
                     p.move_by(i as isize - selected as isize);
                     self.palette_run(el);
@@ -1889,9 +1960,22 @@ impl App {
     /// Run the palette's selected command and close it.
     fn palette_run(&mut self, el: &ActiveEventLoop) {
         let Some(ui) = &mut self.ui else { return };
-        let Some(p) = ui.palette.take() else { return };
+        let Some(mut p) = ui.palette.take() else {
+            return;
+        };
         ui.window.request_redraw();
+        if p.form.is_some() {
+            match p.form_enter() {
+                Some(done) => self.guide_done(done),
+                None => ui.palette = Some(p),
+            }
+            return;
+        }
         if let Some(id) = p.chosen_id() {
+            if let Some(t) = id.strip_prefix(guide::PREFIX).and_then(guide::template) {
+                ui.palette = Some(palette::Palette::form(guide::Form::new(t)));
+                return;
+            }
             log::info!("palette: {id}");
             if let Some(choice) = settings::choose(&id, &self.config) {
                 self.settings_choice(choice);
@@ -1909,6 +1993,22 @@ impl App {
                 return;
             }
             self.menu_item(el, &id);
+        }
+    }
+
+    /// A finished guided form: put the command at the prompt or copy it.
+    fn guide_done(&mut self, done: guide::Done) {
+        let Some(ui) = &mut self.ui else { return };
+        match done {
+            guide::Done::Insert(cmd) => {
+                log::info!("guide: insert {cmd:?}");
+                ui.insert_command(&cmd);
+            }
+            guide::Done::Copy(cmd) => {
+                log::info!("guide: copy {cmd:?}");
+                self.clipboard.set_text(&cmd);
+                self.show_notice(notice::Notice::new("命令已复制", false));
+            }
         }
     }
 
@@ -1941,6 +2041,13 @@ impl App {
             return None;
         }
         let ui = self.ui.as_ref()?;
+        // Stepping through the menu previews the highlighted name.
+        if let Some((id, menu)) = &ui.completion
+            && let Some(sel) = menu.selected
+            && *id == ui.workspace.focused()
+        {
+            return Some((*id, menu.candidates.insert_text(sel)?));
+        }
         if ui.palette.is_some() {
             return None;
         }
@@ -1971,6 +2078,159 @@ impl App {
             .paths
             .suggest(&input.text, std::path::Path::new(cwd.as_deref()?))?;
         Some((id, rest))
+    }
+
+    /// The path names that could finish what is typed at the focused
+    /// pane's prompt, when there's a choice to make (see `complete_menu`).
+    fn completion_candidates(&self) -> Option<(SessionId, String, complete::Candidates)> {
+        if !self.config.shell.suggestions || !self.config.shell.completion_menu {
+            return None;
+        }
+        let ui = self.ui.as_ref()?;
+        if ui.palette.is_some() {
+            return None;
+        }
+        let id = ui.workspace.focused();
+        let pane = ui.panes.get(&id)?;
+        if pane.remote.is_some()
+            || pane.search.is_some()
+            || pane.table.is_some()
+            || pane.view.top_line() > pane.view.cursor_line
+        {
+            return None;
+        }
+        let input = pane.session.prompt_input()?;
+        if !input.at_end {
+            return None;
+        }
+        let cwd = pane.session.cwd()?;
+        let c = self
+            .paths
+            .candidates(&input.text, std::path::Path::new(&cwd))?;
+        // One match with part of it typed is the inline hint's job.
+        let wanted = if c.prefix.is_empty() { 1 } else { 2 };
+        (c.items.len() >= wanted).then_some((id, input.text, c))
+    }
+
+    /// Open, keep or close the completion menu for what is typed now.
+    fn sync_completion(&mut self) {
+        let found = self.completion_candidates();
+        let Some(ui) = &mut self.ui else { return };
+        let Some((id, typed, candidates)) = found else {
+            ui.completion = None;
+            return;
+        };
+        if ui
+            .completion_closed
+            .as_ref()
+            .is_some_and(|(cid, t)| *cid == id && *t == typed)
+        {
+            ui.completion = None;
+            return;
+        }
+        ui.completion_closed = None;
+        let same = ui
+            .completion
+            .as_ref()
+            .is_some_and(|(mid, m)| *mid == id && m.typed == typed && m.candidates == candidates);
+        if !same {
+            ui.completion = Some((id, complete_menu::Menu::new(typed, candidates)));
+        }
+    }
+
+    /// A key for the completion menu. `true` when the menu took it.
+    fn completion_key(&mut self, key: complete_menu::Key) -> bool {
+        let Some(ui) = &mut self.ui else { return false };
+        let focus = ui.workspace.focused();
+        let Some((id, menu)) = &mut ui.completion else {
+            return false;
+        };
+        if *id != focus {
+            return false;
+        }
+        match menu.key(key) {
+            complete_menu::KeyOutcome::Ignored => false,
+            complete_menu::KeyOutcome::Moved => {
+                let label = menu.selected.and_then(|i| menu.label(i));
+                ui.window.request_redraw();
+                if let Some(label) = label {
+                    ui.announce(label);
+                }
+                true
+            }
+            complete_menu::KeyOutcome::Accept(i) => self.accept_completion(i),
+            outcome @ (complete_menu::KeyOutcome::Close | complete_menu::KeyOutcome::Dismiss) => {
+                let typed = menu.typed.clone();
+                ui.completion_closed = Some((focus, typed));
+                ui.completion = None;
+                ui.window.request_redraw();
+                outcome == complete_menu::KeyOutcome::Close
+            }
+        }
+    }
+
+    /// Type the rest of the menu's name `i` at the focused prompt.
+    fn accept_completion(&mut self, i: usize) -> bool {
+        let Some(ui) = &mut self.ui else { return false };
+        let Some((id, menu)) = ui.completion.take() else {
+            return false;
+        };
+        let (Some(text), Some(pane)) = (menu.candidates.insert_text(i), ui.panes.get(&id)) else {
+            return false;
+        };
+        log::info!("completion: {:?}", menu.label(i));
+        pane.session.scroll(i32::MIN / 2);
+        pane.session.clear_selection();
+        let _ = pane.session.write(text.as_bytes());
+        // Until the shell echoes it, the old input would bring the menu back.
+        ui.completion_closed = Some((id, menu.typed));
+        ui.window.request_redraw();
+        true
+    }
+
+    /// Whether the pointer is over the focused pane's completion menu
+    /// (`None` when not), and the name under it.
+    fn completion_under_pointer(&self) -> Option<Option<usize>> {
+        let ui = self.ui.as_ref()?;
+        let (id, menu) = ui.completion.as_ref()?;
+        let pane = ui.panes.get(id)?;
+        if *id != ui.workspace.focused()
+            || !pane
+                .rect
+                .contains(self.mouse_pos.0 as f32, self.mouse_pos.1 as f32)
+        {
+            return None;
+        }
+        let (at, _) = ui.pointer_cell(pane, self.mouse_pos);
+        menu.covers(at.col, at.row)
+            .then(|| menu.hit(at.col, at.row))
+    }
+
+    /// A click on the completion menu picks the name. `true` when the
+    /// click landed on the menu.
+    fn completion_click(&mut self, button: mouse::Button, pressed: bool) -> bool {
+        let Some(name) = self.completion_under_pointer() else {
+            return false;
+        };
+        if button == mouse::Button::Left
+            && pressed
+            && let Some(i) = name
+        {
+            self.accept_completion(i);
+        }
+        true
+    }
+
+    /// Highlight the menu name under the pointer.
+    fn completion_hover(&mut self) {
+        let hover = self.completion_under_pointer().flatten();
+        let Some(ui) = &mut self.ui else { return };
+        if let Some((_, menu)) = &mut ui.completion
+            && menu.hover != hover
+        {
+            menu.hover = hover;
+            ui.window.request_redraw();
+        }
     }
 
     /// Type the rest of the suggested command. `false` if there is none.
@@ -2482,6 +2742,16 @@ impl App {
                     "dump:   prompt input {input:?}, suggestion {:?}",
                     self.suggestion()
                 );
+                if let Some(ui) = &self.ui
+                    && let Some((_, m)) = &ui.completion
+                {
+                    let names: Vec<String> = (0..m.len()).filter_map(|i| m.label(i)).collect();
+                    log::info!(
+                        "dump:   completion {names:?} selected {:?} area {:?}",
+                        m.selected,
+                        m.area
+                    );
+                }
             }
             script::Step::Crash => panic!("scripted crash (SHELLSCAPE_SCRIPT)"),
             script::Step::Context { row, id } => {
@@ -2546,6 +2816,21 @@ impl App {
                     .collect();
                 log::info!("sidebar menu {dest:?}: {ids:?}");
             }
+            script::Step::PaletteKey(k) => {
+                if let Some(p) = &mut ui.palette {
+                    match k {
+                        0 => p.push_str(" "),
+                        -2 | 2 => p.cycle(k as isize / 2),
+                        _ => p.move_by(k as isize),
+                    }
+                    let (rows, sel) = p.visible();
+                    log::info!(
+                        "palette key {k}: {:?} selected {sel}",
+                        rows.iter().map(|i| i.label.as_str()).collect::<Vec<_>>()
+                    );
+                    ui.window.request_redraw();
+                }
+            }
             script::Step::Wait(_) => {}
             script::Step::Find(text) => {
                 let regex = ui.search_regex;
@@ -2576,7 +2861,14 @@ impl App {
                 let (x, y) = ui.renderer.cell_origin(pane.rect, col, row);
                 let (cw, ch) = ui.renderer.cell_size();
                 self.mouse_pos = ((x + cw / 2.0) as f64, (y + ch / 2.0) as f64);
-                self.table_click(mouse::Button::Left, true);
+                self.completion_hover();
+                if !self.completion_click(mouse::Button::Left, true) {
+                    self.table_click(mouse::Button::Left, true);
+                }
+            }
+            script::Step::CompletionKey(key) => {
+                let took = self.completion_key(key);
+                log::info!("completion key {key:?}: {took}");
             }
         }
     }
@@ -3000,7 +3292,7 @@ impl ApplicationHandler<UserEvent> for App {
                         ui.window.request_redraw();
                     }
                 }
-                if self.table_click(button, pressed) {
+                if self.completion_click(button, pressed) || self.table_click(button, pressed) {
                     return;
                 }
                 let Some(ui) = &mut self.ui else { return };
@@ -3098,6 +3390,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.mouse_pos = (position.x, position.y);
                 if !self.selecting {
                     self.update_hover();
+                    self.completion_hover();
                 }
                 let Some(ui) = &mut self.ui else { return };
                 if !self.selecting && ui.sidebar_hit(self.mouse_pos).is_some() {
@@ -3148,6 +3441,11 @@ impl ApplicationHandler<UserEvent> for App {
                     Key::Named(NamedKey::Enter) => return self.palette_run(el),
                     Key::Named(NamedKey::ArrowUp) => p.move_by(-1),
                     Key::Named(NamedKey::ArrowDown) => p.move_by(1),
+                    Key::Named(NamedKey::Tab) => {
+                        p.move_by(if self.mods.shift_key() { -1 } else { 1 })
+                    }
+                    Key::Named(NamedKey::ArrowLeft) => p.cycle(-1),
+                    Key::Named(NamedKey::ArrowRight) => p.cycle(1),
                     Key::Named(NamedKey::Backspace) => p.backspace(),
                     // The palette shortcut again closes it.
                     _ if toggle => ui.palette = None,
@@ -3243,6 +3541,13 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.keymap.swallow(self.mods) {
                     return;
                 }
+                // The completion menu, once ↓ steps into it.
+                if self.mods.is_empty()
+                    && let Some(key) = completion_key_of(&event.logical_key)
+                    && self.completion_key(key)
+                {
+                    return;
+                }
                 // → at the end of the line takes the history suggestion.
                 if event.logical_key == Key::Named(NamedKey::ArrowRight)
                     && self.mods.is_empty()
@@ -3274,6 +3579,24 @@ impl ApplicationHandler<UserEvent> for App {
                     ui.sidebar.scroll_by(whole as i32, fit);
                     ui.window.request_redraw();
                     return;
+                }
+                // Over the completion menu, the wheel scrolls its list.
+                if let Some((id, menu)) = &mut ui.completion
+                    && let Some(pane) = ui.panes.get(id)
+                    && pane
+                        .rect
+                        .contains(self.mouse_pos.0 as f32, self.mouse_pos.1 as f32)
+                {
+                    let (col, row, _) = ui.renderer.cell_at(
+                        pane.rect,
+                        self.mouse_pos.0 as f32,
+                        self.mouse_pos.1 as f32,
+                    );
+                    if menu.covers(col, row) {
+                        menu.scroll_by(whole as i32);
+                        ui.window.request_redraw();
+                        return;
+                    }
                 }
                 // The wheel scrolls the pane under the pointer.
                 let id = ui
@@ -3330,6 +3653,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::DroppedFile(path) => ui.drop_file(&path.to_string_lossy()),
             WindowEvent::RedrawRequested => {
                 self.sync_theme_preview();
+                self.sync_completion();
                 let suggestion = self.suggestion();
                 if let Some(ui) = &mut self.ui {
                     ui.suggestion = suggestion;
@@ -3339,6 +3663,21 @@ impl ApplicationHandler<UserEvent> for App {
             _ => {}
         }
     }
+}
+
+/// The completion menu's key for a key press, if it has one.
+fn completion_key_of(key: &winit::keyboard::Key) -> Option<complete_menu::Key> {
+    use complete_menu::Key as K;
+    use winit::keyboard::{Key, NamedKey};
+    Some(match key {
+        Key::Named(NamedKey::ArrowUp) => K::Up,
+        Key::Named(NamedKey::ArrowDown) => K::Down,
+        Key::Named(NamedKey::PageUp) => K::PageUp,
+        Key::Named(NamedKey::PageDown) => K::PageDown,
+        Key::Named(NamedKey::Enter | NamedKey::Tab | NamedKey::ArrowRight) => K::Accept,
+        Key::Named(NamedKey::Escape) => K::Close,
+        _ => return None,
+    })
 }
 
 /// Read the plugin manifests next to the config file.

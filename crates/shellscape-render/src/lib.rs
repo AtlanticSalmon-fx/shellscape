@@ -768,7 +768,11 @@ impl Renderer {
         let row_h = (ch * 1.5).round();
         let x = ((w - pw) / 2.0).round();
         let y = (h * 0.12).round().min(ch * 6.0);
-        let ph = row_h * (p.rows.len() as f32 + 1.0) + ch * 0.5;
+        // Rows that don't fit in the window are left off (a long guided
+        // form's explanation in a small window).
+        let fit = ((h - y - ch) / row_h).max(1.0) as usize - 1;
+        let rows = &p.rows[..p.rows.len().min(fit)];
+        let ph = row_h * (rows.len() as f32 + 1.0) + ch * 0.5;
         let border = self.scale.round().max(1.0);
         let panel = mix(fg, bg, 0.1);
         // Shadow, border, panel, search field.
@@ -813,7 +817,7 @@ impl Renderer {
         };
         let buf = self.shape_line(&query, qcolor, pw - 2.0 * pad_x);
         self.palette_text.push((buf, x + pad_x, text_y(0.0)));
-        for (i, (label, hint)) in p.rows.iter().enumerate() {
+        for (i, (label, hint)) in rows.iter().enumerate() {
             let row = i as f32 + 1.0;
             if i == p.selected {
                 rects.push(Rect {
