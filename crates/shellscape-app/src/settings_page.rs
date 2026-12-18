@@ -51,7 +51,10 @@ const SECTIONS: &[(&str, &[&str])] = &[
             "sidebar.open_tools",
         ],
     ),
-    ("输入", &["shell.suggestions", "scrollback"]),
+    (
+        "输入",
+        &["shell.suggestions", "shell.completion_menu", "scrollback"],
+    ),
 ];
 const SHORTCUTS_TITLE: &str = "快捷键";
 
