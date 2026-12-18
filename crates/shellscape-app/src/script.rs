@@ -56,6 +56,8 @@ pub enum Step {
     TableKey(crate::table::TableKey),
     /// Left click on a cell (`col x row`) of the focused pane.
     Click(u16, u16),
+    /// Move the pointer over a cell (`col x row`) of the focused pane.
+    Hover(u16, u16),
     /// Hover the link at a cell of the focused pane as if Cmd were held
     /// (underlined, logged), and with `open` click it.
     Link {
@@ -145,9 +147,14 @@ pub fn parse_step(s: &str) -> Result<Step, String> {
         "table-key" => Step::TableKey(
             crate::table::TableKey::parse(arg.ok_or_else(bad)?.trim()).ok_or_else(bad)?,
         ),
-        "click" => {
+        "click" | "hover" => {
             let (c, r) = arg.and_then(|a| a.trim().split_once('x')).ok_or_else(bad)?;
-            Step::Click(c.parse().map_err(|_| bad())?, r.parse().map_err(|_| bad())?)
+            let (c, r) = (c.parse().map_err(|_| bad())?, r.parse().map_err(|_| bad())?);
+            if name == "click" {
+                Step::Click(c, r)
+            } else {
+                Step::Hover(c, r)
+            }
         }
         "link" | "link-open" => {
             let (row, col) = arg.and_then(|a| a.split_once(',')).ok_or_else(bad)?;
