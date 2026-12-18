@@ -1,0 +1,35 @@
+# Shellscape plugin: convert the selected text. Build with ./build.sh.
+id = "text-tools"
+name = "文本工具"
+version = "0.1.0"
+description = "选中文字后在命令面板里 Base64、URL 编解码，格式化或压缩 JSON，结果复制到剪贴板"
+
+[[commands]]
+id = "base64-encode"
+title = "Base64 编码选中文字并复制"
+keywords = "base64 encode 编码"
+
+[[commands]]
+id = "base64-decode"
+title = "Base64 解码选中文字并复制"
+keywords = "base64 decode 解码"
+
+[[commands]]
+id = "url-encode"
+title = "URL 编码选中文字并复制"
+keywords = "url percent encode escape 编码"
+
+[[commands]]
+id = "url-decode"
+title = "URL 解码选中文字并复制"
+keywords = "url percent decode unescape 解码"
+
+[[commands]]
+id = "json-pretty"
+title = "格式化选中的 JSON 并复制"
+keywords = "json pretty format indent 格式化"
+
+[[commands]]
+id = "json-compact"
+title = "压缩选中的 JSON 为一行并复制"
+keywords = "json compact minify 压缩"

@@ -17,6 +17,7 @@ shellscape-pty.workspace = true
 shellscape-config.workspace = true
 shellscape-render.workspace = true
 shellscape-plugin.workspace = true
+shellscape-market.workspace = true
 shellscape-ssh.workspace = true
 shellscape-table.workspace = true
 shellscape-preview.workspace = true

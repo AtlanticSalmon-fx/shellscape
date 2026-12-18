@@ -1,0 +1,25 @@
+# 宣纸: light, warm paper with ink colors.
+foreground = "#3b3630"
+background = "#f4efe4"
+cursor = "#8c3b2e"
+selection = "#e2d8c3"
+
+[normal]
+black = "#3b3630"
+red = "#a4372c"
+green = "#4f7a3a"
+yellow = "#9a6a12"
+blue = "#2f5f8a"
+magenta = "#86466e"
+cyan = "#2f7a74"
+white = "#d9d1bf"
+
+[bright]
+black = "#7a7166"
+red = "#c04a3d"
+green = "#62914b"
+yellow = "#b5801e"
+blue = "#3f74a3"
+magenta = "#9e5a85"
+cyan = "#3b918a"
+white = "#fbf8f1"

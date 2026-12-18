@@ -1,0 +1,25 @@
+# 青山: dark, muted green-blue.
+foreground = "#d5dccf"
+background = "#1d2624"
+cursor = "#9fc4a8"
+selection = "#34443f"
+
+[normal]
+black = "#26302d"
+red = "#c97b6e"
+green = "#8fb486"
+yellow = "#d6b77a"
+blue = "#7fa6b8"
+magenta = "#b593a8"
+cyan = "#7fb5ad"
+white = "#c9cfc3"
+
+[bright]
+black = "#56645f"
+red = "#dc9183"
+green = "#a5c99b"
+yellow = "#e6ca90"
+blue = "#97bccd"
+magenta = "#c9a8bc"
+cyan = "#96cac2"
+white = "#eef1ea"

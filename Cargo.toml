@@ -20,6 +20,7 @@ shellscape-render = { path = "crates/shellscape-render" }
 shellscape-table = { path = "crates/shellscape-table" }
 shellscape-graphics = { path = "crates/shellscape-graphics" }
 shellscape-preview = { path = "crates/shellscape-preview" }
+shellscape-market = { path = "crates/shellscape-market" }
 
 # terminal core
 alacritty_terminal = "0.26"
@@ -54,6 +55,12 @@ arboard = { version = "3", default-features = false }
 russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
 russh-sftp = "4"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "fs", "sync", "time", "io-util", "macros"] }
+
+# plugin market downloads (ring, like russh: no cmake/nasm needed on Windows;
+# platform verifier: the system's trusted certificates, so proxies work)
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = "0.10"
 
 # plugins: plain WASM modules, compiled with Cranelift on first use.
 # (47 is the newest release whose MSRV fits rust-version above.)

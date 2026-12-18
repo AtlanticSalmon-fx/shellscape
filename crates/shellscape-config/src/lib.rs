@@ -35,6 +35,16 @@ pub struct Config {
     pub keybindings: BTreeMap<String, Binding>,
     pub accessibility: AccessibilityConfig,
     pub sidebar: SidebarConfig,
+    pub market: MarketConfig,
+}
+
+/// The plugin and theme market.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MarketConfig {
+    /// URL (or path) of the market index; the Shellscape repository's
+    /// `market/index.json` when unset.
+    pub index: Option<String>,
 }
 
 /// The server sidebar on the left of the window.
@@ -242,6 +252,7 @@ impl Default for Config {
             keybindings: BTreeMap::new(),
             accessibility: AccessibilityConfig::default(),
             sidebar: SidebarConfig::default(),
+            market: MarketConfig::default(),
         }
     }
 }

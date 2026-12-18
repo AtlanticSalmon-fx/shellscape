@@ -174,6 +174,7 @@ pub fn menubar(keys: &Keymap, hosts: &[String]) -> Vec<(&'static str, Vec<Entry>
                 item("palette", "命令面板…", keys),
                 item("history", "历史命令…", keys),
                 item("welcome", "新手引导…", keys),
+                item("market", "插件和主题市场…", keys),
                 item("sidebar", "显示/隐藏服务器侧边栏", keys),
                 Separator,
                 item("prev-prompt", "上一个提示符", keys),
@@ -317,6 +318,9 @@ fn keywords(id: &str) -> &'static str {
         "action:font-bigger" | "action:font-smaller" | "action:font-reset" => "zoom font size",
         "table" => "table grid sort filter ls ps docker json csv",
         "sidebar" => "sidebar servers hosts ssh panel 侧边栏 服务器 主机 列表",
+        "market" => {
+            "plugins themes market store extensions install update 插件 主题 配色 市场 安装 更新 扩展"
+        }
         _ => "",
     }
 }
@@ -419,9 +423,10 @@ mod tests {
                     }
                     let a = action(&id).unwrap_or_else(|| panic!("{id} has no action"));
                     assert_eq!(accel, keys.accelerator(a), "{id}");
-                    // The tour is opened rarely; it needs no key of its own.
+                    // The tour and the market are opened rarely; they need
+                    // no key of their own.
                     assert!(
-                        accel.is_some() || id == "welcome",
+                        accel.is_some() || id == "welcome" || id == "market",
                         "{id} should show a shortcut"
                     );
                 }

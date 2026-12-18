@@ -44,6 +44,7 @@
 | `shellscape-ssh` | SSH：解析 `~/.ssh/config`、连接与认证（agent/密钥/密码，known_hosts 校验）、远程 shell 作为 `Transport`、exec 通道；SFTP 远程文件（列目录、预览、上传下载整个目录，带进度和取消）；远程资源监控（每次采样一条 exec 读 /proc 和 df，算 CPU/内存/网络/磁盘/进程） | russh（ring 后端）, russh-sftp, tokio |
 | `shellscape-plugin` | 插件：读 `plugin.toml` 清单，命令面板条目、表格解析器、配色；用到时才启动 wasmtime 编译模块，每次调用新建沙箱实例（无 WASI、限燃料和内存）。见 [PLUGINS.md](PLUGINS.md) | wasmtime 47 |
 | `shellscape-table` | 把命令块输出识别成表格（ls、ps、docker ps、kubectl、df、JSON、CSV），排序、筛选、行操作；纯数据，不依赖界面 | serde_json |
+| `shellscape-market` | 插件市场：读 JSON 索引（https / 本地路径），下载到隐藏临时目录、核对 SHA-256 和清单后整体换入插件目录；卸载、版本比较。界面在 app 的 `market_page.rs` | ureq（rustls + ring，系统证书）, sha2 |
 | `shellscape-preview` | 预览面板：图片、Markdown、JSON、CSV、日志画成一个终端窗格（ANSI 文字 + kitty 图形），文件来源是 `Source`（本地或 SFTP），状态和绘制与线程分开可直接测试 | pulldown-cmark, image, regex, shellscape-table |
 | `shellscape-graphics` | 终端图片协议的解析和解码：kitty 图形协议（分块、压缩、文件传输）、iTerm2 内联图片、sixel；输出 RGBA 位图，不依赖界面 | image, base64, flate2 |
 | `shellscape-bench` | 无界面的性能基准：启动、引擎吞吐、`yes`/`cat` 大输出经 PTY 的吞吐、截屏快照耗时、峰值内存；`--check benches/thresholds.toml` 查绝对上限，`--baseline` 和基准分支比（CI 的 bench.yml 在 PR 上同机先跑 base 再跑 PR，慢 35% 以上即失败） | shellscape-term, shellscape-pty |

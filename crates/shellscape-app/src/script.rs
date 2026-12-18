@@ -61,6 +61,8 @@ pub enum Step {
     /// A key on the open settings page (`down`, `right`, `tab`, `enter`,
     /// `esc`, or a combination like `cmd+shift+k` while recording).
     SettingsKey(crate::settings_page::PageKey),
+    /// A key, or typed text (`market-type:`), for the plugin market page.
+    MarketKey(crate::market_page::PageKey),
     /// Left click on a cell (`col x row`) of the focused pane.
     Click(u16, u16),
     /// Move the pointer over a cell (`col x row`) of the focused pane.
@@ -148,6 +150,13 @@ pub fn parse_step(s: &str) -> Result<Step, String> {
         "settings-key" => Step::SettingsKey(
             crate::settings_page::PageKey::parse(arg.ok_or_else(bad)?).ok_or_else(bad)?,
         ),
+        "market" => Step::Action(Action::Market),
+        "market-key" => Step::MarketKey(
+            crate::market_page::PageKey::parse(arg.ok_or_else(bad)?).ok_or_else(bad)?,
+        ),
+        "market-type" => Step::MarketKey(crate::market_page::PageKey::Text(
+            arg.ok_or_else(bad)?.to_owned(),
+        )),
         "welcome" => Step::Action(Action::Welcome),
         "sidebar" => Step::Action(Action::ToggleSidebar),
         // `sidebar-click:3` = list line 3 (from 0), `:title`, `:+`; a

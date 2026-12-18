@@ -1,0 +1,12 @@
+id = "themes-harbor"
+name = "Harbor Themes"
+version = "1.0.0"
+description = "Two dark themes for long sessions: deep blue Harbor Night and warm Harbor Amber"
+
+[[themes]]
+name = "Harbor Night"
+file = "night.toml"
+
+[[themes]]
+name = "Harbor Amber"
+file = "amber.toml"
