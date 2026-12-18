@@ -21,6 +21,7 @@ mod hotkey;
 mod ime;
 mod input;
 mod links;
+mod market_page;
 mod menu;
 mod menu_model;
 mod mouse;
@@ -93,6 +94,8 @@ enum UserEvent {
     HostStatus(Vec<(String, Reach)>),
     /// Preview a file from the focused pane (see [`preview`]).
     Preview(preview::Request),
+    /// A plugin market download finished.
+    Market,
 }
 
 /// A host double-clicked in the sidebar whose file browser and monitor
@@ -558,6 +561,8 @@ struct Frontend {
     theme_preview: Option<Option<String>>,
     /// The settings page, while open (drawn over the focused pane).
     settings: Option<settings_page::SettingsPage>,
+    /// The plugin market page, while open (drawn like the settings page).
+    market: Option<market_page::MarketPage>,
     /// Font size change from Cmd+= / Cmd+- (points), on top of the config.
     font_zoom: f32,
     /// Every pane was closed (nothing worth restoring next time).
@@ -1149,6 +1154,36 @@ impl Frontend {
         let fonts = self.renderer.font_families();
         let mac = cfg!(target_os = "macos");
         self.settings = Some(settings_page::SettingsPage::new(config, keys, mac, fonts));
+        self.market = None;
+        self.palette = None;
+        self.preedit.clear();
+        self.window.request_redraw();
+    }
+
+    /// Open the plugin market over the focused pane.
+    fn open_market(&mut self, config: &Config, config_path: Option<&std::path::Path>) {
+        let Some(path) = config_path else {
+            log::warn!("market: no config directory");
+            return;
+        };
+        let dir = Plugins::default_dir(path);
+        let url = config
+            .market
+            .index
+            .clone()
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(|| shellscape_market::DEFAULT_INDEX.to_owned());
+        let proxy = self.spawner.proxy.clone();
+        let wake = std::sync::Arc::new(move || {
+            let _ = proxy.send_event(UserEvent::Market);
+        });
+        self.market = Some(market_page::MarketPage::new(
+            url,
+            dir,
+            config.colors.scheme.clone(),
+            wake,
+        ));
+        self.settings = None;
         self.palette = None;
         self.preedit.clear();
         self.window.request_redraw();
@@ -1360,10 +1395,15 @@ impl Frontend {
             pane.scan_tables();
             let mut snap = pane.session.snapshot();
             let settings_here = id == focus && self.settings.is_some();
+            let market_here = id == focus && self.market.is_some();
             // Full-screen programs own the whole screen: no blocks there.
             pane.chips.clear();
             let decorations = if let Some(page) = self.settings.as_mut().filter(|_| settings_here) {
                 // The page covers the pane; images would show through.
+                snap.images.clear();
+                page.draw(&mut snap);
+                Vec::new()
+            } else if let Some(page) = self.market.as_mut().filter(|_| market_here) {
                 snap.images.clear();
                 page.draw(&mut snap);
                 Vec::new()
@@ -1779,6 +1819,7 @@ impl App {
             palette: None,
             theme_preview: None,
             settings: None,
+            market: None,
             font_zoom: 0.0,
             empty: false,
             suggestion: None,
@@ -1936,6 +1977,11 @@ impl App {
             Action::Settings => {
                 if ui.settings.take().is_none() {
                     ui.open_settings(&self.config, &self.keymap);
+                }
+            }
+            Action::Market => {
+                if ui.market.take().is_none() {
+                    ui.open_market(&self.config, self.config_path.as_deref());
                 }
             }
             Action::ToggleSidebar => {}
@@ -2414,6 +2460,30 @@ impl App {
         }
     }
 
+    /// Carry out what the market page asked for.
+    fn market_outcome(&mut self, outcome: market_page::Outcome) {
+        use market_page::Outcome;
+        let Some(ui) = &mut self.ui else { return };
+        ui.window.request_redraw();
+        match outcome {
+            Outcome::Ignored | Outcome::Redraw => {}
+            Outcome::Close => ui.market = None,
+            Outcome::Open(url) => links::open(&links::Openable::Url(url)),
+            Outcome::PluginsChanged => self.reload_plugins(),
+            Outcome::UseTheme(name) => {
+                self.settings_choice(settings::Choice::Set(
+                    "colors.scheme",
+                    shellscape_config::edit::Value::Str(name),
+                ));
+                if let Some(ui) = &mut self.ui
+                    && let Some(page) = &mut ui.market
+                {
+                    page.set_scheme(self.config.colors.scheme.clone());
+                }
+            }
+        }
+    }
+
     fn settings_choice(&mut self, choice: settings::Choice) {
         use settings::Choice;
         let Some(ui) = &mut self.ui else { return };
@@ -2798,6 +2868,13 @@ impl App {
             }
             return true;
         }
+        if let Some(page) = &mut ui.market {
+            if left {
+                let outcome = page.click(at.col, at.row);
+                self.market_outcome(outcome);
+            }
+            return true;
+        }
         let proxy = ui.spawner.proxy.clone();
         let pane = ui.panes.get_mut(&id).expect("focused pane exists");
         if let Some(t) = &mut pane.table {
@@ -2899,6 +2976,9 @@ impl App {
                 ui.dump();
                 if let Some(page) = &ui.settings {
                     log::info!("dump:   settings page {}", page.describe());
+                }
+                if let Some(page) = &ui.market {
+                    log::info!("dump:   market page {}", page.describe());
                 }
                 let input = ui.focused().session.prompt_input();
                 log::info!(
@@ -3020,6 +3100,12 @@ impl App {
                     self.settings_outcome(outcome);
                 }
             }
+            script::Step::MarketKey(key) => {
+                if let Some(page) = &mut ui.market {
+                    let outcome = page.key(key);
+                    self.market_outcome(outcome);
+                }
+            }
             script::Step::Click(col, row) => {
                 let pane = ui.focused();
                 let (x, y) = ui.renderer.cell_origin(pane.rect, col, row);
@@ -3047,6 +3133,42 @@ impl App {
 }
 
 impl App {
+    /// Give every pane the current plugins.
+    fn share_plugins(ui: &mut Frontend, plugins: &Plugins) {
+        ui.spawner.plugins = plugins.clone();
+        for pane in ui.panes.values_mut() {
+            pane.plugins = plugins.clone();
+            // Plugins may now read output differently.
+            pane.tables.clear();
+        }
+    }
+
+    /// Load the plugins again after the market changed them; their themes
+    /// may be the one in use.
+    fn reload_plugins(&mut self) {
+        let mut problems = Vec::new();
+        self.plugins = load_plugins(self.config_path.as_deref(), &mut problems);
+        self.theme = resolve_theme(
+            &self.config,
+            &self.plugins,
+            self.high_contrast,
+            &mut problems,
+        );
+        for p in &problems {
+            log::warn!("plugins: {p}");
+        }
+        if let Some(ui) = &mut self.ui {
+            for pane in ui.panes.values() {
+                pane.session.set_theme(self.theme);
+            }
+            ui.renderer
+                .set_colors(self.theme.cursor, self.theme.selection);
+            ui.spawner.theme = self.theme;
+            Self::share_plugins(ui, &self.plugins);
+            ui.window.request_redraw();
+        }
+    }
+
     /// Re-read the config and apply what can change live: colors, fonts,
     /// padding and keybindings. Shell and scrollback apply to new tabs.
     fn reload_config(&mut self) {
@@ -3098,12 +3220,7 @@ impl App {
             ui.spawner.program = config.shell.program.clone();
             ui.spawner.args = config.shell.args.clone();
             ui.spawner.scrollback = config.scrollback;
-            ui.spawner.plugins = self.plugins.clone();
-            for pane in ui.panes.values_mut() {
-                pane.plugins = self.plugins.clone();
-                // Plugins may now read output differently.
-                pane.tables.clear();
-            }
+            Self::share_plugins(ui, &self.plugins);
             if font || padding {
                 ui.relayout();
             }
@@ -3270,6 +3387,17 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Core(e) => e,
             UserEvent::Script(step) => return self.script_step(el, step),
             UserEvent::Preview(req) => return self.preview(req),
+            UserEvent::Market => {
+                let outcome = self
+                    .ui
+                    .as_mut()
+                    .and_then(|ui| ui.market.as_mut())
+                    .map(market_page::MarketPage::poll);
+                if let Some(o) = outcome {
+                    self.market_outcome(o);
+                }
+                return;
+            }
             UserEvent::ConfigChanged => return self.reload_config(),
             UserEvent::Notice(text, error) => {
                 return self.show_notice(notice::Notice::new(text, error));
@@ -3399,6 +3527,15 @@ impl ApplicationHandler<UserEvent> for App {
                     Ime::Commit(_) if ui.settings.is_some() && ui.palette.is_none() => {
                         ui.preedit.clear();
                         ui.preedit_caret = None;
+                    }
+                    Ime::Commit(text) if ui.market.is_some() && ui.palette.is_none() => {
+                        ui.preedit.clear();
+                        ui.preedit_caret = None;
+                        // Typing only edits the search.
+                        if let Some(page) = &mut ui.market {
+                            page.type_text(&text);
+                        }
+                        ui.window.request_redraw();
                     }
                     Ime::Commit(text) if ui.focused().search.is_some() => {
                         ui.preedit.clear();
@@ -3676,6 +3813,29 @@ impl ApplicationHandler<UserEvent> for App {
                     self.settings_outcome(outcome);
                 }
             }
+            // The market page takes the keyboard too; typing searches.
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed
+                    && ui.preedit.is_empty()
+                    && ui.market.is_some()
+                    && ui.palette.is_none() =>
+            {
+                if let PhysicalKey::Code(code) = event.physical_key
+                    && let Some(Bound::Action(action)) =
+                        self.keymap.lookup(code, self.mods).cloned()
+                {
+                    if !self.run(action) {
+                        el.exit();
+                    }
+                    return;
+                }
+                if let Some(key) = market_page::PageKey::from_event(&event, self.mods)
+                    && let Some(page) = &mut ui.market
+                {
+                    let outcome = page.key(key);
+                    self.market_outcome(outcome);
+                }
+            }
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && ui.preedit.is_empty() =>
             {
@@ -3793,6 +3953,13 @@ impl ApplicationHandler<UserEvent> for App {
                     .unwrap_or_else(|| ui.workspace.focused());
                 if id == ui.workspace.focused()
                     && let Some(page) = &mut ui.settings
+                {
+                    page.scroll_by(whole as i32);
+                    ui.window.request_redraw();
+                    return;
+                }
+                if id == ui.workspace.focused()
+                    && let Some(page) = &mut ui.market
                 {
                     page.scroll_by(whole as i32);
                     ui.window.request_redraw();

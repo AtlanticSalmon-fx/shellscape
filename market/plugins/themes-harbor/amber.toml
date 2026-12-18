@@ -1,0 +1,24 @@
+foreground = "#f0d9b5"
+background = "#1c1712"
+cursor = "#ffb347"
+selection = "#3d3226"
+
+[normal]
+black = "#2a231b"
+red = "#d9705a"
+green = "#a8b86a"
+yellow = "#e9b44c"
+blue = "#7f9fb3"
+magenta = "#c48a9a"
+cyan = "#89b5a3"
+white = "#d8c4a3"
+
+[bright]
+black = "#5e5143"
+red = "#ec8a73"
+green = "#c0cf84"
+yellow = "#f6c86a"
+blue = "#9ab8ca"
+magenta = "#d9a3b2"
+cyan = "#a2cbbb"
+white = "#fbeedd"

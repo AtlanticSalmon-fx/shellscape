@@ -148,6 +148,12 @@ impl Plugins {
         let mut dirs: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
+            // Hidden folders are the market's half-done installs.
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.starts_with('.'))
+            })
             .filter(|p| p.join("plugin.toml").is_file())
             .collect();
         dirs.sort();

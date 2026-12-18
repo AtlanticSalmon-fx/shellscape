@@ -20,14 +20,14 @@ use crate::overlay;
 use crate::settings::{self, Kind};
 use crate::shortcuts::{self, Bound, Combo, Keymap};
 
-const BAR_BG: Rgb = Rgb::new(0x30, 0x34, 0x3c);
-const HEAD_BG: Rgb = Rgb::new(0x26, 0x29, 0x30);
-const SEL_BG: Rgb = Rgb::new(0x2f, 0x4a, 0x6e);
-const FG: Rgb = Rgb::new(0xe6, 0xe6, 0xe6);
-const DIM: Rgb = Rgb::new(0x9a, 0xa0, 0xa8);
-const ACCENT: Rgb = Rgb::new(0x8c, 0xc8, 0xff);
-const BUTTON_BG: Rgb = Rgb::new(0x3c, 0x42, 0x4c);
-const PAGE_BG: Rgb = Rgb::new(0x1c, 0x1f, 0x24);
+pub(crate) const BAR_BG: Rgb = Rgb::new(0x30, 0x34, 0x3c);
+pub(crate) const HEAD_BG: Rgb = Rgb::new(0x26, 0x29, 0x30);
+pub(crate) const SEL_BG: Rgb = Rgb::new(0x2f, 0x4a, 0x6e);
+pub(crate) const FG: Rgb = Rgb::new(0xe6, 0xe6, 0xe6);
+pub(crate) const DIM: Rgb = Rgb::new(0x9a, 0xa0, 0xa8);
+pub(crate) const ACCENT: Rgb = Rgb::new(0x8c, 0xc8, 0xff);
+pub(crate) const BUTTON_BG: Rgb = Rgb::new(0x3c, 0x42, 0x4c);
+pub(crate) const PAGE_BG: Rgb = Rgb::new(0x1c, 0x1f, 0x24);
 
 /// Categories and the settings in each (keys from `settings`); the last
 /// category, 快捷键, lists [`BINDINGS`].
@@ -888,7 +888,7 @@ pub fn rebind(
     out
 }
 
-fn fill(snap: &mut ScreenSnapshot, row: usize, col: usize, width: usize, bg: Rgb) {
+pub(crate) fn fill(snap: &mut ScreenSnapshot, row: usize, col: usize, width: usize, bg: Rgb) {
     let cols = snap.cols as usize;
     let base = row * cols;
     for c in &mut snap.cells[base + col.min(cols)..base + (col + width).min(cols)] {
@@ -899,7 +899,7 @@ fn fill(snap: &mut ScreenSnapshot, row: usize, col: usize, width: usize, bg: Rgb
 }
 
 /// Text on a colored background. Returns the column after it.
-fn put(
+pub(crate) fn put(
     snap: &mut ScreenSnapshot,
     row: usize,
     col: usize,

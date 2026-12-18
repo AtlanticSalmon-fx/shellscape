@@ -263,6 +263,8 @@ high_contrast = "auto"   # "auto" 跟随系统，"on" 总是开，"off" 总是�
 
 插件可以往命令面板里加命令、把某个程序的输出解析成表格、提供配色方案。命令和解析器是 WebAssembly 模块，在沙箱里运行（不能读写文件、不能联网），用到时才加载。插件往命令行里填的文字不会自动回车。写法和安装见 [docs/PLUGINS.md](docs/PLUGINS.md)，示例在 `examples/plugins/hello`。
 
+**插件和主题市场**：命令面板里搜「市场」（或菜单 显示 → 插件和主题市场…），在一个页面里浏览、搜索、安装、更新、卸载插件和配色包，装好的配色点「使用」即可换上，全部即时生效。列表来自本仓库的 `market/index.json`，下载的每个文件都核对 SHA-256；可以用 `[market] index = "…"` 换成自己的列表。
+
 架构说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，开发指南见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)，发版流程见 [docs/RELEASING.md](docs/RELEASING.md)，更新日志见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 参与贡献

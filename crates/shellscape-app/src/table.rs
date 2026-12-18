@@ -750,7 +750,7 @@ fn one_line(s: &str) -> String {
 }
 
 /// Cut to `max` display cells, ending in "…" when cut.
-fn truncate(s: &str, max: usize) -> String {
+pub(crate) fn truncate(s: &str, max: usize) -> String {
     if s.width() <= max {
         return s.to_string();
     }

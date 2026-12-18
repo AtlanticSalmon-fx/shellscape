@@ -1,0 +1,16 @@
+[package]
+name = "shellscape-market"
+description = "Plugin and theme market: read the index, install, update and remove plugins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+shellscape-plugin.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+ureq.workspace = true
+rustls.workspace = true

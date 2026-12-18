@@ -8,9 +8,53 @@
 
 命令和解析器是 WebAssembly 模块，配色只是一个 TOML 文件，不需要写代码。
 
-完整例子在 [`examples/plugins/hello`](../examples/plugins/hello)。
+完整例子在 [`examples/plugins/hello`](../examples/plugins/hello)，另一个实用的例子是 [`examples/plugins/text-tools`](../examples/plugins/text-tools)（Base64、URL 编解码，JSON 格式化）。
 
-## 安装
+## 插件市场
+
+最省事的装法：命令面板里搜「市场」（或菜单 显示 → 插件和主题市场…），在打开的页面里点「安装」。
+
+- 顶部 **全部 / 插件 / 主题 / 已安装** 分类，直接打字就是搜索；
+- 已安装的条目有新版本时显示「更新到 x.y.z」，点一下即可；「卸载」会先问一次；
+- 主题包装好后每套配色有一个「使用」按钮，点了就写进 `config.toml` 的 `[colors] scheme`；
+- 装、更新、卸载都立即生效，不用重启；手动放进 `plugins` 目录的插件也列在「已安装」里（标「本地安装」）。
+
+键盘：↑↓ 选择，回车 安装 / 更新（已安装的主题则换上它的第一套配色），Delete 卸载（再按回车确认），Tab 切换分类，F5 刷新，Esc 先清空搜索再关闭。
+
+市场列表默认来自本仓库的 [`market/index.json`](../market/index.json)。想用自己的镜像或公司内部的列表，在 `config.toml` 里写：
+
+```toml
+[market]
+index = "https://example.com/shellscape/index.json"   # 也可以是本地路径或 file:// 地址
+```
+
+安装时先把所有文件下载到插件目录里一个隐藏的临时文件夹，逐个核对 SHA-256、检查 `plugin.toml`（id 要和列表一致、声明的文件都在），全部通过才换进去；中途失败不会留下半个插件，更新失败时旧版本原样保留。从市场装的插件文件夹里有一个 `.market.json` 记录来源和版本。市场装的插件和手动装的一样在下面说的沙箱里运行，市场不给插件任何额外权限。网络走系统的证书和 `HTTPS_PROXY` 等代理环境变量。
+
+### 把插件发布到市场
+
+1. 在 `market/plugins/<id>/` 放插件的全部文件（文件夹名就是 `plugin.toml` 里的 `id`，只能是平铺的文件，不要子目录）；
+2. 运行 `python3 scripts/market-index.py`，它按 `plugin.toml` 更新 `market/index.json` 里的名字、版本、文件列表和校验值；分类（`kind`：`plugin` / `theme`）、作者、主页、描述可以直接改 `index.json`，再跑脚本也会保留；
+3. 提 PR。CI 里的 `shipped_market_is_consistent` 测试会把每个条目真的安装一遍，校验值或文件对不上就会失败。
+
+发新版本：改 `plugin.toml` 的 `version`，替换文件，再跑一次脚本。
+
+索引格式（文件地址默认是 `<索引所在目录>/plugins/<id>/<path>`，也可以给每个文件写 `url`）：
+
+```json
+{
+  "version": 1,
+  "items": [{
+    "id": "themes-shanshui", "name": "山水配色", "version": "1.0.0", "kind": "theme",
+    "description": "…", "author": "…", "homepage": "https://…",
+    "files": [
+      { "path": "plugin.toml", "sha256": "…" },
+      { "path": "qingshan.toml", "sha256": "…" }
+    ]
+  }]
+}
+```
+
+## 手动安装
 
 插件放在配置文件旁边的 `plugins` 目录里，每个插件一个文件夹：
 

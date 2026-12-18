@@ -1,0 +1,12 @@
+id = "themes-shanshui"
+name = "山水配色"
+version = "1.0.0"
+description = "两套低饱和配色：深色「青山」，浅色「宣纸」"
+
+[[themes]]
+name = "青山"
+file = "qingshan.toml"
+
+[[themes]]
+name = "宣纸"
+file = "xuanzhi.toml"

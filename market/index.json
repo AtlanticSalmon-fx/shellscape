@@ -1,0 +1,93 @@
+{
+  "version": 1,
+  "items": [
+    {
+      "id": "hello",
+      "name": "Hello",
+      "version": "0.1.0",
+      "kind": "plugin",
+      "description": "示例插件：统计上一条输出、选中文字转大写、用 sudo 重试上一条命令，env 输出变表格，附带配色 Hello Dusk",
+      "author": "Shellscape",
+      "homepage": "https://github.com/AtlanticSalmon-fx/shellscape/tree/main/examples/plugins/hello",
+      "files": [
+        {
+          "path": "plugin.toml",
+          "sha256": "efcc07f6cfea3d2a32562f2a37992206524114b5cbbcedba00dff2d2918014b3"
+        },
+        {
+          "path": "dusk.toml",
+          "sha256": "355588b376b3d825f81e1bb3b5ed0104f858c567ae92d79e074a205a4166e9e2"
+        },
+        {
+          "path": "plugin.wasm",
+          "sha256": "6d5660f97286ad0425840ffcf9b22a813b92585513220bf60ec9cdb165b674f3"
+        }
+      ]
+    },
+    {
+      "id": "text-tools",
+      "name": "文本工具",
+      "version": "0.1.0",
+      "kind": "plugin",
+      "description": "选中文字后在命令面板里 Base64、URL 编解码，格式化或压缩 JSON，结果复制到剪贴板",
+      "author": "Shellscape",
+      "homepage": "https://github.com/AtlanticSalmon-fx/shellscape/tree/main/examples/plugins/text-tools",
+      "files": [
+        {
+          "path": "plugin.toml",
+          "sha256": "5ac92d59f538fe7bb196958939b7d3486c62d6e03db98f922d8a60625d214c31"
+        },
+        {
+          "path": "plugin.wasm",
+          "sha256": "ee037ebc3293bd965610df321d5cc213a32abc326f2f6e5c08581f135bb608d1"
+        }
+      ]
+    },
+    {
+      "id": "themes-harbor",
+      "name": "Harbor Themes",
+      "version": "1.0.0",
+      "kind": "theme",
+      "description": "Two dark themes for long sessions: deep blue Harbor Night and warm Harbor Amber",
+      "author": "Shellscape",
+      "homepage": "https://github.com/AtlanticSalmon-fx/shellscape/tree/main/market/plugins/themes-harbor",
+      "files": [
+        {
+          "path": "plugin.toml",
+          "sha256": "5e63e43e4d89f05f2c1c61f3b078a24062000d7cac5bae4f728cf598a7ccc412"
+        },
+        {
+          "path": "amber.toml",
+          "sha256": "09ab9731ebd1b26829a1eddbf3d1187438394fecb50000494a6f0bac6b985e9d"
+        },
+        {
+          "path": "night.toml",
+          "sha256": "2951b765c4ed28cb9d56f18e5a0a122e6b75f103ea97133ec5875879e4a3e6d4"
+        }
+      ]
+    },
+    {
+      "id": "themes-shanshui",
+      "name": "山水配色",
+      "version": "1.0.0",
+      "kind": "theme",
+      "description": "两套低饱和配色：深色「青山」，浅色「宣纸」",
+      "author": "Shellscape",
+      "homepage": "https://github.com/AtlanticSalmon-fx/shellscape/tree/main/market/plugins/themes-shanshui",
+      "files": [
+        {
+          "path": "plugin.toml",
+          "sha256": "af6967238f5a2827109dea10607fc374c1d22bfda60fd4722e2596287e9e3765"
+        },
+        {
+          "path": "qingshan.toml",
+          "sha256": "d1fde878373672c872a293cd99ac082e5a962aa1c0d07a37d81a2836beff2c7a"
+        },
+        {
+          "path": "xuanzhi.toml",
+          "sha256": "a4eecbfe5dbc2e66e6f21dd306d4932eefef82959d74f5a60ca352c55c08933f"
+        }
+      ]
+    }
+  ]
+}

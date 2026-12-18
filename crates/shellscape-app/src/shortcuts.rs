@@ -50,6 +50,8 @@ pub enum Action {
     FontSize(i8),
     /// Show or hide the server sidebar.
     ToggleSidebar,
+    /// The plugin and theme market.
+    Market,
 }
 
 /// Config names of the actions, for `[keybindings]`.
@@ -96,6 +98,7 @@ const NAMES: &[(&str, Action)] = &[
     ("font-smaller", Action::FontSize(-1)),
     ("font-reset", Action::FontSize(0)),
     ("sidebar", Action::ToggleSidebar),
+    ("market", Action::Market),
 ];
 
 pub fn action_name(action: Action) -> Option<&'static str> {
@@ -565,8 +568,10 @@ mod tests {
                 let Some(accel) = km.accelerator(*a) else {
                     // copy-or-interrupt is only bound by default on Windows.
                     assert!(
-                        matches!(a, Action::CopyOrInterrupt | Action::Welcome)
-                            || matches!(a, Action::Quit | Action::ToggleFoldAll) && !mac,
+                        matches!(
+                            a,
+                            Action::CopyOrInterrupt | Action::Welcome | Action::Market
+                        ) || matches!(a, Action::Quit | Action::ToggleFoldAll) && !mac,
                         "{name} has no shortcut (mac: {mac})"
                     );
                     continue;
