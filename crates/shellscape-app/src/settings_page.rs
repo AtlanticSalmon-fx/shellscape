@@ -43,7 +43,13 @@ const SECTIONS: &[(&str, &[&str])] = &[
     ("字体", &["font.family", "font.size", "font.line_height"]),
     (
         "窗口",
-        &["window.restore_session", "window.hotkey", "window.dropdown"],
+        &[
+            "window.restore_session",
+            "window.hotkey",
+            "window.dropdown",
+            "sidebar.show",
+            "sidebar.open_tools",
+        ],
     ),
     ("输入", &["shell.suggestions", "scrollback"]),
 ];
@@ -956,6 +962,17 @@ mod tests {
             }
         }
         panic!("{label:?} not on screen");
+    }
+
+    #[test]
+    fn every_setting_is_on_the_page() {
+        for s in settings::SETTINGS {
+            assert!(
+                SECTIONS.iter().any(|(_, keys)| keys.contains(&s.key)),
+                "{} is not on the settings page",
+                s.key
+            );
+        }
     }
 
     #[test]
