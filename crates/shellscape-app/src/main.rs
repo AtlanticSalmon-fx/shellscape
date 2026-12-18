@@ -15,6 +15,7 @@ mod complete;
 mod complete_menu;
 mod diag;
 mod first_run;
+mod guide;
 mod history;
 mod hotkey;
 mod ime;
@@ -32,6 +33,7 @@ mod restore;
 mod script;
 mod search;
 mod settings;
+mod settings_page;
 mod shortcuts;
 mod sidebar;
 mod sysprefs;
@@ -207,6 +209,8 @@ struct Pane {
     table: Option<table::TableUi>,
     /// Plugins, for their table parsers.
     plugins: Plugins,
+    /// Card buttons as last drawn (fold, copy, rerun).
+    chips: Vec<blocks::Chip>,
 }
 
 impl Pane {
@@ -540,6 +544,8 @@ struct Frontend {
     search_regex: bool,
     /// Pane and cell under the pointer while the link modifier is held.
     hover_link: Option<(SessionId, GridPoint)>,
+    /// Command card under the pointer (highlighted, with buttons).
+    hover_card: Option<(SessionId, BlockId)>,
     /// Message in the corner (config reloaded / broken).
     notice: Option<notice::Notice>,
     menus: menu::Menus,
@@ -550,6 +556,8 @@ struct Frontend {
     /// Scheme shown while browsing the scheme list (`Some(None)` = the
     /// default colors); `None` when the configured theme is showing.
     theme_preview: Option<Option<String>>,
+    /// The settings page, while open (drawn over the focused pane).
+    settings: Option<settings_page::SettingsPage>,
     /// Font size change from Cmd+= / Cmd+- (points), on top of the config.
     font_zoom: f32,
     /// Every pane was closed (nothing worth restoring next time).
@@ -905,6 +913,7 @@ impl Frontend {
                         remote,
                         tables: HashMap::new(),
                         table: None,
+                        chips: Vec::new(),
                         plugins: self.spawner.plugins.clone(),
                     },
                 );
@@ -981,6 +990,18 @@ impl Frontend {
             link: link.map(|l| l.text()),
             preview,
         }
+    }
+
+    /// The finished command card under a pixel, if any.
+    fn card_under(&self, pos: (f64, f64)) -> Option<(SessionId, BlockId)> {
+        let id = self.pane_at(pos)?;
+        let pane = &self.panes[&id];
+        if pane.view.alt_screen || pane.table.is_some() {
+            return None;
+        }
+        let (at, _) = self.pointer_cell(pane, pos);
+        let line = pane.view.line_at_row(at.row)?;
+        blocks::card_at(&pane.session.blocks(), line, pane.view.cursor_line).map(|b| (id, b))
     }
 
     /// The openable link at a cell of a pane, as last drawn.
@@ -1123,14 +1144,12 @@ impl Frontend {
         self.window.request_redraw();
     }
 
-    /// The settings page, with `select`'s row selected.
-    fn open_settings(&mut self, config: &Config, select: Option<&str>) {
-        let mut p = palette::Palette::new(settings::page(config));
-        p.placeholder = settings::PLACEHOLDER.into();
-        if let Some(key) = select {
-            p.select_id(&format!("{}{key}", settings::PREFIX));
-        }
-        self.palette = Some(p);
+    /// Open the settings page over the focused pane.
+    fn open_settings(&mut self, config: &Config, keys: &Keymap) {
+        let fonts = self.renderer.font_families();
+        let mac = cfg!(target_os = "macos");
+        self.settings = Some(settings_page::SettingsPage::new(config, keys, mac, fonts));
+        self.palette = None;
         self.preedit.clear();
         self.window.request_redraw();
     }
@@ -1153,6 +1172,44 @@ impl Frontend {
         self.palette = Some(p);
         self.preedit.clear();
         self.window.request_redraw();
+    }
+
+    /// The command guide: straight into the form for the command typed
+    /// at the prompt (`docker run` → its form), else the list of forms.
+    fn open_guide(&mut self) {
+        let typed = self
+            .focused()
+            .session
+            .prompt_input()
+            .and_then(|i| guide::for_input(&i.text));
+        let p = match typed {
+            Some(t) => palette::Palette::form(guide::Form::new(t)),
+            None => {
+                let mut p = palette::Palette::new(guide::items());
+                p.placeholder = "选择要生成的命令：填几个空，自动拼好并解释每一部分".into();
+                p
+            }
+        };
+        self.palette = Some(p);
+        self.preedit.clear();
+        self.window.request_redraw();
+    }
+
+    /// Put a command from the guide at the focused prompt, in place of
+    /// what was typed there, without running it.
+    fn insert_command(&mut self, cmd: &str) {
+        let pane = self.focused();
+        pane.session.scroll(i32::MIN / 2);
+        let mut bytes = Vec::new();
+        if let Some(input) = pane.session.prompt_input()
+            && input.at_end
+        {
+            // Erase the typed text (DEL works in every shell's line editor).
+            let n = input.text.trim_end().chars().count();
+            bytes.extend(std::iter::repeat_n(0x7f, n));
+        }
+        bytes.extend_from_slice(cmd.as_bytes());
+        let _ = pane.session.write(&bytes);
     }
 
     /// The first-launch tour (see `welcome`).
@@ -1265,6 +1322,16 @@ impl Frontend {
                 }
                 let found = p.tables.values().filter(|t| t.is_some()).count();
                 log::info!("dump:   blocks recognised as tables: {found}");
+                for c in &p.chips {
+                    log::info!(
+                        "dump:   card chip block={:?} {:?} row={} cols={}..{}",
+                        c.block.0,
+                        c.action,
+                        c.row,
+                        c.start,
+                        c.end
+                    );
+                }
                 if let Some(s) = &p.search {
                     log::info!(
                         "dump:   search query={:?} regex={} matches={} status={:?} focused={:?} top_line={}",
@@ -1292,8 +1359,15 @@ impl Frontend {
             };
             pane.scan_tables();
             let mut snap = pane.session.snapshot();
+            let settings_here = id == focus && self.settings.is_some();
             // Full-screen programs own the whole screen: no blocks there.
-            let decorations = if snap.alt_screen {
+            pane.chips.clear();
+            let decorations = if let Some(page) = self.settings.as_mut().filter(|_| settings_here) {
+                // The page covers the pane; images would show through.
+                snap.images.clear();
+                page.draw(&mut snap);
+                Vec::new()
+            } else if snap.alt_screen {
                 Vec::new()
             } else if let Some(t) = &mut pane.table {
                 // The table covers the output; images would show through.
@@ -1304,6 +1378,19 @@ impl Frontend {
                 let blocks = pane.session.blocks();
                 blocks::label_folds(&mut snap);
                 table::draw_badges(&mut snap, &blocks, |id| pane.has_table(id));
+                let ctx = blocks::CardContext {
+                    hovered: self.hover_card.filter(|(p, _)| *p == id).map(|(_, b)| b),
+                    idle: blocks
+                        .last()
+                        .is_none_or(|b| b.state == BlockState::Prompt || b.end_line.is_some()),
+                };
+                pane.chips = blocks::draw_cards(&mut snap, &blocks, &ctx, |b| {
+                    if pane.has_table(b) {
+                        unicode_width::UnicodeWidthStr::width(table::BADGE) + 1
+                    } else {
+                        0
+                    }
+                });
                 blocks::decorations(&blocks, |l| snap.row_of_line(l), snap.cursor_line)
             };
             if let Some((hid, at)) = self.hover_link
@@ -1347,6 +1434,7 @@ impl Frontend {
                 && pane.search.is_none()
                 && pane.table.is_none()
                 && self.palette.is_none()
+                && !settings_here
             {
                 ime::overlay(&mut snap, &self.preedit, self.preedit_caret);
             }
@@ -1629,6 +1717,7 @@ impl App {
             remote,
             tables: HashMap::new(),
             table: None,
+            chips: Vec::new(),
             plugins: plugins.clone(),
         };
         let restored = saved.and_then(|saved| {
@@ -1683,11 +1772,13 @@ impl App {
             preedit_caret: None,
             search_regex: false,
             hover_link: None,
+            hover_card: None,
             notice: None,
             menus: menu::Menus::install(self.proxy.clone(), &self.keymap),
             context: None,
             palette: None,
             theme_preview: None,
+            settings: None,
             font_zoom: 0.0,
             empty: false,
             suggestion: None,
@@ -1843,14 +1934,19 @@ impl App {
                 }
             }
             Action::Settings => {
-                if ui.palette.take().is_none() {
-                    ui.open_settings(&self.config, None);
+                if ui.settings.take().is_none() {
+                    ui.open_settings(&self.config, &self.keymap);
                 }
             }
             Action::ToggleSidebar => {}
             Action::Welcome => {
                 if ui.palette.take().is_none() {
                     ui.open_welcome(&self.keymap);
+                }
+            }
+            Action::Guide => {
+                if ui.palette.take().is_none() {
+                    ui.open_guide();
                 }
             }
             Action::ClearScrollback => {
@@ -1949,7 +2045,16 @@ impl App {
                 }
             }
             (A::Click, Target::PaletteItem(i)) => {
-                if let Some(p) = &mut ui.palette {
+                if let Some(p) = &mut ui.palette
+                    && p.form.is_some()
+                {
+                    if let Some(done) = p.form_click(i) {
+                        ui.palette = None;
+                        ui.window.request_redraw();
+                        self.guide_done(done);
+                        return;
+                    }
+                } else if let Some(p) = &mut ui.palette {
                     let (_, selected) = p.visible();
                     p.move_by(i as isize - selected as isize);
                     self.palette_run(el);
@@ -1964,9 +2069,22 @@ impl App {
     /// Run the palette's selected command and close it.
     fn palette_run(&mut self, el: &ActiveEventLoop) {
         let Some(ui) = &mut self.ui else { return };
-        let Some(p) = ui.palette.take() else { return };
+        let Some(mut p) = ui.palette.take() else {
+            return;
+        };
         ui.window.request_redraw();
+        if p.form.is_some() {
+            match p.form_enter() {
+                Some(done) => self.guide_done(done),
+                None => ui.palette = Some(p),
+            }
+            return;
+        }
         if let Some(id) = p.chosen_id() {
+            if let Some(t) = id.strip_prefix(guide::PREFIX).and_then(guide::template) {
+                ui.palette = Some(palette::Palette::form(guide::Form::new(t)));
+                return;
+            }
             log::info!("palette: {id}");
             if let Some(choice) = settings::choose(&id, &self.config) {
                 self.settings_choice(choice);
@@ -1984,6 +2102,22 @@ impl App {
                 return;
             }
             self.menu_item(el, &id);
+        }
+    }
+
+    /// A finished guided form: put the command at the prompt or copy it.
+    fn guide_done(&mut self, done: guide::Done) {
+        let Some(ui) = &mut self.ui else { return };
+        match done {
+            guide::Done::Insert(cmd) => {
+                log::info!("guide: insert {cmd:?}");
+                ui.insert_command(&cmd);
+            }
+            guide::Done::Copy(cmd) => {
+                log::info!("guide: copy {cmd:?}");
+                self.clipboard.set_text(&cmd);
+                self.show_notice(notice::Notice::new("命令已复制", false));
+            }
         }
     }
 
@@ -2248,6 +2382,38 @@ impl App {
         ui.renderer.set_colors(theme.cursor, theme.selection);
     }
 
+    /// Carry out what a key or click on the settings page asked for.
+    fn settings_outcome(&mut self, outcome: settings_page::Outcome) {
+        use settings_page::Outcome;
+        let Some(ui) = &mut self.ui else { return };
+        ui.window.request_redraw();
+        match outcome {
+            Outcome::Ignored | Outcome::Redraw => {}
+            Outcome::Close => ui.settings = None,
+            Outcome::Set(key, value) => self.settings_choice(settings::Choice::Set(key, value)),
+            Outcome::Open(key) => ui.open_setting(key, &self.config),
+            Outcome::OpenFile => self.settings_choice(settings::Choice::OpenFile),
+            Outcome::Keybindings(changes, note) => {
+                let Some(path) = self.config_path.clone() else {
+                    self.show_notice(notice::Notice::new("找不到配置目录", true));
+                    return;
+                };
+                log::info!("settings: keybindings {changes:?}");
+                if let Err(e) = shellscape_config::edit::set_keybindings(&path, &changes) {
+                    self.show_notice(notice::Notice::new(format!("没有保存：{e}"), true));
+                    return;
+                }
+                self.reload_config();
+                if let Some(ui) = &mut self.ui
+                    && let Some(page) = &mut ui.settings
+                {
+                    page.refresh(&self.config, &self.keymap);
+                    page.set_flash(note);
+                }
+            }
+        }
+    }
+
     fn settings_choice(&mut self, choice: settings::Choice) {
         use settings::Choice;
         let Some(ui) = &mut self.ui else { return };
@@ -2277,8 +2443,10 @@ impl App {
                 }
                 // Apply now rather than waiting for the file watcher.
                 self.reload_config();
-                if let Some(ui) = &mut self.ui {
-                    ui.open_settings(&self.config, Some(key));
+                if let Some(ui) = &mut self.ui
+                    && let Some(page) = &mut ui.settings
+                {
+                    page.refresh(&self.config, &self.keymap);
                 }
             }
         }
@@ -2296,6 +2464,11 @@ impl App {
         } else {
             None
         };
+        let card = ui.card_under(self.mouse_pos);
+        if card != ui.hover_card {
+            ui.hover_card = card;
+            ui.window.request_redraw();
+        }
         if hover != ui.hover_link {
             ui.hover_link = hover;
             ui.window.set_cursor(if hover.is_some() {
@@ -2617,9 +2790,16 @@ impl App {
             return false;
         }
         let (at, _) = ui.pointer_cell(pane, self.mouse_pos);
+        let left = button == mouse::Button::Left && pressed;
+        if let Some(page) = &mut ui.settings {
+            if left {
+                let outcome = page.click(at.col, at.row);
+                self.settings_outcome(outcome);
+            }
+            return true;
+        }
         let proxy = ui.spawner.proxy.clone();
         let pane = ui.panes.get_mut(&id).expect("focused pane exists");
-        let left = button == mouse::Button::Left && pressed;
         if let Some(t) = &mut pane.table {
             if left {
                 let outcome = t.click(at.col, at.row, pane.view.cols, pane.view.rows);
@@ -2639,6 +2819,46 @@ impl App {
         pane.search = None;
         pane.toggle_table(Some(b));
         ui.window.request_redraw();
+        true
+    }
+
+    /// Clicks on a command card's buttons. Returns `true` when used.
+    fn card_click(&mut self, button: mouse::Button, pressed: bool) -> bool {
+        if button != mouse::Button::Left || !pressed {
+            return false;
+        }
+        let Some(ui) = &mut self.ui else { return false };
+        let id = ui.workspace.focused();
+        let pane = &ui.panes[&id];
+        let (x, y) = self.mouse_pos;
+        if !pane.rect.contains(x as f32, y as f32) {
+            return false;
+        }
+        let (at, _) = ui.pointer_cell(pane, self.mouse_pos);
+        let Some(chip) = blocks::chip_at(&pane.chips, at.col, at.row) else {
+            return false;
+        };
+        log::info!("card {:?}: {:?}", chip.block, chip.action);
+        ui.context = Some(ContextTarget {
+            pane: id,
+            block: Some(chip.block),
+            link: None,
+            preview: None,
+        });
+        let item = match chip.action {
+            blocks::CardAction::Fold => menu_model::CTX_TOGGLE_FOLD,
+            blocks::CardAction::Copy => menu_model::CTX_COPY_OUTPUT,
+            blocks::CardAction::Rerun => menu_model::CTX_RERUN,
+        };
+        ui.context_action(item, &mut self.clipboard);
+        ui.context = None;
+        if chip.action == blocks::CardAction::Copy {
+            let lines = ui.panes[&id]
+                .session
+                .block_output(chip.block)
+                .map_or(0, |t| t.lines().count());
+            self.show_notice(notice::Notice::new(format!("已复制 {lines} 行输出"), false));
+        }
         true
     }
 
@@ -2677,6 +2897,9 @@ impl App {
             }
             script::Step::Dump => {
                 ui.dump();
+                if let Some(page) = &ui.settings {
+                    log::info!("dump:   settings page {}", page.describe());
+                }
                 let input = ui.focused().session.prompt_input();
                 log::info!(
                     "dump:   prompt input {input:?}, suggestion {:?}",
@@ -2757,6 +2980,21 @@ impl App {
                 log::info!("sidebar menu {dest:?}: {ids:?}");
             }
             script::Step::Preview(path) => self.preview(preview::Request::new(path)),
+            script::Step::PaletteKey(k) => {
+                if let Some(p) = &mut ui.palette {
+                    match k {
+                        0 => p.push_str(" "),
+                        -2 | 2 => p.cycle(k as isize / 2),
+                        _ => p.move_by(k as isize),
+                    }
+                    let (rows, sel) = p.visible();
+                    log::info!(
+                        "palette key {k}: {:?} selected {sel}",
+                        rows.iter().map(|i| i.label.as_str()).collect::<Vec<_>>()
+                    );
+                    ui.window.request_redraw();
+                }
+            }
             script::Step::Wait(_) => {}
             script::Step::Find(text) => {
                 let regex = ui.search_regex;
@@ -2776,6 +3014,12 @@ impl App {
             script::Step::TableKey(key) => {
                 self.table_key(key);
             }
+            script::Step::SettingsKey(key) => {
+                if let Some(page) = &mut ui.settings {
+                    let outcome = page.key(key);
+                    self.settings_outcome(outcome);
+                }
+            }
             script::Step::Click(col, row) => {
                 let pane = ui.focused();
                 let (x, y) = ui.renderer.cell_origin(pane.rect, col, row);
@@ -2783,12 +3027,20 @@ impl App {
                 self.mouse_pos = ((x + cw / 2.0) as f64, (y + ch / 2.0) as f64);
                 self.completion_hover();
                 if !self.completion_click(mouse::Button::Left, true) {
-                    self.table_click(mouse::Button::Left, true);
+                    let _ = self.table_click(mouse::Button::Left, true)
+                        || self.card_click(mouse::Button::Left, true);
                 }
             }
             script::Step::CompletionKey(key) => {
                 let took = self.completion_key(key);
                 log::info!("completion key {key:?}: {took}");
+            }
+            script::Step::Hover(col, row) => {
+                let pane = ui.focused();
+                let (x, y) = ui.renderer.cell_origin(pane.rect, col, row);
+                let (cw, ch) = ui.renderer.cell_size();
+                self.mouse_pos = ((x + cw / 2.0) as f64, (y + ch / 2.0) as f64);
+                self.update_hover();
             }
         }
     }
@@ -3144,6 +3396,10 @@ impl ApplicationHandler<UserEvent> for App {
                             t.key(table::TableKey::Text(text));
                         }
                     }
+                    Ime::Commit(_) if ui.settings.is_some() && ui.palette.is_none() => {
+                        ui.preedit.clear();
+                        ui.preedit_caret = None;
+                    }
                     Ime::Commit(text) if ui.focused().search.is_some() => {
                         ui.preedit.clear();
                         ui.preedit_caret = None;
@@ -3217,7 +3473,10 @@ impl ApplicationHandler<UserEvent> for App {
                         ui.window.request_redraw();
                     }
                 }
-                if self.completion_click(button, pressed) || self.table_click(button, pressed) {
+                if self.completion_click(button, pressed)
+                    || self.table_click(button, pressed)
+                    || self.card_click(button, pressed)
+                {
                     return;
                 }
                 let Some(ui) = &mut self.ui else { return };
@@ -3311,6 +3570,11 @@ impl ApplicationHandler<UserEvent> for App {
                     _ => {}
                 }
             }
+            WindowEvent::CursorLeft { .. } => {
+                if ui.hover_card.take().is_some() {
+                    ui.window.request_redraw();
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse_pos = (position.x, position.y);
                 if !self.selecting {
@@ -3366,6 +3630,11 @@ impl ApplicationHandler<UserEvent> for App {
                     Key::Named(NamedKey::Enter) => return self.palette_run(el),
                     Key::Named(NamedKey::ArrowUp) => p.move_by(-1),
                     Key::Named(NamedKey::ArrowDown) => p.move_by(1),
+                    Key::Named(NamedKey::Tab) => {
+                        p.move_by(if self.mods.shift_key() { -1 } else { 1 })
+                    }
+                    Key::Named(NamedKey::ArrowLeft) => p.cycle(-1),
+                    Key::Named(NamedKey::ArrowRight) => p.cycle(1),
                     Key::Named(NamedKey::Backspace) => p.backspace(),
                     // The palette shortcut again closes it.
                     _ if toggle => ui.palette = None,
@@ -3379,6 +3648,33 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
                 ui.window.request_redraw();
+            }
+            // The settings page takes the keyboard; while it records a
+            // shortcut, every key goes to it.
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed
+                    && ui.preedit.is_empty()
+                    && ui.settings.is_some() =>
+            {
+                let recording = ui.settings.as_ref().is_some_and(|p| p.recording());
+                let bound = match event.physical_key {
+                    PhysicalKey::Code(code) if !recording => {
+                        self.keymap.lookup(code, self.mods).cloned()
+                    }
+                    _ => None,
+                };
+                if let Some(Bound::Action(action)) = bound {
+                    if !self.run(action) {
+                        el.exit();
+                    }
+                    return;
+                }
+                if let Some(key) = settings_page::PageKey::from_event(&event, self.mods, recording)
+                    && let Some(page) = &mut ui.settings
+                {
+                    let outcome = page.key(key);
+                    self.settings_outcome(outcome);
+                }
             }
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && ui.preedit.is_empty() =>
@@ -3495,6 +3791,13 @@ impl ApplicationHandler<UserEvent> for App {
                 let id = ui
                     .pane_at(self.mouse_pos)
                     .unwrap_or_else(|| ui.workspace.focused());
+                if id == ui.workspace.focused()
+                    && let Some(page) = &mut ui.settings
+                {
+                    page.scroll_by(whole as i32);
+                    ui.window.request_redraw();
+                    return;
+                }
                 if let Some(t) = ui.panes.get_mut(&id).and_then(|p| p.table.as_mut()) {
                     t.scroll_by(whole as i32);
                     ui.window.request_redraw();

@@ -1,9 +1,9 @@
-//! The settings page: common settings in the command palette, so they can
-//! be changed without knowing TOML. Choosing a row toggles it or opens its
-//! choices; the change is written into config.toml (comments kept) and
-//! applied at once. Everything else is one row away: "open config file".
+//! The settings that can be changed without knowing TOML, and the palette
+//! lists used to pick from long choices (fonts, color schemes, a typed
+//! hotkey). The page itself, with clickable controls, is `settings_page`.
+//! A change is written into config.toml (comments kept) and applied at once.
 //!
-//! Ids: `settings:` (the page), `settings:<key>` (a row),
+//! Ids: `settings:<key>` (a setting),
 //! `settings:<key>=<value>` (a choice; value is `b:true`, `n:14`, `i:5000`,
 //! `s:Dracula` or `unset`), `settings:file`.
 
@@ -17,7 +17,7 @@ pub const PLACEHOLDER: &str = "设置：回车修改，改完立即生效，Esc 
 pub const FILE: &str = "settings:file";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Kind {
+pub enum Kind {
     Toggle,
     /// Decimal numbers; `presets` are offered, any other can be typed.
     Float(&'static [f64]),
@@ -39,109 +39,94 @@ const SIDEBAR_SHOW: &[(&str, &str)] = &[
 ];
 
 /// Global shortcuts offered for showing the window.
-const HOTKEYS: &[&str] = &["ctrl+`", "alt+space", "ctrl+alt+t", "f12"];
+pub const HOTKEYS: &[&str] = &["ctrl+`", "alt+space", "ctrl+alt+t", "f12"];
 
-struct Setting {
-    key: &'static str,
-    label: &'static str,
-    kind: Kind,
-    keywords: &'static str,
+pub struct Setting {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub kind: Kind,
 }
 
-const SETTINGS: &[Setting] = &[
+pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "font.family",
         label: "字体",
         kind: Kind::FontFamily,
-        keywords: "font family typeface",
     },
     Setting {
         key: "font.size",
         label: "字号",
         kind: Kind::Float(&[10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 18.0, 20.0, 24.0]),
-        keywords: "font size zoom",
     },
     Setting {
         key: "font.line_height",
         label: "行高",
         kind: Kind::Float(&[1.0, 1.1, 1.2, 1.3, 1.4, 1.5]),
-        keywords: "line height spacing",
     },
     Setting {
         key: "colors.scheme",
         label: "配色方案",
         kind: Kind::Scheme,
-        keywords: "theme colors scheme 主题 颜色",
     },
     Setting {
         key: "window.padding",
         label: "窗口边距",
         kind: Kind::Float(&[0.0, 2.0, 4.0, 8.0, 12.0, 16.0]),
-        keywords: "padding margin",
     },
     Setting {
         key: "window.restore_session",
         label: "启动时恢复上次的标签页和分屏",
         kind: Kind::Toggle,
-        keywords: "restore session reopen",
     },
     Setting {
         key: "shell.suggestions",
         label: "输入时显示历史命令提示（按 → 接受）",
         kind: Kind::Toggle,
-        keywords: "suggestions autosuggest history completion 补全 提示",
     },
     Setting {
         key: "shell.completion_menu",
         label: "多个文件名都能接上时弹出补全菜单（可点击）",
         kind: Kind::Toggle,
-        keywords: "completion menu popup tab 补全 菜单",
     },
     Setting {
         key: "window.hotkey",
         label: "全局快捷键（在任何地方显示/隐藏窗口）",
         kind: Kind::Hotkey,
-        keywords: "hotkey global shortcut quake dropdown 呼出",
     },
     Setting {
         key: "window.dropdown",
         label: "全局快捷键呼出时从屏幕顶部下拉",
         kind: Kind::Toggle,
-        keywords: "dropdown quake hotkey top 下拉",
     },
     Setting {
         key: "accessibility.high_contrast",
         label: "高对比度配色",
         kind: Kind::Choice(FOLLOW),
-        keywords: "accessibility high contrast a11y 无障碍 对比度 视力",
     },
     Setting {
         key: "sidebar.show",
         label: "服务器侧边栏",
         kind: Kind::Choice(SIDEBAR_SHOW),
-        keywords: "sidebar servers hosts ssh 侧边栏 服务器 主机",
     },
     Setting {
         key: "sidebar.open_tools",
         label: "双击服务器时同时打开文件和资源监控",
         kind: Kind::Toggle,
-        keywords: "sidebar ssh files monitor 侧边栏 文件 监控",
     },
     Setting {
         key: "scrollback",
         label: "回滚行数",
         kind: Kind::Int(&[1000, 5000, 10_000, 50_000, 100_000]),
-        keywords: "scrollback history lines buffer",
     },
 ];
 
-fn find(key: &str) -> Option<&'static Setting> {
+pub fn find(key: &str) -> Option<&'static Setting> {
     SETTINGS.iter().find(|s| s.key == key)
 }
 
 /// A setting's current value as TOML, `None` when left at the default
 /// and the default is "nothing" (system font, no scheme).
-fn current(config: &Config, key: &str) -> Option<toml::Value> {
+pub fn current(config: &Config, key: &str) -> Option<toml::Value> {
     let mut v = toml::Value::try_from(config).ok()?;
     for part in key.split('.') {
         v = v.get(part)?.clone();
@@ -149,7 +134,7 @@ fn current(config: &Config, key: &str) -> Option<toml::Value> {
     Some(v)
 }
 
-fn show(v: Option<&toml::Value>) -> String {
+pub fn show(v: Option<&toml::Value>) -> String {
     match v {
         None => "默认".into(),
         Some(toml::Value::Boolean(true)) => "开".into(),
@@ -160,36 +145,9 @@ fn show(v: Option<&toml::Value>) -> String {
     }
 }
 
-fn trim_float(f: f64) -> String {
+pub fn trim_float(f: f64) -> String {
     let s = format!("{f:.2}");
     s.trim_end_matches('0').trim_end_matches('.').to_owned()
-}
-
-/// The settings page.
-pub fn page(config: &Config) -> Vec<Item> {
-    let mut out: Vec<Item> = SETTINGS
-        .iter()
-        .map(|s| Item {
-            id: format!("{PREFIX}{}", s.key),
-            label: s.label.to_owned(),
-            keywords: format!("{} {}", s.key, s.keywords),
-            hint: Some(match (current(config, s.key), &s.kind) {
-                (None, Kind::Hotkey) => "不使用".to_owned(),
-                (Some(toml::Value::String(v)), Kind::Choice(opts)) => opts
-                    .iter()
-                    .find(|(val, _)| *val == v)
-                    .map_or(v, |(_, label)| (*label).to_owned()),
-                (v, _) => show(v.as_ref()),
-            }),
-        })
-        .collect();
-    out.push(Item {
-        id: FILE.to_owned(),
-        label: "打开配置文件（快捷键和全部设置）".into(),
-        keywords: "config file toml keybindings edit".into(),
-        hint: None,
-    });
-    out
 }
 
 /// What choosing an id on the settings palettes does.
@@ -359,28 +317,6 @@ pub fn options(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn page_shows_current_values() {
-        let mut c = Config::default();
-        c.font.size = 15.0;
-        c.colors.scheme = Some("Dracula".into());
-        let page = page(&c);
-        let hint = |id: &str| {
-            page.iter()
-                .find(|i| i.id == format!("{PREFIX}{id}"))
-                .and_then(|i| i.hint.clone())
-        };
-        assert_eq!(hint("font.size").as_deref(), Some("15"));
-        assert_eq!(hint("colors.scheme").as_deref(), Some("Dracula"));
-        assert_eq!(hint("font.family").as_deref(), Some("默认"));
-        assert_eq!(hint("window.restore_session").as_deref(), Some("开"));
-        assert!(page.iter().any(|i| i.id == FILE));
-        assert_eq!(
-            hint("accessibility.high_contrast").as_deref(),
-            Some("跟随系统")
-        );
-    }
 
     #[test]
     fn high_contrast_choices() {

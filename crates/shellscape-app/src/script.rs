@@ -46,6 +46,8 @@ pub enum Step {
     PaletteQuery(String),
     /// Run the palette's selected command.
     PaletteRun,
+    /// A key in the open palette: ±1 = ↑/↓, ±2 = ←/→, 0 = space.
+    PaletteKey(i8),
     /// Take the inline history suggestion (as → does).
     AcceptSuggestion,
     /// Open an SSH tab (like the 连接 menu).
@@ -56,8 +58,13 @@ pub enum Step {
     TableText(String),
     /// A key in the open table (`down`, `tab`, `enter`, `esc`, …).
     TableKey(crate::table::TableKey),
+    /// A key on the open settings page (`down`, `right`, `tab`, `enter`,
+    /// `esc`, or a combination like `cmd+shift+k` while recording).
+    SettingsKey(crate::settings_page::PageKey),
     /// Left click on a cell (`col x row`) of the focused pane.
     Click(u16, u16),
+    /// Move the pointer over a cell (`col x row`) of the focused pane.
+    Hover(u16, u16),
     /// A key for the completion menu (`down`, `up`, `enter`, `esc`, …).
     CompletionKey(crate::complete_menu::Key),
     /// Click the server sidebar (`times` = 2 is a double click).
@@ -138,6 +145,9 @@ pub fn parse_step(s: &str) -> Result<Step, String> {
         "palette" => Step::Action(Action::OpenPalette),
         "history" => Step::Action(Action::History),
         "settings" => Step::Action(Action::Settings),
+        "settings-key" => Step::SettingsKey(
+            crate::settings_page::PageKey::parse(arg.ok_or_else(bad)?).ok_or_else(bad)?,
+        ),
         "welcome" => Step::Action(Action::Welcome),
         "sidebar" => Step::Action(Action::ToggleSidebar),
         // `sidebar-click:3` = list line 3 (from 0), `:title`, `:+`; a
@@ -156,6 +166,15 @@ pub fn parse_step(s: &str) -> Result<Step, String> {
             Step::SidebarClick { line, times }
         }
         "sidebar-menu" => Step::SidebarMenu(arg.unwrap_or_default().trim().to_owned()),
+        "guide" => Step::Action(Action::Guide),
+        "palette-key" => Step::PaletteKey(match arg.map(str::trim) {
+            Some("up") => -1,
+            Some("down" | "tab") => 1,
+            Some("left") => -2,
+            Some("right") => 2,
+            Some("space") => 0,
+            _ => return Err(bad()),
+        }),
         "palette-query" => Step::PaletteQuery(arg.unwrap_or_default().to_owned()),
         "palette-run" => Step::PaletteRun,
         "accept-suggestion" => Step::AcceptSuggestion,
@@ -191,9 +210,14 @@ pub fn parse_step(s: &str) -> Result<Step, String> {
         "completion-key" => Step::CompletionKey(
             crate::complete_menu::Key::parse(arg.ok_or_else(bad)?.trim()).ok_or_else(bad)?,
         ),
-        "click" => {
+        "click" | "hover" => {
             let (c, r) = arg.and_then(|a| a.trim().split_once('x')).ok_or_else(bad)?;
-            Step::Click(c.parse().map_err(|_| bad())?, r.parse().map_err(|_| bad())?)
+            let (c, r) = (c.parse().map_err(|_| bad())?, r.parse().map_err(|_| bad())?);
+            if name == "click" {
+                Step::Click(c, r)
+            } else {
+                Step::Hover(c, r)
+            }
         }
         "link" | "link-open" => {
             let (row, col) = arg.and_then(|a| a.split_once(',')).ok_or_else(bad)?;
