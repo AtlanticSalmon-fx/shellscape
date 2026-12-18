@@ -2590,7 +2590,6 @@ impl App {
                     ui.window.request_redraw();
                 }
             }
-            script::Step::Ssh(dest) => self.open_ssh_tab(&dest),
             script::Step::Wait(_) => {}
             script::Step::Find(text) => {
                 let regex = ui.search_regex;
