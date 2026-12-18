@@ -56,6 +56,8 @@ pub enum Step {
     TableKey(crate::table::TableKey),
     /// Left click on a cell (`col x row`) of the focused pane.
     Click(u16, u16),
+    /// A key for the completion menu (`down`, `up`, `enter`, `esc`, …).
+    CompletionKey(crate::complete_menu::Key),
     /// Click the server sidebar (`times` = 2 is a double click).
     SidebarClick {
         line: SidebarLine,
@@ -177,6 +179,9 @@ pub fn parse_step(s: &str) -> Result<Step, String> {
         "table-filter" => Step::TableText(arg.ok_or_else(bad)?.to_owned()),
         "table-key" => Step::TableKey(
             crate::table::TableKey::parse(arg.ok_or_else(bad)?.trim()).ok_or_else(bad)?,
+        ),
+        "completion-key" => Step::CompletionKey(
+            crate::complete_menu::Key::parse(arg.ok_or_else(bad)?.trim()).ok_or_else(bad)?,
         ),
         "click" => {
             let (c, r) = arg.and_then(|a| a.trim().split_once('x')).ok_or_else(bad)?;

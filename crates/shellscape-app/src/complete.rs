@@ -2,9 +2,10 @@
 //! inline hint completes the file or directory name being typed, like
 //! fish does. Local panes only (an SSH pane's paths are on the server).
 //!
-//! Only arguments are completed, never the command name, and only when
-//! the completion is certain: a single match, or the part every match
-//! shares.
+//! Only arguments are completed, never the command name. The inline
+//! hint only adds what is certain (a single match, or the part every
+//! match shares); when several names fit, the completion menu
+//! (`complete_menu`) lists them to pick from.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -15,9 +16,73 @@ const MAX_ENTRIES: usize = 5000;
 /// Commands whose arguments are directories.
 const DIR_COMMANDS: &[&str] = &["cd", "pushd", "rmdir", "z"];
 
+/// Names offered in the completion menu, at most.
+const MAX_CANDIDATES: usize = 200;
+
+/// Files and directories that could finish the path being typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidates {
+    /// The part of the name already typed (unescaped).
+    pub prefix: String,
+    /// Directories first, then by name (case-insensitive).
+    pub items: Vec<Candidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub name: String,
+    pub is_dir: bool,
+}
+
+impl Candidate {
+    /// The name as shown in the menu: directories end in `/`.
+    pub fn label(&self) -> String {
+        if self.is_dir {
+            format!("{}/", self.name)
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+impl Candidates {
+    /// What to type to pick item `i`: the rest of its name, escaped,
+    /// with a `/` after a directory.
+    pub fn insert_text(&self, i: usize) -> Option<String> {
+        let c = self.items.get(i)?;
+        let mut s = c.name.get(self.prefix.len()..)?.to_owned();
+        if c.is_dir {
+            s.push('/');
+        }
+        Some(escape(&s))
+    }
+
+    /// The inline hint: the whole of a single match, or the part every
+    /// match shares. Nothing until part of the name is typed.
+    pub fn hint(&self) -> Option<String> {
+        if self.prefix.is_empty() {
+            return None;
+        }
+        if let [_] = self.items.as_slice() {
+            return self.insert_text(0).filter(|s| !s.is_empty());
+        }
+        let shared = common_prefix(self.items.iter().map(|c| c.name.as_str()));
+        let rest = shared.get(self.prefix.len()..)?;
+        (!rest.is_empty()).then(|| escape(rest))
+    }
+}
+
 /// The rest of the path being typed at the end of `typed`, relative to
 /// `cwd`. `None` when there's nothing certain to add.
-pub fn suggest(typed: &str, cwd: &Path, home: Option<&Path>) -> Option<String> {
+#[cfg(test)]
+fn suggest(typed: &str, cwd: &Path, home: Option<&Path>) -> Option<String> {
+    candidates(typed, cwd, home)?.hint()
+}
+
+/// Every name that could finish the path at the end of `typed`. Right
+/// after a `/` (nothing of the name typed yet) that is the directory's
+/// whole listing, hidden entries left out.
+pub fn candidates(typed: &str, cwd: &Path, home: Option<&Path>) -> Option<Candidates> {
     if typed.ends_with(char::is_whitespace) {
         return None;
     }
@@ -33,12 +98,12 @@ pub fn suggest(typed: &str, cwd: &Path, home: Option<&Path>) -> Option<String> {
         Some(i) => (&raw[..=i], &raw[i + 1..]),
         None => ("", raw.as_str()),
     };
-    if prefix.is_empty() {
+    if prefix.is_empty() && dir_part.is_empty() {
         return None;
     }
     let dir = resolve_dir(dir_part, cwd, home)?;
     let dirs_only = DIR_COMMANDS.contains(&command);
-    let mut matches: Vec<(String, bool)> = Vec::new();
+    let mut items: Vec<Candidate> = Vec::new();
     for entry in std::fs::read_dir(&dir).ok()?.take(MAX_ENTRIES).flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
@@ -50,23 +115,22 @@ pub fn suggest(typed: &str, cwd: &Path, home: Option<&Path>) -> Option<String> {
         if dirs_only && !is_dir {
             continue;
         }
-        matches.push((name.to_owned(), is_dir));
+        items.push(Candidate {
+            name: name.to_owned(),
+            is_dir,
+        });
     }
-    let rest = match matches.as_slice() {
-        [] => return None,
-        [(name, is_dir)] => {
-            let mut s = name[prefix.len()..].to_owned();
-            if *is_dir {
-                s.push('/');
-            }
-            s
-        }
-        _ => {
-            let shared = common_prefix(matches.iter().map(|(n, _)| n.as_str()));
-            shared[prefix.len()..].to_owned()
-        }
-    };
-    (!rest.is_empty()).then(|| escape(&rest))
+    items.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    items.truncate(MAX_CANDIDATES);
+    (!items.is_empty()).then(|| Candidates {
+        prefix: prefix.to_owned(),
+        items,
+    })
 }
 
 /// The first word (the command) and the word being typed, if the cursor
@@ -143,11 +207,11 @@ fn escape(s: &str) -> String {
 #[derive(Default)]
 pub struct Cache(RefCell<Option<Answer>>);
 
-/// (typed, cwd) and the hint for them.
-type Answer = ((String, PathBuf), Option<String>);
+/// (typed, cwd) and the candidates for them.
+type Answer = ((String, PathBuf), Option<Candidates>);
 
 impl Cache {
-    pub fn suggest(&self, typed: &str, cwd: &Path) -> Option<String> {
+    pub fn candidates(&self, typed: &str, cwd: &Path) -> Option<Candidates> {
         let key = (typed.to_owned(), cwd.to_path_buf());
         if let Some((k, v)) = &*self.0.borrow()
             && *k == key
@@ -155,9 +219,13 @@ impl Cache {
             return v.clone();
         }
         let home = dirs::home_dir();
-        let v = suggest(typed, cwd, home.as_deref());
+        let v = candidates(typed, cwd, home.as_deref());
         *self.0.borrow_mut() = Some((key, v.clone()));
         v
+    }
+
+    pub fn suggest(&self, typed: &str, cwd: &Path) -> Option<String> {
+        self.candidates(typed, cwd)?.hint()
     }
 
     /// Forget the last answer (the directory may have changed).
@@ -199,6 +267,7 @@ mod tests {
         // Two matches: only what they share.
         assert_eq!(s("cat Car").as_deref(), Some("go."));
         assert_eq!(s("cat Cargo.").as_deref(), None);
+        assert_eq!(s("cat README.md").as_deref(), None, "already whole");
         // Spaces are escaped, and an escaped path keeps completing.
         assert_eq!(s("cd my").as_deref(), Some("\\ docs/"));
         assert_eq!(s("cat my\\ docs/no").as_deref(), Some("tes.txt"));
@@ -226,6 +295,31 @@ mod tests {
         // cd only offers directories: "src" and "scripts" share just "s".
         assert_eq!(s("cd s"), None);
         assert_eq!(s("cd R"), None, "README.md is a file");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn lists_candidates_for_the_menu() {
+        let d = tree("menu");
+        let names = |t: &str| {
+            candidates(t, &d, None)
+                .map(|c| c.items.iter().map(Candidate::label).collect::<Vec<_>>())
+        };
+        // Directories first, then files, case-insensitively.
+        assert_eq!(
+            names("cat C"),
+            Some(vec!["Cargo.lock".into(), "Cargo.toml".into()])
+        );
+        assert_eq!(names("ls s"), Some(vec!["scripts/".into(), "src/".into()]));
+        // Right after a `/`: the whole directory.
+        assert_eq!(names("vim src/"), Some(vec!["main.rs".into()]));
+        assert_eq!(names("cat "), None, "nothing typed yet");
+        assert_eq!(names("cat zz"), None);
+        let c = candidates("cd my", &d, None).unwrap();
+        assert_eq!(c.insert_text(0).as_deref(), Some("\\ docs/"));
+        let c = candidates("cat Car", &d, None).unwrap();
+        assert_eq!(c.insert_text(1).as_deref(), Some("go.toml"));
+        assert_eq!(c.insert_text(2), None);
         std::fs::remove_dir_all(d).unwrap();
     }
 
