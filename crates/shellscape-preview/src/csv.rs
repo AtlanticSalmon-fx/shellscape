@@ -85,11 +85,11 @@ impl CsvDoc {
         // Columns that fit, from `first` (the last one may be cut).
         let mut cols = Vec::new();
         let mut used = 0;
-        for c in first..self.widths.len() {
+        for (c, &full) in self.widths.iter().enumerate().skip(first) {
             if used + 3 > avail {
                 break;
             }
-            let w = self.widths[c].min(avail - used - 3).max(1);
+            let w = full.min(avail - used - 3).max(1);
             cols.push((c, w));
             used += w + 3;
         }
