@@ -14,6 +14,7 @@ mod clipboard;
 mod complete;
 mod diag;
 mod first_run;
+mod guide;
 mod history;
 mod hotkey;
 mod ime;
@@ -1082,6 +1083,44 @@ impl Frontend {
         self.window.request_redraw();
     }
 
+    /// The command guide: straight into the form for the command typed
+    /// at the prompt (`docker run` → its form), else the list of forms.
+    fn open_guide(&mut self) {
+        let typed = self
+            .focused()
+            .session
+            .prompt_input()
+            .and_then(|i| guide::for_input(&i.text));
+        let p = match typed {
+            Some(t) => palette::Palette::form(guide::Form::new(t)),
+            None => {
+                let mut p = palette::Palette::new(guide::items());
+                p.placeholder = "选择要生成的命令：填几个空，自动拼好并解释每一部分".into();
+                p
+            }
+        };
+        self.palette = Some(p);
+        self.preedit.clear();
+        self.window.request_redraw();
+    }
+
+    /// Put a command from the guide at the focused prompt, in place of
+    /// what was typed there, without running it.
+    fn insert_command(&mut self, cmd: &str) {
+        let pane = self.focused();
+        pane.session.scroll(i32::MIN / 2);
+        let mut bytes = Vec::new();
+        if let Some(input) = pane.session.prompt_input()
+            && input.at_end
+        {
+            // Erase the typed text (DEL works in every shell's line editor).
+            let n = input.text.trim_end().chars().count();
+            bytes.extend(std::iter::repeat_n(0x7f, n));
+        }
+        bytes.extend_from_slice(cmd.as_bytes());
+        let _ = pane.session.write(&bytes);
+    }
+
     /// The first-launch tour (see `welcome`).
     fn open_welcome(&mut self, keys: &Keymap) {
         let mut p = palette::Palette::new(welcome::items(keys));
@@ -1769,6 +1808,11 @@ impl App {
                     ui.open_welcome(&self.keymap);
                 }
             }
+            Action::Guide => {
+                if ui.palette.take().is_none() {
+                    ui.open_guide();
+                }
+            }
             Action::ClearScrollback => {
                 let pane = ui.focused_mut();
                 pane.session.clear_scrollback();
@@ -1865,7 +1909,16 @@ impl App {
                 }
             }
             (A::Click, Target::PaletteItem(i)) => {
-                if let Some(p) = &mut ui.palette {
+                if let Some(p) = &mut ui.palette
+                    && p.form.is_some()
+                {
+                    if let Some(done) = p.form_click(i) {
+                        ui.palette = None;
+                        ui.window.request_redraw();
+                        self.guide_done(done);
+                        return;
+                    }
+                } else if let Some(p) = &mut ui.palette {
                     let (_, selected) = p.visible();
                     p.move_by(i as isize - selected as isize);
                     self.palette_run(el);
@@ -1880,9 +1933,22 @@ impl App {
     /// Run the palette's selected command and close it.
     fn palette_run(&mut self, el: &ActiveEventLoop) {
         let Some(ui) = &mut self.ui else { return };
-        let Some(p) = ui.palette.take() else { return };
+        let Some(mut p) = ui.palette.take() else {
+            return;
+        };
         ui.window.request_redraw();
+        if p.form.is_some() {
+            match p.form_enter() {
+                Some(done) => self.guide_done(done),
+                None => ui.palette = Some(p),
+            }
+            return;
+        }
         if let Some(id) = p.chosen_id() {
+            if let Some(t) = id.strip_prefix(guide::PREFIX).and_then(guide::template) {
+                ui.palette = Some(palette::Palette::form(guide::Form::new(t)));
+                return;
+            }
             log::info!("palette: {id}");
             if let Some(choice) = settings::choose(&id, &self.config) {
                 self.settings_choice(choice);
@@ -1900,6 +1966,22 @@ impl App {
                 return;
             }
             self.menu_item(el, &id);
+        }
+    }
+
+    /// A finished guided form: put the command at the prompt or copy it.
+    fn guide_done(&mut self, done: guide::Done) {
+        let Some(ui) = &mut self.ui else { return };
+        match done {
+            guide::Done::Insert(cmd) => {
+                log::info!("guide: insert {cmd:?}");
+                ui.insert_command(&cmd);
+            }
+            guide::Done::Copy(cmd) => {
+                log::info!("guide: copy {cmd:?}");
+                self.clipboard.set_text(&cmd);
+                self.show_notice(notice::Notice::new("命令已复制", false));
+            }
         }
     }
 
@@ -2493,6 +2575,22 @@ impl App {
                     .collect();
                 log::info!("sidebar menu {dest:?}: {ids:?}");
             }
+            script::Step::PaletteKey(k) => {
+                if let Some(p) = &mut ui.palette {
+                    match k {
+                        0 => p.push_str(" "),
+                        -2 | 2 => p.cycle(k as isize / 2),
+                        _ => p.move_by(k as isize),
+                    }
+                    let (rows, sel) = p.visible();
+                    log::info!(
+                        "palette key {k}: {:?} selected {sel}",
+                        rows.iter().map(|i| i.label.as_str()).collect::<Vec<_>>()
+                    );
+                    ui.window.request_redraw();
+                }
+            }
+            script::Step::Ssh(dest) => self.open_ssh_tab(&dest),
             script::Step::Wait(_) => {}
             script::Step::Find(text) => {
                 let regex = ui.search_regex;
@@ -3085,6 +3183,11 @@ impl ApplicationHandler<UserEvent> for App {
                     Key::Named(NamedKey::Enter) => return self.palette_run(el),
                     Key::Named(NamedKey::ArrowUp) => p.move_by(-1),
                     Key::Named(NamedKey::ArrowDown) => p.move_by(1),
+                    Key::Named(NamedKey::Tab) => {
+                        p.move_by(if self.mods.shift_key() { -1 } else { 1 })
+                    }
+                    Key::Named(NamedKey::ArrowLeft) => p.cycle(-1),
+                    Key::Named(NamedKey::ArrowRight) => p.cycle(1),
                     Key::Named(NamedKey::Backspace) => p.backspace(),
                     // The palette shortcut again closes it.
                     _ if toggle => ui.palette = None,

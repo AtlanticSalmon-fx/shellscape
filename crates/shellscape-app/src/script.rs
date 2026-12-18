@@ -46,6 +46,8 @@ pub enum Step {
     PaletteQuery(String),
     /// Run the palette's selected command.
     PaletteRun,
+    /// A key in the open palette: ±1 = ↑/↓, ±2 = ←/→, 0 = space.
+    PaletteKey(i8),
     /// Take the inline history suggestion (as → does).
     AcceptSuggestion,
     /// Open an SSH tab (like the 连接 menu).
@@ -152,6 +154,15 @@ pub fn parse_step(s: &str) -> Result<Step, String> {
             Step::SidebarClick { line, times }
         }
         "sidebar-menu" => Step::SidebarMenu(arg.unwrap_or_default().trim().to_owned()),
+        "guide" => Step::Action(Action::Guide),
+        "palette-key" => Step::PaletteKey(match arg.map(str::trim) {
+            Some("up") => -1,
+            Some("down" | "tab") => 1,
+            Some("left") => -2,
+            Some("right") => 2,
+            Some("space") => 0,
+            _ => return Err(bad()),
+        }),
         "palette-query" => Step::PaletteQuery(arg.unwrap_or_default().to_owned()),
         "palette-run" => Step::PaletteRun,
         "accept-suggestion" => Step::AcceptSuggestion,
