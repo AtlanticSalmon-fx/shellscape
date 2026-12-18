@@ -99,6 +99,17 @@ fn listing_and_metadata() {
     assert_eq!(fs.stat(&s(&root.join("missing"))).unwrap(), None);
     assert_eq!(fs.read_head(&s(&root.join("A.bin")), 10).unwrap(), data(10));
     assert_eq!(fs.read_head(&s(&root.join("b.txt")), 100).unwrap(), b"bee");
+    // From an offset (the end of a log), and past the end.
+    assert_eq!(
+        fs.read_at(&s(&root.join("A.bin")), 5, 5).unwrap(),
+        data(10)[5..].to_vec()
+    );
+    assert_eq!(fs.read_at(&s(&root.join("b.txt")), 1, 100).unwrap(), b"ee");
+    assert!(
+        fs.read_at(&s(&root.join("b.txt")), 10, 5)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         fs.canonicalize(&format!("{}/sub/..", s(&root))).unwrap(),
         s(&root.canonicalize().unwrap())

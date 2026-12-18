@@ -228,6 +228,26 @@ impl RemoteFs {
         })
     }
 
+    /// Up to `max` bytes starting at `offset` (the end of a log).
+    pub fn read_at(&self, path: &str, offset: u64, max: usize) -> Result<Vec<u8>, SshError> {
+        use tokio::io::AsyncSeekExt;
+        runtime().block_on(async {
+            let mut f = self.sftp.open(path).await?;
+            if offset > 0 {
+                f.seek(std::io::SeekFrom::Start(offset))
+                    .await
+                    .map_err(|e| SshError::Sftp(e.to_string()))?;
+            }
+            let mut buf = Vec::with_capacity(max.min(CHUNK));
+            (&mut f)
+                .take(max as u64)
+                .read_to_end(&mut buf)
+                .await
+                .map_err(|e| SshError::Sftp(e.to_string()))?;
+            Ok(buf)
+        })
+    }
+
     pub fn create_dir(&self, path: &str) -> Result<(), SshError> {
         Ok(runtime().block_on(self.sftp.create_dir(path))?)
     }

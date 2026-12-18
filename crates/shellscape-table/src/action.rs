@@ -7,6 +7,8 @@ use crate::{Table, TableKind};
 pub enum ActionId {
     /// Open a file or directory with the system default app.
     Open,
+    /// Show a file in Shellscape's preview pane.
+    Preview,
     /// `cd` into a directory.
     Cd,
     /// Terminate a process (`kill`).
@@ -30,6 +32,7 @@ impl ActionId {
     pub fn label(self) -> &'static str {
         match self {
             ActionId::Open => "Open",
+            ActionId::Preview => "Preview",
             ActionId::Cd => "cd",
             ActionId::Kill => "Kill",
             ActionId::ForceKill => "Force kill",
@@ -48,6 +51,7 @@ impl ActionId {
     pub fn label_zh(self) -> &'static str {
         match self {
             ActionId::Open => "打开",
+            ActionId::Preview => "预览",
             ActionId::Cd => "进入",
             ActionId::Kill => "结束",
             ActionId::ForceKill => "强制结束",
@@ -70,6 +74,8 @@ pub enum ActionKind {
     Run(String),
     /// Open a path, relative to the block's working directory.
     Open(String),
+    /// Preview a file (path relative like [`ActionKind::Open`]).
+    Preview(String),
     /// Put text on the clipboard.
     Copy(String),
 }
@@ -166,6 +172,13 @@ pub fn row_actions(table: &Table, row: usize) -> Vec<RowAction> {
                     kind: ActionKind::Open(name.to_string()),
                     destructive: false,
                 });
+                if !is_dir {
+                    out.push(RowAction {
+                        id: ActionId::Preview,
+                        kind: ActionKind::Preview(name.to_string()),
+                        destructive: false,
+                    });
+                }
                 if is_dir {
                     out.push(RowAction::run(
                         ActionId::Cd,
@@ -354,6 +367,16 @@ mod tests {
         let a = kinds(&t, 0);
         assert_eq!(a[0], (ActionId::Open, ActionKind::Open("my dir".into())));
         assert_eq!(a[1], (ActionId::Cd, ActionKind::Run("cd 'my dir'".into())));
+        let t = detect(
+            Some("ls -l"),
+            "-rw-r--r-- 1 jo jo 64 Dec 15 21:34 notes.md\n",
+        )
+        .unwrap();
+        let a = kinds(&t, 0);
+        assert_eq!(
+            a[1],
+            (ActionId::Preview, ActionKind::Preview("notes.md".into()))
+        );
     }
 
     #[test]

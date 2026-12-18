@@ -27,6 +27,7 @@ pub const CTX_RERUN: &str = "ctx-rerun";
 pub const CTX_TABLE: &str = "ctx-table";
 pub const CTX_OPEN_LINK: &str = "ctx-open-link";
 pub const CTX_COPY_LINK: &str = "ctx-copy-link";
+pub const CTX_PREVIEW: &str = "ctx-preview";
 
 fn item(id: &str, label: &str, keys: &Keymap) -> Entry {
     let accel = match parse_step(id) {
@@ -225,11 +226,25 @@ pub struct ContextInfo {
     pub rerun: Option<String>,
     /// A link (URL or existing file) under the pointer, as text.
     pub link: Option<String>,
+    /// A file under the pointer that can be previewed.
+    pub preview: Option<String>,
 }
 
 pub fn context_menu(info: &ContextInfo, keys: &Keymap) -> Vec<Entry> {
     use Entry::Separator;
     let mut v = Vec::new();
+    if let Some(path) = &info.preview {
+        let name = path
+            .rsplit(['/', '\\'])
+            .find(|s| !s.is_empty())
+            .unwrap_or(path);
+        let short: String = name.chars().take(40).collect();
+        let more = if name.chars().count() > 40 { "…" } else { "" };
+        v.push(item(CTX_PREVIEW, &format!("预览 {short}{more}"), keys));
+        if info.link.is_none() {
+            v.push(Separator);
+        }
+    }
     if let Some(link) = &info.link {
         let short: String = link.chars().take(50).collect();
         let more = if link.chars().count() > 50 { "…" } else { "" };
@@ -467,6 +482,7 @@ mod tests {
             block_has_table: true,
             rerun: Some("cargo test --workspace".into()),
             link: Some("https://example.com/docs".into()),
+            preview: None,
         };
         let m = context_menu(&info, &keys());
         assert!(find(&m, "copy").1);
@@ -518,5 +534,17 @@ mod tests {
             host_entries(&[]).as_slice(),
             [Entry::Item { enabled: false, .. }]
         ));
+    }
+
+    #[test]
+    fn preview_item_names_the_file() {
+        let info = ContextInfo {
+            preview: Some("/var/log/nginx/access.log".into()),
+            ..ContextInfo::default()
+        };
+        let m = context_menu(&info, &keys());
+        assert!(matches!(&m[0], Entry::Item { id, label, enabled: true, .. }
+                if *id == CTX_PREVIEW && label == "预览 access.log"));
+        assert!(matches!(m[1], Entry::Separator));
     }
 }

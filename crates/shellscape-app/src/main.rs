@@ -27,6 +27,7 @@ mod mouse;
 mod notice;
 mod overlay;
 mod palette;
+mod preview;
 mod remote_open;
 mod restore;
 mod script;
@@ -90,6 +91,8 @@ enum UserEvent {
     AccessKit(accesskit_winit::Event),
     /// Which sidebar hosts answered.
     HostStatus(Vec<(String, Reach)>),
+    /// Preview a file from the focused pane (see [`preview`]).
+    Preview(preview::Request),
 }
 
 /// A host double-clicked in the sidebar whose file browser and monitor
@@ -114,6 +117,8 @@ struct ContextTarget {
     pane: SessionId,
     block: Option<BlockId>,
     link: Option<links::Openable>,
+    /// A file path under the pointer that can be previewed.
+    preview: Option<String>,
 }
 
 /// Everything needed to start another shell (new tab or split).
@@ -366,6 +371,32 @@ impl Pane {
                 );
                 if let Some(t) = &mut self.table {
                     t.set_flash(format!("正在从 {dest} 下载 {name}，下好就打开"));
+                }
+            }
+            ActionKind::Preview(name) => {
+                let req = if self.remote.is_some() {
+                    let ls_dir = self
+                        .table
+                        .as_ref()
+                        .and_then(|t| listed_dir(&t.table().source));
+                    Some(preview::Request {
+                        path: name.clone(),
+                        ls_dir,
+                    })
+                } else {
+                    self.resolve_path(&name)
+                        .map(|p| preview::Request::new(p.display().to_string()))
+                };
+                match req {
+                    Some(req) => {
+                        let _ = proxy.send_event(UserEvent::Preview(req));
+                        self.table = None;
+                    }
+                    None => {
+                        if let Some(t) = &mut self.table {
+                            t.set_flash(format!("本机找不到 {name}"));
+                        }
+                    }
                 }
             }
             ActionKind::Open(name) => {
@@ -784,15 +815,13 @@ impl Frontend {
     /// Open a side pane beside the focused one (it gets the focus).
     fn open_side_pane(
         &mut self,
-        dest: String,
+        remote: Option<String>,
         transport: Box<dyn Transport>,
         size: WindowSize,
         dir: SplitDir,
     ) -> std::result::Result<(), String> {
         let started = self.spawner.start(size, transport);
-        let id = self
-            .add_pane(started, size, Some(dest))
-            .ok_or("窗格没能打开")?;
+        let id = self.add_pane(started, size, remote).ok_or("窗格没能打开")?;
         self.workspace.split(id, dir);
         self.relayout();
         Ok(())
@@ -808,7 +837,7 @@ impl Frontend {
         let (dest, client) = self.focused_server("资源监控")?;
         let size = self.focused_size();
         let pane = shellscape_ssh::MonitorPane::open(client, size);
-        self.open_side_pane(dest, Box::new(pane), size, dir)
+        self.open_side_pane(Some(dest), Box::new(pane), size, dir)
     }
 
     /// Files on the right of a remote shell, the monitor under them; the
@@ -838,7 +867,31 @@ impl Frontend {
             .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
             .unwrap_or_else(std::env::temp_dir);
         let pane = shellscape_ssh::FileBrowserPane::open(client, start, downloads, size);
-        self.open_side_pane(dest, Box::new(pane), size, SplitDir::Right)
+        self.open_side_pane(Some(dest), Box::new(pane), size, SplitDir::Right)
+    }
+
+    /// Preview a file beside the focused pane: from this machine for a
+    /// local pane, over SFTP for an SSH pane.
+    fn open_preview(&mut self, req: preview::Request) -> std::result::Result<(), String> {
+        let size = self.focused_size();
+        let session = &self.focused().session;
+        let cwd = session.cwd();
+        let title = session.title();
+        let (remote, source): (Option<String>, Box<dyn shellscape_preview::Source>) =
+            if self.focused().remote.is_some() {
+                let (dest, client) = self.focused_server("预览")?;
+                let cwd = cwd.or_else(|| shellscape_ssh::browser_view::dir_from_title(&title));
+                let src = preview::RemoteSource::new(dest.clone(), client, cwd, req.ls_dir);
+                (Some(dest), Box::new(src))
+            } else {
+                let src = shellscape_preview::LocalSource {
+                    cwd: cwd.map(std::path::PathBuf::from),
+                };
+                (None, Box::new(src))
+            };
+        log::info!("preview {:?} (remote {remote:?})", req.path);
+        let pane = shellscape_preview::PreviewPane::open(source, req.path, size);
+        self.open_side_pane(remote, Box::new(pane), size, SplitDir::Right)
     }
 
     fn add_pane(
@@ -909,10 +962,22 @@ impl Frontend {
                 .last()
                 .is_none_or(|b| b.state == BlockState::Prompt || b.end_line.is_some());
         let link = self.link_under(id, at).map(|(_, open)| open);
+        // Local: an existing file. Remote: any path (checked when read).
+        let preview = match &link {
+            Some(links::Openable::File(p)) if p.is_file() => Some(p.display().to_string()),
+            _ if pane.remote.is_some() => {
+                match shellscape_core::link_at(&pane.view, at.row, at.col).map(|h| h.target) {
+                    Some(shellscape_core::LinkTarget::Path { path, .. }) => Some(path),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         self.context = Some(ContextTarget {
             pane: id,
             block: block.map(|b| b.id),
             link: link.clone(),
+            preview: preview.clone(),
         });
         menu_model::ContextInfo {
             has_selection: pane.session.selection_text().is_some(),
@@ -923,6 +988,7 @@ impl Frontend {
                 .and_then(|b| b.command.clone())
                 .filter(|c| idle && !c.trim().is_empty()),
             link: link.map(|l| l.text()),
+            preview,
         }
     }
 
@@ -2452,6 +2518,15 @@ impl App {
             if let Some(Err(msg)) = r {
                 self.show_notice(notice::Notice::new(msg, true));
             }
+        } else if id == menu_model::CTX_PREVIEW {
+            let path = self
+                .ui
+                .as_ref()
+                .and_then(|ui| ui.context.as_ref())
+                .and_then(|c| c.preview.clone());
+            if let Some(path) = path {
+                self.preview(preview::Request::new(path));
+            }
         } else if id.starts_with("ctx-") {
             if let Some(ui) = &mut self.ui {
                 ui.context_action(id, &mut self.clipboard);
@@ -2768,6 +2843,7 @@ impl App {
             pane: id,
             block: Some(chip.block),
             link: None,
+            preview: None,
         });
         let item = match chip.action {
             blocks::CardAction::Fold => menu_model::CTX_TOGGLE_FOLD,
@@ -2903,6 +2979,7 @@ impl App {
                     .collect();
                 log::info!("sidebar menu {dest:?}: {ids:?}");
             }
+            script::Step::Preview(path) => self.preview(preview::Request::new(path)),
             script::Step::PaletteKey(k) => {
                 if let Some(p) = &mut ui.palette {
                     match k {
@@ -3123,6 +3200,14 @@ impl App {
         }
     }
 
+    /// Open the preview panel; problems become a notice.
+    fn preview(&mut self, req: preview::Request) {
+        let r = self.ui.as_mut().map(|ui| ui.open_preview(req));
+        if let Some(Err(msg)) = r {
+            self.show_notice(notice::Notice::new(msg, true));
+        }
+    }
+
     fn show_notice(&mut self, n: notice::Notice) {
         let Some(ui) = &mut self.ui else {
             self.startup_notice = Some(n);
@@ -3184,6 +3269,7 @@ impl ApplicationHandler<UserEvent> for App {
         let event = match event {
             UserEvent::Core(e) => e,
             UserEvent::Script(step) => return self.script_step(el, step),
+            UserEvent::Preview(req) => return self.preview(req),
             UserEvent::ConfigChanged => return self.reload_config(),
             UserEvent::Notice(text, error) => {
                 return self.show_notice(notice::Notice::new(text, error));
