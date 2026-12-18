@@ -4413,7 +4413,7 @@ dependencies = [
 name = "shellscape-graphics"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "flate2",
  "image",
 ]
@@ -4454,7 +4454,7 @@ dependencies = [
 name = "shellscape-ssh"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "log",
  "russh",
  "russh-sftp",
@@ -4477,7 +4477,7 @@ name = "shellscape-term"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
- "base64 0.22.1",
+ "base64 0.23.1",
  "log",
  "regex",
  "shellscape-core",
