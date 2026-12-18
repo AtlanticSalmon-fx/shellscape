@@ -46,6 +46,8 @@ pub enum Action {
     ClearScrollback,
     /// Font size: bigger (1), smaller (-1) or back to the config (0).
     FontSize(i8),
+    /// Show or hide the server sidebar.
+    ToggleSidebar,
 }
 
 /// Config names of the actions, for `[keybindings]`.
@@ -90,6 +92,7 @@ const NAMES: &[(&str, Action)] = &[
     ("font-bigger", Action::FontSize(1)),
     ("font-smaller", Action::FontSize(-1)),
     ("font-reset", Action::FontSize(0)),
+    ("sidebar", Action::ToggleSidebar),
 ];
 
 pub fn action_by_name(name: &str) -> Option<Action> {
@@ -287,6 +290,7 @@ fn defaults(mac: bool) -> Vec<(String, Action)> {
         (format!("{p}+,"), Action::Settings),
         (format!("{p}+["), Action::CycleTab(-1)),
         (format!("{p}+]"), Action::CycleTab(1)),
+        (format!("{p}+b"), Action::ToggleSidebar),
     ];
     if mac {
         v.push(("cmd+p".into(), Action::OpenPalette));
