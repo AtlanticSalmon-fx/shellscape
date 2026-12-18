@@ -76,6 +76,7 @@ pub fn is_remote_command(id: &str) -> bool {
         || id == REMOTE_FILES
         || id == CANCEL_TRANSFERS
         || id == EXPORT_DIAGNOSTICS
+        || crate::sidebar::is_command(id)
 }
 
 /// "连接" menu: the monitor for the current server, then one item per host
@@ -97,6 +98,12 @@ pub fn connections(hosts: &[String]) -> Vec<Entry> {
         Entry::Item {
             id: CANCEL_TRANSFERS.into(),
             label: "取消所有传输".into(),
+            accel: None,
+            enabled: true,
+        },
+        Entry::Item {
+            id: crate::sidebar::ADD.into(),
+            label: "添加服务器到侧边栏…".into(),
             accel: None,
             enabled: true,
         },
@@ -164,6 +171,7 @@ pub fn menubar(keys: &Keymap, hosts: &[String]) -> Vec<(&'static str, Vec<Entry>
                 item("palette", "命令面板…", keys),
                 item("history", "历史命令…", keys),
                 item("welcome", "新手引导…", keys),
+                item("sidebar", "显示/隐藏服务器侧边栏", keys),
                 Separator,
                 item("prev-prompt", "上一个提示符", keys),
                 item("next-prompt", "下一个提示符", keys),
@@ -288,6 +296,7 @@ fn keywords(id: &str) -> &'static str {
         "action:clear" => "clear cls reset scrollback buffer",
         "action:font-bigger" | "action:font-smaller" | "action:font-reset" => "zoom font size",
         "table" => "table grid sort filter ls ps docker json csv",
+        "sidebar" => "sidebar servers hosts ssh panel 侧边栏 服务器 主机 列表",
         _ => "",
     }
 }
@@ -322,6 +331,9 @@ pub fn palette_items(
                     }
                     None if id == EXPORT_DIAGNOSTICS => {
                         "export logs crash report diagnostics bug 日志 崩溃 诊断 导出".into()
+                    }
+                    None if id == crate::sidebar::ADD => {
+                        "add server host sidebar ssh 添加 服务器 主机 侧边栏".into()
                     }
                     None if id == CANCEL_TRANSFERS => {
                         "cancel stop upload download transfer sftp 取消 传输 上传 下载".into()
@@ -488,6 +500,7 @@ mod tests {
                 (REMOTE_MONITOR.into(), true),
                 (REMOTE_FILES.into(), true),
                 (CANCEL_TRANSFERS.into(), true),
+                (crate::sidebar::ADD.into(), true),
                 ("ssh:web".into(), true),
                 ("ssh:db-1".into(), true)
             ]
