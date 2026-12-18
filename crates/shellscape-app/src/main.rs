@@ -204,6 +204,8 @@ struct Pane {
     table: Option<table::TableUi>,
     /// Plugins, for their table parsers.
     plugins: Plugins,
+    /// Card buttons as last drawn (fold, copy, rerun).
+    chips: Vec<blocks::Chip>,
 }
 
 impl Pane {
@@ -511,6 +513,8 @@ struct Frontend {
     search_regex: bool,
     /// Pane and cell under the pointer while the link modifier is held.
     hover_link: Option<(SessionId, GridPoint)>,
+    /// Command card under the pointer (highlighted, with buttons).
+    hover_card: Option<(SessionId, BlockId)>,
     /// Message in the corner (config reloaded / broken).
     notice: Option<notice::Notice>,
     menus: menu::Menus,
@@ -856,6 +860,7 @@ impl Frontend {
                         remote,
                         tables: HashMap::new(),
                         table: None,
+                        chips: Vec::new(),
                         plugins: self.spawner.plugins.clone(),
                     },
                 );
@@ -919,6 +924,18 @@ impl Frontend {
                 .filter(|c| idle && !c.trim().is_empty()),
             link: link.map(|l| l.text()),
         }
+    }
+
+    /// The finished command card under a pixel, if any.
+    fn card_under(&self, pos: (f64, f64)) -> Option<(SessionId, BlockId)> {
+        let id = self.pane_at(pos)?;
+        let pane = &self.panes[&id];
+        if pane.view.alt_screen || pane.table.is_some() {
+            return None;
+        }
+        let (at, _) = self.pointer_cell(pane, pos);
+        let line = pane.view.line_at_row(at.row)?;
+        blocks::card_at(&pane.session.blocks(), line, pane.view.cursor_line).map(|b| (id, b))
     }
 
     /// The openable link at a cell of a pane, as last drawn.
@@ -1239,6 +1256,16 @@ impl Frontend {
                 }
                 let found = p.tables.values().filter(|t| t.is_some()).count();
                 log::info!("dump:   blocks recognised as tables: {found}");
+                for c in &p.chips {
+                    log::info!(
+                        "dump:   card chip block={:?} {:?} row={} cols={}..{}",
+                        c.block.0,
+                        c.action,
+                        c.row,
+                        c.start,
+                        c.end
+                    );
+                }
                 if let Some(s) = &p.search {
                     log::info!(
                         "dump:   search query={:?} regex={} matches={} status={:?} focused={:?} top_line={}",
@@ -1268,6 +1295,7 @@ impl Frontend {
             let mut snap = pane.session.snapshot();
             let settings_here = id == focus && self.settings.is_some();
             // Full-screen programs own the whole screen: no blocks there.
+            pane.chips.clear();
             let decorations = if let Some(page) = self.settings.as_mut().filter(|_| settings_here) {
                 // The page covers the pane; images would show through.
                 snap.images.clear();
@@ -1284,6 +1312,19 @@ impl Frontend {
                 let blocks = pane.session.blocks();
                 blocks::label_folds(&mut snap);
                 table::draw_badges(&mut snap, &blocks, |id| pane.has_table(id));
+                let ctx = blocks::CardContext {
+                    hovered: self.hover_card.filter(|(p, _)| *p == id).map(|(_, b)| b),
+                    idle: blocks
+                        .last()
+                        .is_none_or(|b| b.state == BlockState::Prompt || b.end_line.is_some()),
+                };
+                pane.chips = blocks::draw_cards(&mut snap, &blocks, &ctx, |b| {
+                    if pane.has_table(b) {
+                        unicode_width::UnicodeWidthStr::width(table::BADGE) + 1
+                    } else {
+                        0
+                    }
+                });
                 blocks::decorations(&blocks, |l| snap.row_of_line(l), snap.cursor_line)
             };
             if let Some((hid, at)) = self.hover_link
@@ -1610,6 +1651,7 @@ impl App {
             remote,
             tables: HashMap::new(),
             table: None,
+            chips: Vec::new(),
             plugins: plugins.clone(),
         };
         let restored = saved.and_then(|saved| {
@@ -1664,6 +1706,7 @@ impl App {
             preedit_caret: None,
             search_regex: false,
             hover_link: None,
+            hover_card: None,
             notice: None,
             menus: menu::Menus::install(self.proxy.clone(), &self.keymap),
             context: None,
@@ -2355,6 +2398,11 @@ impl App {
         } else {
             None
         };
+        let card = ui.card_under(self.mouse_pos);
+        if card != ui.hover_card {
+            ui.hover_card = card;
+            ui.window.request_redraw();
+        }
         if hover != ui.hover_link {
             ui.hover_link = hover;
             ui.window.set_cursor(if hover.is_some() {
@@ -2699,6 +2747,45 @@ impl App {
         true
     }
 
+    /// Clicks on a command card's buttons. Returns `true` when used.
+    fn card_click(&mut self, button: mouse::Button, pressed: bool) -> bool {
+        if button != mouse::Button::Left || !pressed {
+            return false;
+        }
+        let Some(ui) = &mut self.ui else { return false };
+        let id = ui.workspace.focused();
+        let pane = &ui.panes[&id];
+        let (x, y) = self.mouse_pos;
+        if !pane.rect.contains(x as f32, y as f32) {
+            return false;
+        }
+        let (at, _) = ui.pointer_cell(pane, self.mouse_pos);
+        let Some(chip) = blocks::chip_at(&pane.chips, at.col, at.row) else {
+            return false;
+        };
+        log::info!("card {:?}: {:?}", chip.block, chip.action);
+        ui.context = Some(ContextTarget {
+            pane: id,
+            block: Some(chip.block),
+            link: None,
+        });
+        let item = match chip.action {
+            blocks::CardAction::Fold => menu_model::CTX_TOGGLE_FOLD,
+            blocks::CardAction::Copy => menu_model::CTX_COPY_OUTPUT,
+            blocks::CardAction::Rerun => menu_model::CTX_RERUN,
+        };
+        ui.context_action(item, &mut self.clipboard);
+        ui.context = None;
+        if chip.action == blocks::CardAction::Copy {
+            let lines = ui.panes[&id]
+                .session
+                .block_output(chip.block)
+                .map_or(0, |t| t.lines().count());
+            self.show_notice(notice::Notice::new(format!("已复制 {lines} 行输出"), false));
+        }
+        true
+    }
+
     /// A key for the focused pane's table view. Returns `false` when no
     /// table is open.
     fn table_key(&mut self, key: table::TableKey) -> bool {
@@ -2863,12 +2950,20 @@ impl App {
                 self.mouse_pos = ((x + cw / 2.0) as f64, (y + ch / 2.0) as f64);
                 self.completion_hover();
                 if !self.completion_click(mouse::Button::Left, true) {
-                    self.table_click(mouse::Button::Left, true);
+                    let _ = self.table_click(mouse::Button::Left, true)
+                        || self.card_click(mouse::Button::Left, true);
                 }
             }
             script::Step::CompletionKey(key) => {
                 let took = self.completion_key(key);
                 log::info!("completion key {key:?}: {took}");
+            }
+            script::Step::Hover(col, row) => {
+                let pane = ui.focused();
+                let (x, y) = ui.renderer.cell_origin(pane.rect, col, row);
+                let (cw, ch) = ui.renderer.cell_size();
+                self.mouse_pos = ((x + cw / 2.0) as f64, (y + ch / 2.0) as f64);
+                self.update_hover();
             }
         }
     }
@@ -3292,7 +3387,10 @@ impl ApplicationHandler<UserEvent> for App {
                         ui.window.request_redraw();
                     }
                 }
-                if self.completion_click(button, pressed) || self.table_click(button, pressed) {
+                if self.completion_click(button, pressed)
+                    || self.table_click(button, pressed)
+                    || self.card_click(button, pressed)
+                {
                     return;
                 }
                 let Some(ui) = &mut self.ui else { return };
@@ -3384,6 +3482,11 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     (mouse::Button::Middle, true) => pane.paste(&mut self.clipboard),
                     _ => {}
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if ui.hover_card.take().is_some() {
+                    ui.window.request_redraw();
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
