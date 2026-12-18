@@ -136,6 +136,14 @@ shellscape --import iterm2      # 或 wezterm、alacritty；原文件备份为 c
 - 以空格开头的命令不记录。
 - 存放在会话恢复同一个目录的 `history.jsonl`。
 
+## 常用命令向导
+
+记不住 `tar`、`docker run` 的参数？按 Cmd+Shift+E（其他系统 Ctrl+Shift+E），或菜单 Shell → 常用命令向导，选一个命令，填几个空，Shellscape 拼好命令并逐段解释每个参数的作用，回车把它放到提示符（不会直接执行，可以先看再改）。
+- 目前有：ssh 登录、scp 传文件、tar 打包、tar 解压、docker run、git clone、git commit、新建分支、find 找文件。
+- 已经在提示符上敲了 `docker run` 或 `tar xf` 再按快捷键，会直接打开对应的表单，生成的命令替换掉敲了一半的内容。
+- ↑ ↓ 或 Tab 在各项之间移动，空格或 ← → 切换开关和选项；路径里有空格、引号会自动加引号。
+- 最后一行可以只复制命令。
+
 ## 全局快捷键（下拉终端）
 
 在配置里设一个全局快捷键，在任何程序里按它都能呼出或藏起 Shellscape：

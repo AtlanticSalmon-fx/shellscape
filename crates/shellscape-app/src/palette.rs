@@ -14,6 +14,8 @@ pub struct Item {
 
 /// Rows visible at once.
 pub const VISIBLE: usize = 10;
+/// Rows visible at once in a guided form.
+pub const FORM_VISIBLE: usize = 20;
 
 #[derive(Debug, Clone)]
 pub struct Palette {
@@ -24,6 +26,8 @@ pub struct Palette {
     /// this prefix followed by the query (e.g. a font size in settings).
     pub free_input: Option<String>,
     items: Vec<Item>,
+    /// A guided command form shown in place of a list (see `guide`).
+    pub form: Option<crate::guide::Form>,
     /// Indices into `items`, best match first.
     matches: Vec<usize>,
     selected: usize,
@@ -35,6 +39,7 @@ impl Palette {
             query: String::new(),
             placeholder: "输入命令名称搜索，例如“分屏”或 split".into(),
             free_input: None,
+            form: None,
             matches: Vec::new(),
             items,
             selected: 0,
@@ -43,23 +48,94 @@ impl Palette {
         p
     }
 
+    /// A palette showing `form`: one row per field, then the buttons and
+    /// the command explained. Typing edits the selected field.
+    pub fn form(form: crate::guide::Form) -> Self {
+        let mut p = Self::new(Vec::new());
+        p.form = Some(form);
+        p.sync_form();
+        p
+    }
+
+    /// Rebuild the rows, query and placeholder from the form.
+    fn sync_form(&mut self) {
+        let Some(f) = &self.form else { return };
+        self.items = f
+            .rows()
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| Item {
+                id: format!("{}{i}", if r.selectable { "form:" } else { "" }),
+                label: r.label,
+                keywords: String::new(),
+                hint: r.hint,
+            })
+            .collect();
+        self.matches = (0..self.items.len()).collect();
+        self.selected = f.selected_row();
+        self.query = f.query().to_owned();
+        self.placeholder = f.placeholder().into();
+    }
+
+    /// Apply `edit` to the form, if this palette shows one.
+    fn with_form(&mut self, edit: impl FnOnce(&mut crate::guide::Form)) -> bool {
+        let Some(f) = &mut self.form else {
+            return false;
+        };
+        edit(f);
+        self.sync_form();
+        true
+    }
+
+    /// Enter in a form: the finished command, or `None` to stay open.
+    pub fn form_enter(&mut self) -> Option<crate::guide::Done> {
+        let done = self.form.as_mut()?.enter();
+        self.sync_form();
+        done
+    }
+
+    /// A click on visible row `row` of a form.
+    pub fn form_click(&mut self, row: usize) -> Option<crate::guide::Done> {
+        let start = self.window_start();
+        let done = self.form.as_mut()?.click(start + row);
+        self.sync_form();
+        done
+    }
+
+    /// ←/→: step a form's toggle or choice. Nothing in a plain list.
+    pub fn cycle(&mut self, delta: isize) {
+        self.with_form(|f| f.cycle(delta));
+    }
+
     pub fn push_str(&mut self, s: &str) {
+        if self.with_form(|f| f.push_str(s)) {
+            return;
+        }
         self.query.extend(s.chars().filter(|c| !c.is_control()));
         self.refilter();
     }
 
     pub fn set_query(&mut self, q: &str) {
+        if self.with_form(|f| f.set(q)) {
+            return;
+        }
         self.query.clear();
         self.push_str(q);
     }
 
     pub fn backspace(&mut self) {
+        if self.with_form(|f| f.backspace()) {
+            return;
+        }
         self.query.pop();
         self.refilter();
     }
 
     /// Move the selection, wrapping around.
     pub fn move_by(&mut self, delta: isize) {
+        if self.with_form(|f| f.move_by(delta)) {
+            return;
+        }
         let n = self.matches.len() as isize;
         if n > 0 {
             self.selected = (self.selected as isize + delta).rem_euclid(n) as usize;
@@ -95,13 +171,26 @@ impl Palette {
 
     /// The visible window of matches and which of them is selected.
     pub fn visible(&self) -> (Vec<&Item>, usize) {
-        let start = self.selected.saturating_sub(VISIBLE - 1);
+        let start = self.window_start();
         let rows = self.matches[start..]
             .iter()
-            .take(VISIBLE)
+            .take(self.limit())
             .map(|&i| &self.items[i])
             .collect();
         (rows, self.selected - start)
+    }
+
+    /// Rows shown at once: a form shows its fields and the explanation.
+    fn limit(&self) -> usize {
+        if self.form.is_some() {
+            FORM_VISIBLE
+        } else {
+            VISIBLE
+        }
+    }
+
+    fn window_start(&self) -> usize {
+        self.selected.saturating_sub(self.limit() - 1)
     }
 
     fn refilter(&mut self) {
