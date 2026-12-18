@@ -10,10 +10,10 @@ publish = false
 [dependencies]
 shellscape-core.workspace = true
 shellscape-term.workspace = true
-shellscape-pty.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
+shellscape-pty.workspace = true
 libc = "0.2"
