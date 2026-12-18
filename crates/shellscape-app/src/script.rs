@@ -59,6 +59,14 @@ pub enum Step {
     SettingsKey(crate::settings_page::PageKey),
     /// Left click on a cell (`col x row`) of the focused pane.
     Click(u16, u16),
+    /// Click the server sidebar (`times` = 2 is a double click).
+    SidebarClick {
+        line: SidebarLine,
+        times: u8,
+    },
+    /// Log the right-click menu of a sidebar host (empty = the sidebar
+    /// itself), without showing it.
+    SidebarMenu(String),
     /// Hover the link at a cell of the focused pane as if Cmd were held
     /// (underlined, logged), and with `open` click it.
     Link {
@@ -66,6 +74,14 @@ pub enum Step {
         col: u16,
         open: bool,
     },
+}
+
+/// Where on the sidebar a scripted click lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarLine {
+    Title,
+    Plus,
+    Row(usize),
 }
 
 pub fn parse(script: &str) -> Result<Vec<Step>, String> {
@@ -125,6 +141,23 @@ pub fn parse_step(s: &str) -> Result<Step, String> {
             crate::settings_page::PageKey::parse(arg.ok_or_else(bad)?).ok_or_else(bad)?,
         ),
         "welcome" => Step::Action(Action::Welcome),
+        "sidebar" => Step::Action(Action::ToggleSidebar),
+        // `sidebar-click:3` = list line 3 (from 0), `:title`, `:+`; a
+        // second number after a comma clicks that many times (2 = double).
+        "sidebar-click" => {
+            let a = arg.ok_or_else(bad)?.trim();
+            let (line, times) = match a.split_once(',') {
+                Some((l, n)) => (l.trim(), n.trim().parse().map_err(|_| bad())?),
+                None => (a, 1),
+            };
+            let line = match line {
+                "title" => SidebarLine::Title,
+                "+" => SidebarLine::Plus,
+                n => SidebarLine::Row(n.parse().map_err(|_| bad())?),
+            };
+            Step::SidebarClick { line, times }
+        }
+        "sidebar-menu" => Step::SidebarMenu(arg.unwrap_or_default().trim().to_owned()),
         "palette-query" => Step::PaletteQuery(arg.unwrap_or_default().to_owned()),
         "palette-run" => Step::PaletteRun,
         "accept-suggestion" => Step::AcceptSuggestion,
@@ -222,5 +255,21 @@ mod tests {
             ]
         );
         assert!(parse("table-key:fly").is_err());
+        assert_eq!(
+            parse("sidebar; sidebar-click:2,2; sidebar-click:+; sidebar-menu:web").unwrap(),
+            vec![
+                Step::Action(Action::ToggleSidebar),
+                Step::SidebarClick {
+                    line: SidebarLine::Row(2),
+                    times: 2
+                },
+                Step::SidebarClick {
+                    line: SidebarLine::Plus,
+                    times: 1
+                },
+                Step::SidebarMenu("web".into()),
+            ]
+        );
+        assert!(parse("sidebar-click:x").is_err());
     }
 }

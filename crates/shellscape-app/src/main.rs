@@ -32,6 +32,7 @@ mod search;
 mod settings;
 mod settings_page;
 mod shortcuts;
+mod sidebar;
 mod sysprefs;
 mod table;
 mod upload;
@@ -49,8 +50,10 @@ use shellscape_core::{
 };
 use shellscape_plugin::Plugins;
 use shellscape_pty::{LocalPty, PtyOptions};
-use shellscape_render::{FontOptions, Frame, PaletteView, PaneView, Renderer, TabBar};
-use shellscape_ssh::{ConnectOptions, SshClient, SshConfig};
+use shellscape_render::{
+    FontOptions, Frame, PaletteView, PaneView, Renderer, SidebarRow, SidebarView, TabBar,
+};
+use shellscape_ssh::{ConnectOptions, Reach, SshClient, SshConfig};
 use shellscape_term::{SessionConfig, TermSession};
 use shortcuts::{Action, Bound, Keymap};
 use winit::application::ApplicationHandler;
@@ -83,6 +86,18 @@ enum UserEvent {
     Menu(String),
     /// A screen reader asked for the tree or an action.
     AccessKit(accesskit_winit::Event),
+    /// Which sidebar hosts answered.
+    HostStatus(Vec<(String, Reach)>),
+}
+
+/// A host double-clicked in the sidebar whose file browser and monitor
+/// open once its tab has logged in.
+#[derive(Debug, Clone)]
+struct PendingTools {
+    pane: SessionId,
+    dest: String,
+    /// Give up after this (nobody typed the password).
+    until: std::time::Instant,
 }
 
 impl From<accesskit_winit::Event> for UserEvent {
@@ -516,6 +531,13 @@ struct Frontend {
     a11y: Option<accesskit_winit::Adapter>,
     /// Last thing announced to the screen reader.
     announcement: String,
+    /// The server list on the left.
+    sidebar: sidebar::Sidebar,
+    sidebar_shown: bool,
+    /// Its width in cells.
+    sidebar_cells: u16,
+    /// Sidebar connections waiting to open their tools.
+    pending_tools: Vec<PendingTools>,
 }
 
 impl Frontend {
@@ -529,7 +551,8 @@ impl Frontend {
             .expect("focused pane exists")
     }
 
-    /// Below the tab bar (shown once there are two tabs or more).
+    /// Below the tab bar (shown once there are two tabs or more), right
+    /// of the sidebar.
     fn content_area(&self) -> Rect {
         let (w, h) = self.renderer.surface_size();
         let top = if self.workspace.tabs().len() > 1 {
@@ -537,7 +560,98 @@ impl Frontend {
         } else {
             0.0
         };
-        Rect::new(0.0, top, w, (h - top).max(1.0))
+        let left = self.sidebar_width();
+        Rect::new(left, top, (w - left).max(1.0), (h - top).max(1.0))
+    }
+
+    /// Width of the sidebar in physical pixels; 0 when hidden or when the
+    /// window is too narrow to spare it.
+    fn sidebar_width(&self) -> f32 {
+        if !self.sidebar_shown {
+            return 0.0;
+        }
+        let w = self.renderer.sidebar_width(self.sidebar_cells);
+        let (total, _) = self.renderer.surface_size();
+        if total < w * 3.0 { 0.0 } else { w }
+    }
+
+    /// The sidebar line under a pixel: `Some(None)` is the title (with
+    /// whether it is on its "+"), `Some(Some(n))` list line `n`.
+    fn sidebar_hit(&self, (x, y): (f64, f64)) -> Option<(Option<usize>, bool)> {
+        let w = self.sidebar_width();
+        if w <= 0.0 || x as f32 >= w {
+            return None;
+        }
+        let row_h = self.renderer.sidebar_row_height();
+        let line = (y as f32 / row_h).floor().max(0.0) as usize;
+        if line == 0 {
+            let (cw, _) = self.renderer.cell_size();
+            return Some((None, x as f32 >= w - cw * 3.0));
+        }
+        Some((Some(line - 1), false))
+    }
+
+    /// How many list lines fit under the sidebar's title.
+    fn sidebar_fit(&self) -> usize {
+        let (_, h) = self.renderer.surface_size();
+        let row_h = self.renderer.sidebar_row_height().max(1.0);
+        ((h / row_h).floor() as usize).saturating_sub(1)
+    }
+
+    /// SSH destinations with a pane open, for the "已打开" hints.
+    fn connected_hosts(&self) -> std::collections::HashSet<&str> {
+        self.panes
+            .values()
+            .filter_map(|p| p.remote.as_deref())
+            .collect()
+    }
+
+    /// The sidebar as the renderer draws it.
+    fn sidebar_rows(&self) -> Vec<SidebarRow> {
+        let connected = self.connected_hosts();
+        let grouped = !self.sidebar.groups().is_empty();
+        // Fixed traffic-light colors: theme greens and reds are often dull.
+        let theme = self.spawner.theme;
+        let green = shellscape_core::Rgb::new(0x3f, 0xc2, 0x6b);
+        let red = shellscape_core::Rgb::new(0xe5, 0x5b, 0x5b);
+        let gray = overlay::mix(theme.foreground, theme.background);
+        self.sidebar
+            .visible_rows(self.sidebar_fit())
+            .into_iter()
+            .map(|row| match row {
+                sidebar::Row::Group {
+                    name,
+                    count,
+                    collapsed,
+                } => SidebarRow {
+                    label: format!("{} {name}", if collapsed { "▸" } else { "▾" }),
+                    hint: Some(count.to_string()),
+                    header: true,
+                    ..SidebarRow::default()
+                },
+                sidebar::Row::Host(i) => {
+                    let h = &self.sidebar.hosts()[i];
+                    let dot = match self.sidebar.status(&h.dest) {
+                        Some(Reach::Online) => green,
+                        Some(Reach::Offline) => red,
+                        Some(Reach::Unknown) | None => gray,
+                    };
+                    SidebarRow {
+                        label: h.label.clone(),
+                        hint: connected.contains(h.dest.as_str()).then(|| "已打开".into()),
+                        dot: Some(dot),
+                        indent: grouped,
+                        selected: self.sidebar.selected.as_deref() == Some(h.dest.as_str()),
+                        ..SidebarRow::default()
+                    }
+                }
+                sidebar::Row::Empty => SidebarRow {
+                    label: "＋ 添加服务器".into(),
+                    header: true,
+                    ..SidebarRow::default()
+                },
+            })
+            .collect()
     }
 
     fn layout(&self) -> Vec<(SessionId, Rect)> {
@@ -655,18 +769,19 @@ impl Frontend {
         }
     }
 
-    /// Open a side pane beside the focused one.
+    /// Open a side pane beside the focused one (it gets the focus).
     fn open_side_pane(
         &mut self,
         dest: String,
         transport: Box<dyn Transport>,
         size: WindowSize,
+        dir: SplitDir,
     ) -> std::result::Result<(), String> {
         let started = self.spawner.start(size, transport);
         let id = self
             .add_pane(started, size, Some(dest))
             .ok_or("窗格没能打开")?;
-        self.workspace.split(id, SplitDir::Right);
+        self.workspace.split(id, dir);
         self.relayout();
         Ok(())
     }
@@ -674,10 +789,28 @@ impl Frontend {
     /// Open the resource monitor for the focused pane's server as a split.
     /// `Err` explains why it can't (not a remote pane, not connected).
     fn open_monitor(&mut self) -> std::result::Result<(), String> {
+        self.open_monitor_split(SplitDir::Right)
+    }
+
+    fn open_monitor_split(&mut self, dir: SplitDir) -> std::result::Result<(), String> {
         let (dest, client) = self.focused_server("资源监控")?;
         let size = self.focused_size();
         let pane = shellscape_ssh::MonitorPane::open(client, size);
-        self.open_side_pane(dest, Box::new(pane), size)
+        self.open_side_pane(dest, Box::new(pane), size, dir)
+    }
+
+    /// Files on the right of a remote shell, the monitor under them; the
+    /// focus goes back to where it was.
+    fn open_tools(&mut self, shell: SessionId) -> std::result::Result<(), String> {
+        let before = self.workspace.focused();
+        self.workspace.focus(shell);
+        let r = self
+            .open_files()
+            .and_then(|_| self.open_monitor_split(SplitDir::Down));
+        self.workspace.focus(before);
+        self.update_title();
+        self.window.request_redraw();
+        r
     }
 
     /// Browse the focused pane's server (from its directory if known).
@@ -693,7 +826,7 @@ impl Frontend {
             .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
             .unwrap_or_else(std::env::temp_dir);
         let pane = shellscape_ssh::FileBrowserPane::open(client, start, downloads, size);
-        self.open_side_pane(dest, Box::new(pane), size)
+        self.open_side_pane(dest, Box::new(pane), size, SplitDir::Right)
     }
 
     fn add_pane(
@@ -852,7 +985,7 @@ impl Frontend {
             return None;
         }
         self.renderer
-            .tab_rects(n)
+            .tab_rects(n, self.sidebar_width())
             .iter()
             .position(|r| r.contains(x as f32, y as f32))
     }
@@ -980,6 +1113,29 @@ impl Frontend {
 
     /// Log the layout for scripted tests: tabs, panes, sizes, directories.
     fn dump(&self) {
+        if self.sidebar_width() > 0.0 {
+            let rows: Vec<String> = self
+                .sidebar_rows()
+                .iter()
+                .map(|r| {
+                    let mut s = r.label.clone();
+                    if let Some(h) = &r.hint {
+                        s.push_str(&format!(" [{h}]"));
+                    }
+                    if r.selected {
+                        s.push_str(" *");
+                    }
+                    s
+                })
+                .collect();
+            log::info!(
+                "dump: sidebar width={} rows={rows:?} pending_tools={}",
+                self.sidebar_width(),
+                self.pending_tools.len()
+            );
+        } else {
+            log::info!("dump: sidebar hidden");
+        }
         let tabs = self.workspace.tabs().len();
         log::info!(
             "dump: tabs={tabs} active={} focused={:?} window={:?}",
@@ -1147,9 +1303,21 @@ impl Frontend {
             }
             None => None,
         };
+        let side_w = self.sidebar_width();
         let tab_bar = (titles.len() > 1).then(|| TabBar {
             titles: &titles,
             active: self.workspace.active_index(),
+            left: side_w,
+        });
+        let side_rows = if side_w > 0.0 {
+            self.sidebar_rows()
+        } else {
+            Vec::new()
+        };
+        let side_view = (side_w > 0.0).then(|| SidebarView {
+            width: side_w,
+            title: "服务器",
+            rows: &side_rows,
         });
         let views: Vec<PaneView> = frames
             .iter()
@@ -1161,10 +1329,12 @@ impl Frontend {
                 focused: *id == focus,
             })
             .collect();
-        match self
-            .renderer
-            .render(&views, tab_bar.as_ref(), palette_view.as_ref())
-        {
+        match self.renderer.render(
+            &views,
+            tab_bar.as_ref(),
+            side_view.as_ref(),
+            palette_view.as_ref(),
+        ) {
             // Not drawn: try again now, or when the window shows again
             // (see the Occluded/Focused events).
             Ok(Frame::Retry) => self.window.request_redraw(),
@@ -1308,6 +1478,8 @@ struct App {
     last_motion: Option<GridPoint>,
     clicks: mouse::ClickCounter,
     selecting: bool,
+    /// Background status checks for the sidebar's hosts.
+    prober: Option<sidebar::Prober>,
 }
 
 impl App {
@@ -1448,7 +1620,16 @@ impl App {
             suggestion: None,
             a11y: Some(a11y),
             announcement: String::new(),
+            sidebar: sidebar::Sidebar::default(),
+            sidebar_shown: false,
+            sidebar_cells: 24,
+            pending_tools: Vec::new(),
         });
+        let proxy = self.proxy.clone();
+        self.prober = Some(sidebar::Prober::spawn(move |r| {
+            let _ = proxy.send_event(UserEvent::HostStatus(r));
+        }));
+        self.refresh_sidebar();
         if let Some(ui) = &mut self.ui {
             ui.relayout();
             if welcome::first_launch() {
@@ -1464,6 +1645,10 @@ impl App {
 
     /// Run a shortcut. Returns `false` if the app should quit.
     fn run(&mut self, action: Action) -> bool {
+        if action == Action::ToggleSidebar {
+            self.toggle_sidebar();
+            return true;
+        }
         let Some(ui) = &mut self.ui else { return true };
         let pane = ui.focused();
         match action {
@@ -1587,6 +1772,7 @@ impl App {
                     ui.open_settings(&self.config, &self.keymap);
                 }
             }
+            Action::ToggleSidebar => {}
             Action::Welcome => {
                 if ui.palette.take().is_none() {
                     ui.open_welcome(&self.keymap);
@@ -1923,6 +2109,8 @@ impl App {
     fn menu_item(&mut self, el: &ActiveEventLoop, id: &str) {
         if let Some(dest) = menu_model::ssh_destination(id) {
             self.open_ssh_tab(dest);
+        } else if sidebar::is_command(id) {
+            self.sidebar_command(id);
         } else if id.starts_with(shellscape_plugin::COMMAND_PREFIX) {
             self.run_plugin_command(id);
         } else if id == menu_model::EXPORT_DIAGNOSTICS {
@@ -1967,14 +2155,243 @@ impl App {
         }
     }
 
-    /// New tab connected to `dest` (an alias from ~/.ssh/config, or
-    /// `user@host:port`).
-    fn open_ssh_tab(&mut self, dest: &str) {
+    fn hosts_path(&self) -> Option<std::path::PathBuf> {
+        sidebar::HostsFile::path(self.config_path.as_deref())
+    }
+
+    /// Re-read `hosts.toml` and `~/.ssh/config`, show or hide the sidebar
+    /// as configured, and check the hosts again.
+    fn refresh_sidebar(&mut self) {
+        let file = match self.hosts_path().map(|p| sidebar::HostsFile::load(&p)) {
+            Some(Ok(f)) => Some(f),
+            None => Some(sidebar::HostsFile::default()),
+            Some(Err(e)) => {
+                log::warn!("hosts: {e}");
+                self.show_notice(notice::Notice::new(format!("服务器列表有误：{e}"), true));
+                None
+            }
+        };
+        let ssh_hosts = SshConfig::load_user().hosts();
         let Some(ui) = &mut self.ui else { return };
-        if let Some(id) = ui.spawn_with(Some(dest.to_owned())) {
-            ui.workspace.add_tab(id);
+        let file = file.unwrap_or_else(|| ui.sidebar.file.clone());
+        ui.sidebar.set_sources(file, ssh_hosts);
+        let cells = self.config.sidebar.width.clamp(12, 60);
+        let shown = self.config.sidebar.show.resolve(|| !ui.sidebar.is_empty());
+        if shown != ui.sidebar_shown || cells != ui.sidebar_cells {
+            ui.sidebar_shown = shown;
+            ui.sidebar_cells = cells;
             ui.relayout();
         }
+        ui.window.request_redraw();
+        if let Some(p) = &self.prober {
+            p.set(if shown {
+                ui.sidebar.probe_targets()
+            } else {
+                Vec::new()
+            });
+        }
+    }
+
+    /// Show or hide the sidebar, and remember it in the config.
+    fn toggle_sidebar(&mut self) {
+        let Some(ui) = &self.ui else { return };
+        let show = !ui.sidebar_shown;
+        use shellscape_config::Follow;
+        self.config.sidebar.show = if show { Follow::On } else { Follow::Off };
+        if let Some(path) = &self.config_path {
+            let v = shellscape_config::edit::Value::Str(if show { "on" } else { "off" }.into());
+            if let Err(e) = shellscape_config::edit::set(path, "sidebar.show", &v) {
+                log::warn!("sidebar: {e}");
+            }
+        }
+        log::info!("sidebar: {}", if show { "shown" } else { "hidden" });
+        self.refresh_sidebar();
+    }
+
+    /// Change `hosts.toml` and show the result.
+    fn edit_hosts(&mut self, change: impl FnOnce(&mut sidebar::HostsFile)) -> bool {
+        let Some(path) = self.hosts_path() else {
+            self.show_notice(notice::Notice::new("找不到配置目录", true));
+            return false;
+        };
+        let Some(ui) = &self.ui else { return false };
+        let mut file = ui.sidebar.file.clone();
+        change(&mut file);
+        if let Err(e) = file.save(&path) {
+            self.show_notice(notice::Notice::new(format!("没有保存：{e}"), true));
+            return false;
+        }
+        self.refresh_sidebar();
+        true
+    }
+
+    fn sidebar_click(&mut self, line: Option<usize>, plus: bool) {
+        let Some(ui) = &mut self.ui else { return };
+        let click = ui.sidebar.click(line, plus, std::time::Instant::now());
+        log::info!("sidebar click {line:?} plus={plus}: {click:?}");
+        match click {
+            sidebar::Click::Nothing => {}
+            sidebar::Click::Changed => ui.window.request_redraw(),
+            sidebar::Click::Connect(dest) => {
+                let tools = self.config.sidebar.open_tools;
+                self.connect_from_sidebar(&dest, tools);
+            }
+            sidebar::Click::Add => self.sidebar_command(sidebar::ADD),
+        }
+    }
+
+    /// Right click on the sidebar: a host's menu, or the sidebar's.
+    fn sidebar_context(&mut self, line: Option<usize>) {
+        let Some(ui) = &mut self.ui else { return };
+        let entries = match line.and_then(|l| ui.sidebar.row_at(l)) {
+            Some(sidebar::Row::Host(i)) => {
+                let dest = ui.sidebar.hosts()[i].dest.clone();
+                ui.sidebar.selected = Some(dest.clone());
+                ui.window.request_redraw();
+                sidebar::host_menu(&dest, self.config.sidebar.open_tools)
+            }
+            _ => sidebar::sidebar_menu(),
+        };
+        let pos = PhysicalPosition::new(self.mouse_pos.0, self.mouse_pos.1);
+        if !ui.menus.popup(&ui.window, &entries, pos) {
+            // No native menus here: the same choices in the palette.
+            let items = entries
+                .into_iter()
+                .filter_map(|e| match e {
+                    menu_model::Entry::Item { id, label, .. } => Some(palette::Item {
+                        id,
+                        keywords: label.clone(),
+                        label,
+                        hint: None,
+                    }),
+                    menu_model::Entry::Separator => None,
+                })
+                .collect();
+            let mut p = palette::Palette::new(items);
+            p.placeholder = "服务器操作：选一项后回车".into();
+            ui.palette = Some(p);
+            ui.window.request_redraw();
+        }
+    }
+
+    /// Menu, palette and script ids starting with `sidebar-`.
+    fn sidebar_command(&mut self, id: &str) {
+        use sidebar::*;
+        log::info!("sidebar: {id:?}");
+        if let Some(dest) = id.strip_prefix(CONNECT) {
+            self.connect_from_sidebar(dest, true);
+        } else if let Some(dest) = id.strip_prefix(SHELL_ONLY) {
+            self.connect_from_sidebar(dest, false);
+        } else if let Some(dest) = id.strip_prefix(PICK_GROUP) {
+            let Some(ui) = &mut self.ui else { return };
+            let mut p = palette::Palette::new(group_items(&ui.sidebar, dest));
+            p.placeholder = "移到哪个分组？输入新名字就新建一个".into();
+            p.free_input = Some(format!("{MOVE}{dest}\t"));
+            ui.palette = Some(p);
+            ui.window.request_redraw();
+        } else if let Some((dest, group)) = parse_move(id) {
+            let group = group.map(str::to_owned);
+            self.edit_hosts(|f| f.set_group(dest, group));
+        } else if let Some(dest) = id.strip_prefix(REMOVE) {
+            let in_config = self
+                .ui
+                .as_ref()
+                .is_some_and(|ui| ui.sidebar.in_ssh_config(dest));
+            self.edit_hosts(|f| f.remove(dest, in_config));
+        } else if id == ADD {
+            let Some(ui) = &mut self.ui else { return };
+            let mut p = palette::Palette::new(Vec::new());
+            p.placeholder =
+                "输入服务器地址后回车，例如 me@example.com:22 或 ~/.ssh/config 里的别名".into();
+            p.free_input = Some(ADD_HOST.into());
+            ui.palette = Some(p);
+            ui.window.request_redraw();
+        } else if let Some(typed) = id.strip_prefix(ADD_HOST) {
+            match clean_dest(typed) {
+                Some(dest) => {
+                    if self.edit_hosts(|f| {
+                        f.add(&dest, None);
+                    }) && let Some(ui) = &mut self.ui
+                    {
+                        ui.sidebar.selected = Some(dest.clone());
+                        if !ui.sidebar_shown {
+                            self.toggle_sidebar();
+                        }
+                    }
+                }
+                None => self.show_notice(notice::Notice::new(
+                    "地址里不能有空格，例如 me@example.com:22",
+                    true,
+                )),
+            }
+        } else if id == EDIT_FILE {
+            let Some(path) = self.hosts_path() else {
+                return;
+            };
+            if !path.exists()
+                && let Some(ui) = &self.ui
+                && let Err(e) = ui.sidebar.file.save(&path)
+            {
+                log::warn!("{e}");
+            }
+            links::open(&links::Openable::File(path));
+        } else if id == REFRESH {
+            self.refresh_sidebar();
+        } else if id == TOGGLE {
+            self.toggle_sidebar();
+        }
+    }
+
+    /// Open `dest` in a new tab; with `tools`, its files and monitor
+    /// follow once it is logged in.
+    fn connect_from_sidebar(&mut self, dest: &str, tools: bool) {
+        let Some(id) = self.open_ssh_tab(dest) else {
+            return;
+        };
+        if !tools {
+            return;
+        }
+        if let Some(ui) = &mut self.ui {
+            ui.pending_tools.push(PendingTools {
+                pane: id,
+                dest: dest.to_owned(),
+                until: std::time::Instant::now() + std::time::Duration::from_secs(180),
+            });
+        }
+        // A live connection is reused: no need to wait.
+        self.check_pending_tools(id);
+    }
+
+    /// Open the waiting tools for `pane` if its server is connected now.
+    fn check_pending_tools(&mut self, pane: SessionId) {
+        let Some(ui) = &mut self.ui else { return };
+        let Some(i) = ui.pending_tools.iter().position(|p| p.pane == pane) else {
+            return;
+        };
+        if !ui.panes.contains_key(&pane) || std::time::Instant::now() > ui.pending_tools[i].until {
+            ui.pending_tools.remove(i);
+            return;
+        }
+        let opts =
+            ConnectOptions::for_destination(&SshConfig::load_user(), &ui.pending_tools[i].dest);
+        if shellscape_ssh::shared_client(&opts).is_none() {
+            return;
+        }
+        let p = ui.pending_tools.remove(i);
+        log::info!("sidebar: {} connected, opening files and monitor", p.dest);
+        if let Err(msg) = ui.open_tools(p.pane) {
+            self.show_notice(notice::Notice::new(msg, true));
+        }
+    }
+
+    /// New tab connected to `dest` (an alias from ~/.ssh/config, or
+    /// `user@host:port`).
+    fn open_ssh_tab(&mut self, dest: &str) -> Option<SessionId> {
+        let ui = self.ui.as_mut()?;
+        let id = ui.spawn_with(Some(dest.to_owned()))?;
+        ui.workspace.add_tab(id);
+        ui.relayout();
+        Some(id)
     }
 
     /// Clicks that the table view (or a block's table badge) takes.
@@ -2101,7 +2518,34 @@ impl App {
                 }
             }
             script::Step::PaletteRun => self.palette_run(el),
-            script::Step::Ssh(dest) => self.open_ssh_tab(&dest),
+            script::Step::Ssh(dest) => {
+                self.open_ssh_tab(&dest);
+            }
+            script::Step::SidebarClick { line, times } => {
+                let (line, plus) = match line {
+                    script::SidebarLine::Title => (None, false),
+                    script::SidebarLine::Plus => (None, true),
+                    script::SidebarLine::Row(n) => (Some(n), false),
+                };
+                for _ in 0..times {
+                    self.sidebar_click(line, plus);
+                }
+            }
+            script::Step::SidebarMenu(dest) => {
+                let entries = if dest.is_empty() {
+                    sidebar::sidebar_menu()
+                } else {
+                    sidebar::host_menu(&dest, self.config.sidebar.open_tools)
+                };
+                let ids: Vec<&str> = entries
+                    .iter()
+                    .filter_map(|e| match e {
+                        menu_model::Entry::Item { id, .. } => Some(id.as_str()),
+                        menu_model::Entry::Separator => None,
+                    })
+                    .collect();
+                log::info!("sidebar menu {dest:?}: {ids:?}");
+            }
             script::Step::Wait(_) => {}
             script::Step::Find(text) => {
                 let regex = ui.search_regex;
@@ -2202,6 +2646,7 @@ impl App {
         }
         log::info!("config reloaded");
         self.config = config;
+        self.refresh_sidebar();
         if let Some(msg) = self.apply_hotkey() {
             problems.insert(0, msg);
         }
@@ -2382,7 +2827,23 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Menu(id) => return self.menu_item(el, &id),
             UserEvent::AccessKit(e) => return self.accesskit_event(el, e.window_event),
+            UserEvent::HostStatus(results) => {
+                log::info!("host status: {results:?}");
+                if let Some(ui) = &mut self.ui {
+                    ui.sidebar.set_status(results);
+                    ui.window.request_redraw();
+                }
+                return;
+            }
         };
+        if let CoreEvent::Wakeup(id) = &event
+            && self
+                .ui
+                .as_ref()
+                .is_some_and(|ui| ui.pending_tools.iter().any(|p| p.pane == *id))
+        {
+            self.check_pending_tools(*id);
+        }
         let Some(ui) = &mut self.ui else { return };
         match event {
             CoreEvent::Wakeup(id) => {
@@ -2511,6 +2972,17 @@ impl ApplicationHandler<UserEvent> for App {
                     ui.window.request_redraw();
                     return;
                 }
+                if !self.selecting
+                    && let Some((line, plus)) = ui.sidebar_hit(self.mouse_pos)
+                {
+                    self.held = None;
+                    match (button, pressed) {
+                        (mouse::Button::Left, true) => self.sidebar_click(line, plus),
+                        (mouse::Button::Right, true) => self.sidebar_context(line),
+                        _ => {}
+                    }
+                    return;
+                }
                 if pressed {
                     if let Some(tab) = ui.tab_at(self.mouse_pos) {
                         ui.workspace.select_tab(tab);
@@ -2628,6 +3100,9 @@ impl ApplicationHandler<UserEvent> for App {
                     self.update_hover();
                 }
                 let Some(ui) = &mut self.ui else { return };
+                if !self.selecting && ui.sidebar_hit(self.mouse_pos).is_some() {
+                    return;
+                }
                 // Drags stay in the focused pane, even past its edge.
                 let pane = ui.focused();
                 let (at, side) = ui.pointer_cell(pane, self.mouse_pos);
@@ -2794,6 +3269,12 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 self.scroll_accum -= whole;
+                if ui.sidebar_hit(self.mouse_pos).is_some() {
+                    let fit = ui.sidebar_fit();
+                    ui.sidebar.scroll_by(whole as i32, fit);
+                    ui.window.request_redraw();
+                    return;
+                }
                 // The wheel scrolls the pane under the pointer.
                 let id = ui
                     .pane_at(self.mouse_pos)
@@ -3001,6 +3482,7 @@ fn main() -> Result<()> {
         last_motion: None,
         clicks: mouse::ClickCounter::default(),
         selecting: false,
+        prober: None,
     };
     event_loop.run_app(&mut app)?;
     Ok(())
