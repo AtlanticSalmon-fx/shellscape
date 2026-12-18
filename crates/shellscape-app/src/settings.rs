@@ -32,6 +32,12 @@ enum Kind {
 
 const FOLLOW: &[(&str, &str)] = &[("auto", "跟随系统"), ("on", "开"), ("off", "关")];
 
+const SIDEBAR_SHOW: &[(&str, &str)] = &[
+    ("auto", "有主机时显示"),
+    ("on", "总是显示"),
+    ("off", "隐藏"),
+];
+
 /// Global shortcuts offered for showing the window.
 const HOTKEYS: &[&str] = &["ctrl+`", "alt+space", "ctrl+alt+t", "f12"];
 
@@ -108,6 +114,18 @@ const SETTINGS: &[Setting] = &[
         label: "高对比度配色",
         kind: Kind::Choice(FOLLOW),
         keywords: "accessibility high contrast a11y 无障碍 对比度 视力",
+    },
+    Setting {
+        key: "sidebar.show",
+        label: "服务器侧边栏",
+        kind: Kind::Choice(SIDEBAR_SHOW),
+        keywords: "sidebar servers hosts ssh 侧边栏 服务器 主机",
+    },
+    Setting {
+        key: "sidebar.open_tools",
+        label: "双击服务器时同时打开文件和资源监控",
+        kind: Kind::Toggle,
+        keywords: "sidebar ssh files monitor 侧边栏 文件 监控",
     },
     Setting {
         key: "scrollback",

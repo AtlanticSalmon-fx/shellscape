@@ -89,12 +89,13 @@ impl Menus {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             let proxy = std::sync::Mutex::new(proxy);
-            muda::MenuEvent::set_event_handler(Some(move |e: muda::MenuEvent| {
+            let handler: muda::MenuEventHandler = std::sync::Arc::new(move |e: muda::MenuEvent| {
                 let _ = proxy
                     .lock()
                     .unwrap()
                     .send_event(UserEvent::Menu(e.id().0.clone()));
-            }));
+            });
+            muda::MenuEvent::set_event_handler(Some(handler));
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let _ = proxy;

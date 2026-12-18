@@ -57,6 +57,31 @@ pub struct PaneView<'a> {
 pub struct TabBar<'a> {
     pub titles: &'a [String],
     pub active: usize,
+    /// Where it starts (physical pixels): right of the sidebar.
+    pub left: f32,
+}
+
+/// The server list down the left edge of the window.
+pub struct SidebarView<'a> {
+    /// Physical pixels.
+    pub width: f32,
+    pub title: &'a str,
+    pub rows: &'a [SidebarRow],
+}
+
+/// One line of the sidebar below its title.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SidebarRow {
+    pub label: String,
+    /// Dimmed text at the right edge.
+    pub hint: Option<String>,
+    /// Status dot before the label (hosts only).
+    pub dot: Option<Rgb>,
+    /// A group header (dimmed, not indented).
+    pub header: bool,
+    /// Indented under a group header.
+    pub indent: bool,
+    pub selected: bool,
 }
 
 /// A floating list with a search field (the command palette), drawn above
@@ -387,14 +412,27 @@ impl Renderer {
         self.scale.round().max(1.0)
     }
 
-    /// Rectangles of `n` tabs across the top of the window.
-    pub fn tab_rects(&self, n: usize) -> Vec<Area> {
+    /// Rectangles of `n` tabs across the top of the window, starting at
+    /// `left`.
+    pub fn tab_rects(&self, n: usize, left: f32) -> Vec<Area> {
         let (w, _) = self.surface_size();
         let h = self.tab_bar_height();
-        let tab_w = (w / n.max(1) as f32).min(self.cell_w * 28.0).floor();
+        let tab_w = ((w - left).max(1.0) / n.max(1) as f32)
+            .min(self.cell_w * 28.0)
+            .floor();
         (0..n)
-            .map(|i| Area::new(i as f32 * tab_w, 0.0, tab_w, h))
+            .map(|i| Area::new(left + i as f32 * tab_w, 0.0, tab_w, h))
             .collect()
+    }
+
+    /// Height of a sidebar line (its title too), physical pixels.
+    pub fn sidebar_row_height(&self) -> f32 {
+        (self.cell_h * 1.5).round()
+    }
+
+    /// Width of the sidebar for `cells` columns of text, physical pixels.
+    pub fn sidebar_width(&self, cells: u16) -> f32 {
+        (self.cell_w * cells as f32 + 2.0 * self.pad()).round()
     }
 
     /// Top-left pixel (physical) of a cell in a pane; used e.g. to place
@@ -569,9 +607,9 @@ impl Renderer {
         let h = self.tab_bar_height();
         let thickness = self.scale.round().max(1.0);
         rects.push(Rect {
-            x: 0.0,
+            x: bar.left,
             y: 0.0,
-            w,
+            w: w - bar.left,
             h,
             color: mix(fg, bg, 0.08),
             alpha: 1.0,
@@ -581,8 +619,7 @@ impl Renderer {
             Some(f) => Family::Name(f),
             None => Family::Monospace,
         };
-        let tabs = self.tab_rects(bar.titles.len());
-        self.tab_text.clear();
+        let tabs = self.tab_rects(bar.titles.len(), bar.left);
         for (i, (title, r)) in bar.titles.iter().zip(tabs).enumerate() {
             let active = i == bar.active;
             if active {
@@ -650,6 +687,76 @@ impl Renderer {
         buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
         buffer
+    }
+
+    /// Lay out the sidebar: rects into `rects`, text into `tab_text`.
+    fn sidebar(&mut self, side: &SidebarView, fg: Rgb, bg: Rgb, rects: &mut Vec<Rect>) {
+        let (_, h) = self.surface_size();
+        let (cw, ch) = (self.cell_w, self.cell_h);
+        let row_h = self.sidebar_row_height();
+        let thickness = self.scale.round().max(1.0);
+        let w = side.width;
+        rects.push(Rect {
+            x: 0.0,
+            y: 0.0,
+            w,
+            h,
+            color: mix(fg, bg, 0.06),
+            alpha: 1.0,
+        });
+        // Edge between the sidebar and the panes.
+        rects.push(Rect {
+            x: w - thickness,
+            y: 0.0,
+            w: thickness,
+            h,
+            color: mix(fg, bg, 0.2),
+            alpha: 1.0,
+        });
+        let pad = self.pad().max(cw * 0.5);
+        let text_y = |line: f32| line * row_h + ((row_h - ch) / 2.0).round();
+        let dim = mix(fg, bg, 0.5);
+        let cells = ((w - 2.0 * pad) / cw).max(1.0) as usize;
+        // Title, with "+" (add a host) at the right.
+        let title = truncate(side.title, cells.saturating_sub(2));
+        let buf = self.shape_line(&title, dim, w);
+        self.tab_text.push((buf, pad, text_y(0.0)));
+        let buf = self.shape_line("+", fg, cw * 2.0);
+        self.tab_text.push((buf, w - pad - cw, text_y(0.0)));
+        for (i, row) in side.rows.iter().enumerate() {
+            let line = i as f32 + 1.0;
+            let top = line * row_h;
+            if top + row_h > h {
+                break;
+            }
+            if row.selected {
+                rects.push(Rect {
+                    x: thickness * 2.0,
+                    y: top,
+                    w: w - thickness * 5.0,
+                    h: row_h,
+                    color: ACCENT,
+                    alpha: 0.3,
+                });
+            }
+            let mut x = pad + if row.indent { cw } else { 0.0 };
+            if let Some(dot) = row.dot {
+                let buf = self.shape_line("●", dot, cw * 2.0);
+                self.tab_text.push((buf, x, text_y(line)));
+                x += cw * 2.0;
+            }
+            let hint_cells = row.hint.as_deref().map_or(0, |t| t.width() + 1);
+            let room = ((w - x - pad) / cw).max(0.0) as usize;
+            let label = truncate(&row.label, room.saturating_sub(hint_cells));
+            let color = if row.header { dim } else { fg };
+            let buf = self.shape_line(&label, color, w - x);
+            self.tab_text.push((buf, x, text_y(line)));
+            if let Some(hint) = &row.hint {
+                let hw = hint.width() as f32 * cw;
+                let buf = self.shape_line(hint, mix(fg, bg, 0.6), hw + cw);
+                self.tab_text.push((buf, w - pad - hw, text_y(line)));
+            }
+        }
     }
 
     /// Lay out the palette: rects into `rects`, text into `palette_text`.
@@ -737,12 +844,13 @@ impl Renderer {
         }
     }
 
-    /// Draw a frame: optional tab bar, then each pane in its rectangle,
-    /// then the palette on top.
+    /// Draw a frame: optional sidebar and tab bar, then each pane in its
+    /// rectangle, then the palette on top.
     pub fn render(
         &mut self,
         panes: &[PaneView],
         tab_bar: Option<&TabBar>,
+        sidebar: Option<&SidebarView>,
         palette: Option<&PaletteView>,
     ) -> Result<Frame> {
         let Some(first) = panes.first() else {
@@ -765,9 +873,12 @@ impl Renderer {
         for pane in panes {
             self.pane_rects(pane, &mut rects);
         }
-        match tab_bar {
-            Some(bar) => self.tab_bar(bar, fg, bg, &mut rects),
-            None => self.tab_text.clear(),
+        self.tab_text.clear();
+        if let Some(side) = sidebar {
+            self.sidebar(side, fg, bg, &mut rects);
+        }
+        if let Some(bar) = tab_bar {
+            self.tab_bar(bar, fg, bg, &mut rects);
         }
         let mut overlay = Vec::new();
         match palette {

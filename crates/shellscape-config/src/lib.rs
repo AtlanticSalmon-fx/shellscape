@@ -34,6 +34,30 @@ pub struct Config {
     /// `"cmd+k" = "none"` to free a default shortcut.
     pub keybindings: BTreeMap<String, Binding>,
     pub accessibility: AccessibilityConfig,
+    pub sidebar: SidebarConfig,
+}
+
+/// The server sidebar on the left of the window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidebarConfig {
+    /// `"auto"` shows it when there are saved or `~/.ssh/config` hosts.
+    pub show: Follow,
+    /// Double-clicking a host also opens its file browser and monitor
+    /// once connected.
+    pub open_tools: bool,
+    /// Width in cells.
+    pub width: u16,
+}
+
+impl Default for SidebarConfig {
+    fn default() -> Self {
+        Self {
+            show: Follow::Auto,
+            open_tools: true,
+            width: 24,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -217,6 +241,7 @@ impl Default for Config {
             colors: ColorsConfig::default(),
             keybindings: BTreeMap::new(),
             accessibility: AccessibilityConfig::default(),
+            sidebar: SidebarConfig::default(),
         }
     }
 }
@@ -389,6 +414,18 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sidebar_defaults_and_overrides() {
+        let c = Config::default();
+        assert_eq!(c.sidebar.show, Follow::Auto);
+        assert!(c.sidebar.open_tools);
+        let c: Config =
+            toml::from_str("[sidebar]\nshow = false\nopen_tools = false\nwidth = 30").unwrap();
+        assert_eq!(c.sidebar.show, Follow::Off);
+        assert!(!c.sidebar.open_tools);
+        assert_eq!(c.sidebar.width, 30);
+    }
+
     #[test]
     fn high_contrast_follows_the_system_unless_forced() {
         let c: Config = toml::from_str("[accessibility]\nhigh_contrast = \"on\"").unwrap();
