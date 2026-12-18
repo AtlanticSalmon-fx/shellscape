@@ -108,6 +108,9 @@ pub struct ShellConfig {
     /// Suggest the rest of the command from history as you type (gray
     /// text after the cursor; → accepts it).
     pub suggestions: bool,
+    /// When several files or directories could finish the path being
+    /// typed, list them under the cursor (click one, or ↓ then Enter).
+    pub completion_menu: bool,
 }
 
 impl Default for ShellConfig {
@@ -116,6 +119,7 @@ impl Default for ShellConfig {
             program: None,
             args: Vec::new(),
             suggestions: true,
+            completion_menu: true,
         }
     }
 }
