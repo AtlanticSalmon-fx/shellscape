@@ -452,10 +452,12 @@ fn pty_cat(_: usize) -> Option<Metric> {
     None
 }
 
+#[cfg(any(unix, test))]
 trait ReplaceCrlf {
     fn replace_crlf(self) -> Vec<u8>;
 }
 
+#[cfg(any(unix, test))]
 impl ReplaceCrlf for Vec<u8> {
     /// Files have `\n`; the PTY adds the `\r`.
     fn replace_crlf(self) -> Vec<u8> {
