@@ -1857,6 +1857,22 @@ impl App {
             return true;
         }
         let Some(ui) = &mut self.ui else { return true };
+        // Cmd+V (often delivered through the menu) belongs to whatever page
+        // is open on top, never to the shell hidden behind it.
+        if action == Action::Paste
+            && (ui.palette.is_some() || ui.market.is_some() || ui.settings.is_some())
+        {
+            if let Some(text) = self.clipboard.get_text() {
+                let line = text.lines().next().unwrap_or_default();
+                if let Some(p) = &mut ui.palette {
+                    p.push_str(line);
+                } else if let Some(page) = &mut ui.market {
+                    page.type_text(line);
+                }
+            }
+            ui.window.request_redraw();
+            return true;
+        }
         let pane = ui.focused();
         match action {
             Action::Paste => pane.paste(&mut self.clipboard),
