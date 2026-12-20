@@ -51,6 +51,10 @@ pub struct PaneView<'a> {
     pub rect: Area,
     /// Has keyboard focus (solid cursor; others get an outline).
     pub focused: bool,
+    /// The snapshot is one of the app's own pages (settings, market), not
+    /// terminal output: set its text naturally instead of one character per
+    /// cell, which leaves gaps between Chinese characters.
+    pub ui_text: bool,
 }
 
 /// The strip of tabs along the top of the window.
@@ -88,6 +92,9 @@ pub struct SidebarRow {
 /// everything else.
 pub struct PaletteView<'a> {
     pub query: &'a str,
+    /// Byte offset of the text caret in `query`; the IME candidate window
+    /// goes there (see [`Renderer::palette_caret`]).
+    pub caret: usize,
     /// Shown while the query is empty.
     pub placeholder: &'a str,
     /// Label and right-aligned hint (shortcut) of each visible row.
@@ -163,6 +170,8 @@ pub struct Renderer {
     overlay_text: TextRenderer,
     /// Shaped palette text for the current frame.
     palette_text: Vec<(Buffer, f32, f32)>,
+    /// Top-left pixel of the caret in the palette's search field.
+    palette_caret: Option<(f32, f32)>,
     /// Shaped rows per pane id.
     rows: HashMap<u64, Vec<RowCache>>,
     /// Shaped tab titles for the current frame: (buffer, left, top).
@@ -278,6 +287,7 @@ impl Renderer {
             overlay_rects,
             overlay_text,
             palette_text: Vec::new(),
+            palette_caret: None,
             rows: HashMap::new(),
             tab_text: Vec::new(),
             rects,
@@ -443,6 +453,12 @@ impl Renderer {
             rect.x + pad + col as f32 * self.cell_w,
             rect.y + pad + row as f32 * self.cell_h,
         )
+    }
+
+    /// Top-left pixel (physical) of the caret in the open palette's search
+    /// field, as last drawn. `None` while no palette is open.
+    pub fn palette_caret(&self) -> Option<(f32, f32)> {
+        self.palette_caret
     }
 
     /// Whether a pixel (physical) is in a pane's left padding, where block
@@ -816,6 +832,9 @@ impl Renderer {
             (format!("{}▏", p.query), fg)
         };
         let buf = self.shape_line(&query, qcolor, pw - 2.0 * pad_x);
+        let caret = if p.query.is_empty() { 0 } else { p.caret };
+        let caret_x = width_before(&buf, caret).min(pw - 2.0 * pad_x);
+        self.palette_caret = Some((x + pad_x + caret_x, text_y(0.0)));
         self.palette_text.push((buf, x + pad_x, text_y(0.0)));
         for (i, (label, hint)) in rows.iter().enumerate() {
             let row = i as f32 + 1.0;
@@ -887,13 +906,16 @@ impl Renderer {
         let mut overlay = Vec::new();
         match palette {
             Some(p) => self.palette(p, fg, bg, &mut overlay),
-            None => self.palette_text.clear(),
+            None => {
+                self.palette_text.clear();
+                self.palette_caret = None;
+            }
         }
 
         // --- text: per-row segments, re-shaped only when the row changes
         self.rows.retain(|id, _| panes.iter().any(|p| p.id == *id));
         for pane in panes {
-            self.update_rows(pane.id, pane.snap);
+            self.update_rows(pane.id, pane.snap, pane.ui_text);
         }
         let width = self.config.width;
         let height = self.config.height;
@@ -1048,7 +1070,7 @@ impl Renderer {
         Ok(Frame::Drawn)
     }
 
-    fn update_rows(&mut self, id: u64, snap: &ScreenSnapshot) {
+    fn update_rows(&mut self, id: u64, snap: &ScreenSnapshot, ui_text: bool) {
         let metrics = self.metrics();
         let cell_w = self.cell_w;
         let mut cache = self.rows.remove(&id).unwrap_or_default();
@@ -1060,14 +1082,19 @@ impl Renderer {
         }
         for row in 0..snap.rows {
             let cells = snap.row(row);
-            let key = hash_row(cells);
+            let key = hash_row(cells, ui_text);
             if cache[row as usize].key == key {
                 continue;
             }
             let mut segments = Vec::new();
-            for plan in plan_row(cells) {
+            let plans = if ui_text {
+                plan_ui_row(cells)
+            } else {
+                plan_row(cells)
+            };
+            for plan in plans {
                 let family = match (&self.font.family, &self.cjk_family) {
-                    (_, Some(cjk)) if plan.single && plan.spans[0].text.chars().all(is_cjk) => {
+                    (_, Some(cjk)) if plan.centered && plan.spans[0].text.chars().all(is_cjk) => {
                         Family::Name(cjk)
                     }
                     (Some(f), _) => Family::Name(f),
@@ -1076,13 +1103,21 @@ impl Renderer {
                 let base = Attrs::new().family(family);
                 let mut buffer = Buffer::new(&mut self.font_system, metrics);
                 buffer.set_wrap(Wrap::None);
-                buffer.set_monospace_width(Some(cell_w));
+                if !ui_text {
+                    buffer.set_monospace_width(Some(cell_w));
+                }
                 buffer.set_size(
                     Some(cell_w * (plan.cells as f32 + 2.0)),
                     Some(metrics.line_height),
                 );
                 let rich = plan.spans.iter().map(|sp| {
                     let mut a = base.clone().color(to_gcolor(sp.fg));
+                    if let Some(cjk) = &self.cjk_family
+                        && ui_text
+                        && sp.text.chars().all(is_cjk)
+                    {
+                        a = a.family(Family::Name(cjk));
+                    }
                     if sp.bold {
                         a = a.weight(Weight::BOLD);
                     }
@@ -1094,7 +1129,7 @@ impl Renderer {
                 buffer.set_rich_text(rich, &base, Shaping::Advanced, None);
                 buffer.shape_until_scroll(&mut self.font_system, false);
 
-                let offset_x = if plan.single {
+                let offset_x = if plan.centered {
                     let advance = buffer
                         .layout_runs()
                         .next()
@@ -1271,8 +1306,9 @@ struct SegmentPlan {
     col: u16,
     /// Grid cells this segment covers.
     cells: u16,
-    /// One non-ASCII character, to be centered in its cells.
-    single: bool,
+    /// Center the text in its cells (one non-ASCII character, or a button
+    /// on one of the app's pages).
+    centered: bool,
     spans: Vec<SpanPlan>,
 }
 
@@ -1296,7 +1332,7 @@ fn plan_row(cells: &[shellscape_core::ScreenCell]) -> Vec<SegmentPlan> {
             let r = run.get_or_insert_with(|| SegmentPlan {
                 col,
                 cells: 0,
-                single: false,
+                centered: false,
                 spans: Vec::new(),
             });
             r.cells += 1;
@@ -1319,7 +1355,7 @@ fn plan_row(cells: &[shellscape_core::ScreenCell]) -> Vec<SegmentPlan> {
             out.push(SegmentPlan {
                 col,
                 cells: if wide { 2 } else { 1 },
-                single: true,
+                centered: true,
                 spans: vec![SpanPlan {
                     text: c.ch.to_string(),
                     fg: c.fg,
@@ -1333,9 +1369,87 @@ fn plan_row(cells: &[shellscape_core::ScreenCell]) -> Vec<SegmentPlan> {
     out
 }
 
-fn hash_row(cells: &[shellscape_core::ScreenCell]) -> u64 {
+/// Split a row of one of the app's own pages into runs of naturally spaced
+/// text. A run ends where the background changes or at two or more blanks,
+/// so columns and buttons stay on the grid that mouse hits are tested
+/// against. Text with one blank on either side is a button label: centered.
+fn plan_ui_row(cells: &[shellscape_core::ScreenCell]) -> Vec<SegmentPlan> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < cells.len() {
+        let bg = cells[start].bg;
+        let len = cells[start..].iter().take_while(|c| c.bg == bg).count();
+        let area = &cells[start..start + len];
+        let blank = |i: usize| {
+            area.get(i)
+                .is_none_or(|c| c.ch == ' ' && !c.flags.wide_spacer)
+        };
+        let mut i = 0;
+        while i < len {
+            if blank(i) {
+                i += 1;
+                continue;
+            }
+            let mut end = i;
+            while end < len && !(blank(end) && blank(end + 1)) {
+                end += 1;
+            }
+            // Only the area's last cell can be a lone trailing blank.
+            let text_end = if blank(end - 1) { end - 1 } else { end };
+            let centered = i == 1 && text_end + 1 == len;
+            out.push(SegmentPlan {
+                col: (start + i) as u16,
+                cells: (text_end - i) as u16,
+                centered,
+                spans: ui_spans(&area[i..text_end]),
+            });
+            i = end;
+        }
+        start += len;
+    }
+    out
+}
+
+/// Spans of equal style, with Chinese and other text apart (they use
+/// different fonts).
+fn ui_spans(cells: &[shellscape_core::ScreenCell]) -> Vec<SpanPlan> {
+    let mut spans: Vec<SpanPlan> = Vec::new();
+    let mut last_cjk = false;
+    for c in cells.iter().filter(|c| !c.flags.wide_spacer) {
+        let cjk = is_cjk(c.ch);
+        match spans.last_mut() {
+            Some(sp)
+                if cjk == last_cjk
+                    && (sp.fg, sp.bold, sp.italic) == (c.fg, c.flags.bold, c.flags.italic) =>
+            {
+                sp.text.push(c.ch)
+            }
+            _ => spans.push(SpanPlan {
+                text: c.ch.to_string(),
+                fg: c.fg,
+                bold: c.flags.bold,
+                italic: c.flags.italic,
+            }),
+        }
+        last_cjk = cjk;
+    }
+    spans
+}
+
+/// Width of the shaped text before byte `at` of a one-line buffer.
+fn width_before(buffer: &Buffer, at: usize) -> f32 {
+    buffer.layout_runs().next().map_or(0.0, |run| {
+        run.glyphs
+            .iter()
+            .filter(|g| g.start < at)
+            .fold(0.0, |w: f32, g| w.max(g.x + g.w))
+    })
+}
+
+fn hash_row(cells: &[shellscape_core::ScreenCell], ui_text: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    ui_text.hash(&mut h);
     for c in cells {
         c.ch.hash(&mut h);
         (
@@ -1463,7 +1577,7 @@ mod tests {
                 (
                     p.col,
                     p.cells,
-                    p.single,
+                    p.centered,
                     p.spans[0].text.trim_end().to_string(),
                 )
             })
@@ -1474,6 +1588,39 @@ mod tests {
                 (0, 2, false, "ab".into()),
                 (2, 2, true, "中".into()),
                 (4, 3, false, "c".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn page_text_runs_keep_columns_and_center_buttons() {
+        let mut row = Vec::new();
+        let mut put = |text: &str, bg: u8| {
+            for ch in text.chars() {
+                let wide = is_cjk(ch);
+                for spacer in [false, true].into_iter().take(1 + wide as usize) {
+                    let mut c = cell(if spacer { ' ' } else { ch }, spacer);
+                    c.bg = Rgb::new(bg, 0, 0);
+                    row.push(c);
+                }
+            }
+        };
+        put("  设置 Esc  说明", 0);
+        put(" 安装 ", 1);
+        put("   ", 0);
+        let got: Vec<_> = plan_ui_row(&row)
+            .iter()
+            .map(|p| {
+                let text: Vec<_> = p.spans.iter().map(|s| s.text.clone()).collect();
+                (p.col, p.cells, p.centered, text.join("|"))
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (2, 8, false, "设置| Esc".into()),
+                (12, 4, false, "说明".into()),
+                (17, 4, true, "安装".into()),
             ]
         );
     }

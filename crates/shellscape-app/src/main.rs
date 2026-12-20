@@ -1405,7 +1405,13 @@ impl Frontend {
                 Vec::new()
             } else if let Some(page) = self.market.as_mut().filter(|_| market_here) {
                 snap.images.clear();
-                page.draw(&mut snap);
+                // While the palette is open, the IME composes into that.
+                let preedit = if self.palette.is_none() {
+                    self.preedit.as_str()
+                } else {
+                    ""
+                };
+                page.draw(&mut snap, preedit);
                 Vec::new()
             } else if snap.alt_screen {
                 Vec::new()
@@ -1475,6 +1481,7 @@ impl Frontend {
                 && pane.table.is_none()
                 && self.palette.is_none()
                 && !settings_here
+                && !market_here
             {
                 ime::overlay(&mut snap, &self.preedit, self.preedit_caret);
             }
@@ -1498,6 +1505,7 @@ impl Frontend {
                 palette_query = format!("{}{}", p.query, self.preedit);
                 Some(PaletteView {
                     query: &palette_query,
+                    caret: p.query.len() + self.preedit_caret.unwrap_or(self.preedit.len()),
                     placeholder: &p.placeholder,
                     rows: &palette_rows,
                     selected,
@@ -1529,6 +1537,7 @@ impl Frontend {
                 decorations,
                 rect: *rect,
                 focused: *id == focus,
+                ui_text: *id == focus && (self.settings.is_some() || self.market.is_some()),
             })
             .collect();
         match self.renderer.render(
@@ -1545,11 +1554,13 @@ impl Frontend {
         }
         for (id, _, snap, _) in frames {
             if id == focus {
-                // Keep the IME candidate window next to the cursor.
+                // Keep the IME candidate window next to where the text goes:
+                // the palette's search field, or the cursor.
                 let rect = self.panes[&id].rect;
-                let (x, y) = self
-                    .renderer
-                    .cell_origin(rect, snap.cursor.col, snap.cursor.row);
+                let (x, y) = self.renderer.palette_caret().unwrap_or_else(|| {
+                    self.renderer
+                        .cell_origin(rect, snap.cursor.col, snap.cursor.row)
+                });
                 let (cw, ch) = self.renderer.cell_size();
                 self.window.set_ime_cursor_area(
                     PhysicalPosition::new(x as f64, y as f64),
