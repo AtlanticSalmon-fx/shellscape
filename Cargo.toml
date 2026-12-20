@@ -60,7 +60,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "fs", "sync", "ti
 # platform verifier: the system's trusted certificates, so proxies work)
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier", "gzip"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-sha2 = "0.10"
+sha2 = "0.11"
 
 # plugins: plain WASM modules, compiled with Cranelift on first use.
 # (47 is the newest release whose MSRV fits rust-version above.)
