@@ -101,6 +101,19 @@ jobs:
         shell: pwsh
         timeout-minutes: 10
         run: scripts/windows-smoke.ps1 -Dist dist -Out smoke
+      - name: TEMP show screenshots
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          foreach ($f in Get-ChildItem smoke -Recurse -Filter screen.png) {
+            $b = [System.Drawing.Bitmap]::new($f.FullName)
+            $m = [System.IO.MemoryStream]::new()
+            $b.Save($m, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+            $s = [Convert]::ToBase64String($m.ToArray())
+            Write-Host "IMG-BEGIN $($f.Directory.Name)"
+            for ($i = 0; $i -lt $s.Length; $i += 4000) { Write-Host "IMG $($s.Substring($i, [Math]::Min(4000, $s.Length - $i)))" }
+          }
       - uses: actions/upload-artifact@v7
         if: always() && runner.os == 'Windows'
         with:
