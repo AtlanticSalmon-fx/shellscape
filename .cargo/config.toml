@@ -1,0 +1,4 @@
+# Link the C runtime into the Windows program: a freshly installed Windows
+# has no vcruntime140.dll, and without it the program would not start.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -58,7 +58,13 @@ cargo build --release --locked -p shellscape-app --target <目标三元组>
 cd crates/shellscape-app && cargo packager --release --target <目标三元组> --formats dmg
 ```
 
-改了 `release.yml`、`packaging/` 或 `scripts/changelog-section.sh` 的 PR 会自动跑一遍打包（不发布）；也可以在 Actions 页面手动运行 Release workflow。安装包在该次运行的 artifacts 里，可下载试装。
+改了 `release.yml`、`packaging/`、`.cargo/config.toml` 或打包脚本的 PR 会自动跑一遍打包（不发布）；也可以在 Actions 页面手动运行 Release workflow。安装包在该次运行的 artifacts 里，保留 7 天，可下载试装。
+
+Windows 安装包打好后，`scripts/windows-smoke.ps1` 会在同一台 GitHub Windows 机器上依次用 setup.exe 和 .msi 安装，打开窗口，在 PowerShell 7 和 Windows PowerShell 里输入命令、分屏、开新标签，再卸载；任何一步不对就不会发布。日志和截图在 `windows-smoke` 这个 artifact 里。它代替不了真人试用：没有独立显卡、高分屏、中文输入法，也不会遇到 SmartScreen 提示。
+
+### 费用
+
+仓库公开时，标准 GitHub 托管机器免费。不要改用 larger runner（公开仓库也收费），也不要在仓库转为私有后继续跑这些 workflow（macOS 和 Windows 会很快用完免费分钟）。每个任务都设了超时，同一分支的新运行会取消旧的。
 
 ## 还没做
 
