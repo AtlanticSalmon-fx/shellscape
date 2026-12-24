@@ -9,6 +9,7 @@
 
 mod images;
 mod osc133;
+mod outbox;
 mod palette;
 mod search;
 mod session;
