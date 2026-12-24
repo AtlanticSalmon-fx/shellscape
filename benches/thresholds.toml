@@ -3,10 +3,12 @@
 # check against the base branch (see .github/workflows/bench.yml); these
 # limits only catch a disaster (e.g. a 10x slowdown) on every platform.
 # Typical values on a 2-core Linux VM (release build): engine 80 MB/s,
+# engine with one-character lines 70 MB/s,
 # pty yes/cat 70 MB/s, startup 2 ms, snapshot 0.1 ms, peak RSS 60-80 MB.
 
 [min]
 engine_mb_s = 15
+engine_short_mb_s = 10
 pty_yes_mb_s = 10
 pty_cat_mb_s = 10
 

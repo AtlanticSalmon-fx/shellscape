@@ -214,6 +214,9 @@ struct Pane {
     plugins: Plugins,
     /// Card buttons as last drawn (fold, copy, rerun).
     chips: Vec<blocks::Chip>,
+    /// Directory when output last arrived in a background tab: the tab bar
+    /// shows its name.
+    seen_cwd: Option<String>,
 }
 
 impl Pane {
@@ -276,7 +279,20 @@ impl Pane {
         if self.session.mouse_mode().alt_screen {
             return;
         }
-        for b in self.session.blocks() {
+        let blocks = self.session.blocks();
+        // Tables whose output has left the scrollback can't be opened any
+        // more; a large one takes megabytes.
+        let oldest = self.session.oldest_line();
+        self.tables.retain(|id, _| {
+            blocks
+                .binary_search_by_key(&id.0, |b| b.id.0)
+                .is_ok_and(|i| blocks[i].end_line.is_some_and(|end| end > oldest))
+        });
+        for b in blocks {
+            // Gone from the scrollback (or empty): nothing to read.
+            if b.end_line.is_none_or(|end| end <= oldest) {
+                continue;
+            }
             if !matches!(b.state, BlockState::Finished { .. }) || self.tables.contains_key(&b.id) {
                 continue;
             }
@@ -923,6 +939,7 @@ impl Frontend {
                         tables: HashMap::new(),
                         table: None,
                         chips: Vec::new(),
+                        seen_cwd: None,
                         plugins: self.spawner.plugins.clone(),
                     },
                 );
@@ -1121,6 +1138,21 @@ impl Frontend {
             KeyOutcome::Ignored => return,
         }
         self.window.request_redraw();
+    }
+
+    /// Whether output in pane `id` changes what the window shows. A flood in
+    /// a background tab must not redraw the one in front all the time.
+    fn output_shows(&mut self, id: SessionId) -> bool {
+        if self.layout().iter().any(|(p, _)| *p == id) {
+            return true;
+        }
+        let Some(pane) = self.panes.get_mut(&id) else {
+            return false;
+        };
+        let cwd = pane.session.cwd();
+        let moved = cwd != pane.seen_cwd;
+        pane.seen_cwd = cwd;
+        moved
     }
 
     fn tab_titles(&self) -> Vec<String> {
@@ -1798,6 +1830,7 @@ impl App {
             tables: HashMap::new(),
             table: None,
             chips: Vec::new(),
+            seen_cwd: None,
             plugins: plugins.clone(),
         };
         let restored = saved.and_then(|saved| {
@@ -3565,13 +3598,20 @@ impl ApplicationHandler<UserEvent> for App {
                 {
                     pane.refresh_search();
                 }
-                ui.window.request_redraw()
+                if ui.output_shows(id) {
+                    ui.window.request_redraw();
+                }
+            }
+            // The tab bar names the running command.
+            CoreEvent::BlockStarted(..) | CoreEvent::BlockUpdated(..) => {
+                ui.window.request_redraw();
             }
             CoreEvent::TitleChanged(..) => {
                 ui.update_title();
                 ui.window.request_redraw();
             }
             CoreEvent::BlockFinished(sid, id, code) => {
+                ui.window.request_redraw();
                 log::info!("command block {id:?} finished with {code:?}");
                 // A command may have created or removed files.
                 self.paths.clear();

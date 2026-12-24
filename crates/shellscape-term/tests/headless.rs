@@ -152,6 +152,24 @@ fn unterminated_sync_update_is_flushed() {
 }
 
 #[test]
+fn every_unterminated_sync_update_is_flushed() {
+    // One left open, then a finished one and another left open.
+    let (s, rx) = spawn_sh(
+        "printf '\\033[?2026hfirst'; sleep 0.6; \
+         printf '\\033[?2026h\\033[?2026l\\033[?2026hsecond'; sleep 3",
+        100,
+    );
+    for text in ["first", "second"] {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !s.snapshot().text().contains(text) {
+            assert!(Instant::now() < deadline, "{text} is stuck");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    drop((s, rx));
+}
+
+#[test]
 fn block_output_and_command_text() {
     use shellscape_core::Session;
     let script = r#"printf '\033]133;A\007$ echo\r\n\033]133;C;cmdline_url=echo%%20hi\007hi\r\nthere\r\n\033]133;D;0\007\033]133;A\007$ \r\n\033]133;D;0\007\033]133;A\007$ '"#;
