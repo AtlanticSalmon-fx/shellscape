@@ -10,7 +10,7 @@
 
 第一个公开版本。Shellscape 是给每天和服务器打交道的人用的终端：命令驱动，图形增强，连上远程也像在本地一样好用。
 
-**安装包还没有签名**，第一次打开时系统会提示“未知开发者”，打开方法见[安装说明](https://github.com/AtlanticSalmon-fx/shellscape/blob/main/docs/INSTALL.md)。Windows 版只在云端机器上自动试过，还没有经过日常使用，遇到问题请[提 issue](https://github.com/AtlanticSalmon-fx/shellscape/issues)。
+**安装包还没有签名**，第一次打开时系统会提示“未知开发者”，打开方法见[安装说明](https://github.com/AtlanticSalmon-fx/shellscape/blob/main/docs/INSTALL.md)。Windows 版只在云端机器上自动试过，独立显卡、高分屏和中文输入法还没有在真实的 Windows 电脑上试过，遇到问题请[提 issue](https://github.com/AtlanticSalmon-fx/shellscape/issues)。
 
 ### 远程服务器
 
