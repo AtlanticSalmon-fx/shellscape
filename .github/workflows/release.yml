@@ -102,11 +102,11 @@ jobs:
           done
           ls -la ../../../dist
           test -n "$(ls ../../../dist)"
-      # Install both installers, open the window, use the shell, uninstall.
+      # Install, upgrade and uninstall both installers, use the shell in them.
       - name: Try the installers on Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: scripts/windows-smoke.ps1 -Dist dist -Out smoke
       # Check the seal, open the window, use the shell. (The Intel build runs
       # under Rosetta here.)
