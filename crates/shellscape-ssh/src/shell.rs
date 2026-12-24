@@ -1,11 +1,10 @@
 //! The interactive remote shell as a [`Transport`].
 //!
 //! A pump task on the SSH runtime moves bytes between the channel and two
-//! plain std queues, so the terminal engine reads and writes it exactly like
+//! queues, so the terminal engine reads and writes it exactly like
 //! a local PTY.
 
 use std::io::{Read, Write};
-use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 
 use russh::ChannelMsg;
@@ -17,6 +16,8 @@ use crate::client::{SshClient, SshError, runtime};
 pub(crate) enum Cmd {
     Data(Vec<u8>),
     Resize(WindowSize),
+    /// The pane was closed.
+    Close,
 }
 
 /// A remote login shell with a PTY.
@@ -29,15 +30,20 @@ pub struct SshShell {
     _client: Option<SshClient>,
 }
 
-pub(crate) type Output = std_mpsc::Sender<Vec<u8>>;
+/// Remote output on its way to the terminal. Bounded: when the terminal
+/// can't keep up, the remote program waits instead of filling our memory.
+pub(crate) type Output = mpsc::Sender<Vec<u8>>;
 pub(crate) type Input = mpsc::UnboundedReceiver<Cmd>;
 pub(crate) type ExitSlot = Arc<Mutex<Option<i32>>>;
+
+/// Chunks (up to 32 KiB each) waiting for the terminal.
+const OUTPUT_CHUNKS: usize = 32;
 
 /// Plumbing shared by [`SshShell`] variants: the std side the terminal
 /// engine uses, and the async side the pump tasks use.
 pub(crate) fn pipes() -> (SshShellParts, Output, Input) {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Cmd>();
-    let (data_tx, data_rx) = std_mpsc::channel::<Vec<u8>>();
+    let (data_tx, data_rx) = mpsc::channel::<Vec<u8>>(OUTPUT_CHUNKS);
     let parts = SshShellParts {
         cmd_tx,
         reader: ChannelReader {
@@ -110,45 +116,46 @@ async fn pump(
     input: &mut Input,
 ) -> Ended {
     let (mut read_half, write_half) = ch.split();
-    let mut status: Option<i32> = None;
-    let lost = |status: Option<i32>| match status {
-        Some(code) => Ended::Exited(code),
-        None if client.is_closed() => Ended::Lost,
-        None => Ended::Exited(0),
-    };
-    loop {
-        tokio::select! {
-            cmd = input.recv() => {
-                let r = match cmd {
-                    // The pane was closed.
-                    None => {
-                        let _ = write_half.eof().await;
-                        let _ = write_half.close().await;
-                        return Ended::Exited(status.unwrap_or(0));
-                    }
-                    Some(Cmd::Data(bytes)) => write_half.data_bytes(bytes).await,
-                    Some(Cmd::Resize(s)) => {
-                        *size = s;
-                        write_half
-                            .window_change(
-                                s.cols.into(),
-                                s.rows.into(),
-                                pixels(s.cols, s.cell_width),
-                                pixels(s.rows, s.cell_height),
-                            )
-                            .await
-                    }
-                };
-                if r.is_err() {
-                    // Give the session a moment to notice a dead link.
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    return lost(status);
+    // Input and output don't wait for each other: a write may have to wait
+    // for the server, which may be waiting for its output to be read (a
+    // large paste that is echoed), and Ctrl+C has to get through while the
+    // terminal is busy.
+    let write = async {
+        loop {
+            let r = match input.recv().await {
+                None | Some(Cmd::Close) => {
+                    let _ = write_half.eof().await;
+                    let _ = write_half.close().await;
+                    return Wrote::Closed;
                 }
+                Some(Cmd::Data(bytes)) => write_half.data_bytes(bytes).await,
+                Some(Cmd::Resize(s)) => {
+                    *size = s;
+                    write_half
+                        .window_change(
+                            s.cols.into(),
+                            s.rows.into(),
+                            pixels(s.cols, s.cell_width),
+                            pixels(s.rows, s.cell_height),
+                        )
+                        .await
+                }
+            };
+            if r.is_err() {
+                // Give the session a moment to notice a dead link.
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                return Wrote::Failed;
             }
-            msg = read_half.wait() => match msg {
+        }
+    };
+    let mut status: Option<i32> = None;
+    let read = async {
+        loop {
+            match read_half.wait().await {
                 Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
-                    if output.send(data.to_vec()).is_err() {
-                        return Ended::Exited(status.unwrap_or(0));
+                    if output.send(data.to_vec()).await.is_err() {
+                        status.get_or_insert(0);
+                        return;
                     }
                 }
                 Some(ChannelMsg::ExitStatus { exit_status }) => status = Some(exit_status as i32),
@@ -159,12 +166,29 @@ async fn pump(
                     if status.is_none() {
                         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                     }
-                    return lost(status);
+                    return;
                 }
                 Some(_) => {}
             }
         }
+    };
+    let closed = tokio::select! {
+        w = write => matches!(w, Wrote::Closed),
+        () = read => false,
+    };
+    match status {
+        Some(code) => Ended::Exited(code),
+        None if closed => Ended::Exited(0),
+        None if client.is_closed() => Ended::Lost,
+        None => Ended::Exited(0),
     }
+}
+
+/// Why writing to the remote shell stopped.
+enum Wrote {
+    /// The pane was closed.
+    Closed,
+    Failed,
 }
 
 /// Run a shell on `client` in the pane until it ends, keeping `input` for
@@ -253,10 +277,14 @@ impl Transport for SshShell {
     fn try_wait(&mut self) -> Option<i32> {
         *self.exit.lock().unwrap()
     }
+
+    fn kill(&mut self) {
+        let _ = self.cmd_tx.send(Cmd::Close);
+    }
 }
 
 struct ChannelReader {
-    rx: std_mpsc::Receiver<Vec<u8>>,
+    rx: mpsc::Receiver<Vec<u8>>,
     pending: Vec<u8>,
     pos: usize,
 }
@@ -267,12 +295,12 @@ impl Read for ChannelReader {
             return Ok(0);
         }
         while self.pos >= self.pending.len() {
-            match self.rx.recv() {
-                Ok(chunk) => {
+            match self.rx.blocking_recv() {
+                Some(chunk) => {
                     self.pending = chunk;
                     self.pos = 0;
                 }
-                Err(_) => return Ok(0), // channel closed: EOF
+                None => return Ok(0), // channel closed: EOF
             }
         }
         let n = buf.len().min(self.pending.len() - self.pos);

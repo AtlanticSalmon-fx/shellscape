@@ -697,6 +697,8 @@ enum Msg {
     Previewed(String, Result<Vec<u8>, String>),
     Status(String),
     Downloaded(PathBuf, String),
+    /// The pane was closed.
+    Quit,
 }
 
 /// See the module docs.
@@ -779,6 +781,7 @@ impl FileBrowserPane {
                             break;
                         }
                     }
+                    Msg::Quit => break,
                     Msg::Resize(s) => size = s,
                     Msg::Listed(dir, r) => b.listed(dir, r),
                     Msg::Previewed(path, r) => match r {
@@ -993,6 +996,10 @@ impl Transport for FileBrowserPane {
 
     fn try_wait(&mut self) -> Option<i32> {
         *self.exit.lock().unwrap()
+    }
+
+    fn kill(&mut self) {
+        let _ = self.tx.send(Msg::Quit);
     }
 }
 
