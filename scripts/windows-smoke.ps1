@@ -49,8 +49,12 @@ function Test-App([string] $name, [string] $exe, [string] $shell) {
     $dir = (New-Item -ItemType Directory -Force (Join-Path $Out $name)).FullName
     @('name,size,owner', 'alpha,10,root', 'beta,20,admin', 'gamma,30,guest') |
         Set-Content (Join-Path $dir 'files.csv')
+    $null = New-Item -ItemType Directory -Force (Join-Path $dir 'plugins')
     $config = Join-Path $dir 'config.toml'
     Set-Content $config "[shell]`nprogram = `"$shell`""
+
+    # A plugin next to the config: runs WebAssembly compiled on this machine.
+    Copy-Item (Join-Path $PSScriptRoot '../market/plugins/hello') (Join-Path $dir 'plugins/hello') -Recurse
 
     $env:SMOKE_DIR = $dir
     $env:SHELLSCAPE_CONFIG = $config
@@ -62,6 +66,7 @@ function Test-App([string] $name, [string] $exe, [string] $shell) {
         'type:Write-Output "你好 smoke" > $env:SMOKE_DIR\typed.txt\n', 'wait:2000'
         'type:cd C:\Windows\n', 'wait:2000'
         'type:cat $env:SMOKE_DIR\files.csv\n', 'wait:3000'
+        'palette', 'palette-query:统计上一条输出', 'palette-run', 'wait:3000'
         'split-right', 'wait:5000', 'new-tab', 'wait:5000', 'dump', 'tab:1'
         'wait:12000', 'quit'
     ) -join '; '
@@ -91,8 +96,9 @@ function Test-App([string] $name, [string] $exe, [string] $shell) {
     Assert ((Test-Path $typed) -and (Get-Content $typed -Raw).Trim() -eq '你好 smoke') 'typed text (with Chinese) reaches the shell'
     Assert ($text -match 'cwd=Some\("C:[\\/]+Windows"\)') 'the shell reports its directory'
     Assert ($text -match 'output is a Csv table \(3 rows\)') 'command output becomes a table'
+    Assert ($text -match 'plugin .*: Notify') 'a plugin runs'
     Assert ($text -match 'dump: tabs=2 ') 'a second tab opens'
-    Assert ($text -match 'dump:   tab 1 pane 2 ') 'the window splits'
+    Assert ($text -match 'dump:   tab 1 pane 1 ') 'the window splits'
     $first = [regex]::Match($text, 'cwd=Some\("([^"]*)"\)').Groups[1].Value -replace '[\\/]+', '/'
     Assert ($first -eq ($env:USERPROFILE -replace '\\', '/')) "the first shell starts in the home directory (got $first)"
 }
