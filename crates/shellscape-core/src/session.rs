@@ -106,7 +106,11 @@ pub trait Session: Send {
     fn selection_text(&self) -> Option<String>;
 
     /// Output text of a finished block (without the prompt and command).
+    /// Lines that have left the scrollback are missing from its start (see
+    /// [`Session::oldest_line`]). `None` while a full-screen program is up.
     fn block_output(&self, id: BlockId) -> Option<String>;
+    /// Oldest absolute line still in the scrollback.
+    fn oldest_line(&self) -> i64;
     /// Select a block's output lines (then copy as usual).
     fn select_block_output(&self, id: BlockId);
     /// Scroll so an absolute line is at the top of the view (e.g. jump to a

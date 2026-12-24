@@ -261,11 +261,16 @@ pub fn header_at(blocks: &[CommandBlock], line: i64) -> Option<&CommandBlock> {
         .find(|b| b.prompt_line == line && b.foldable())
 }
 
-/// The folded block hidden behind the fold `start..end`.
+/// The folded block hidden behind the fold `start..end`. The fold starts
+/// later than the block when the output's first lines left the scrollback.
 pub fn folded_block(blocks: &[CommandBlock], start: i64, end: i64) -> Option<BlockId> {
     blocks
         .iter()
-        .find(|b| b.folded && b.output_range() == Some((start, end)))
+        .find(|b| {
+            b.folded
+                && b.output_range()
+                    .is_some_and(|(s, e)| s <= start && e == end)
+        })
         .map(|b| b.id)
 }
 
@@ -382,6 +387,8 @@ mod tests {
         assert!(!fold_all_target(&b));
         assert_eq!(folded_block(&b, 1, 4), Some(BlockId(0)));
         assert_eq!(folded_block(&b, 1, 5), None);
+        // The first output line has left the scrollback.
+        assert_eq!(folded_block(&b, 2, 4), Some(BlockId(0)));
     }
 
     fn snap(cols: u16, rows: u16) -> ScreenSnapshot {
