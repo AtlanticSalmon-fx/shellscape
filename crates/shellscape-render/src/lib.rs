@@ -13,6 +13,7 @@
 mod images;
 mod rects;
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -147,13 +148,33 @@ struct Segment {
     col: u16,
     /// Extra x offset to center a glyph inside its cells.
     offset_x: f32,
-    buffer: Buffer,
+    /// For text without a color of its own (see [`GlyphKey`]).
+    color: GColor,
+    buffer: Rc<Buffer>,
 }
 
 struct RowCache {
     key: u64,
-    segments: Vec<Segment>,
+    segments: Rc<Vec<Segment>>,
 }
+
+/// A character drawn on its own (CJK, emoji, symbols). The same ones come
+/// up again and again and shaping one takes about 30 µs, so a screen full
+/// of Chinese took 70 ms and more per frame. The color is left out: it is
+/// set where the glyph is drawn.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct GlyphKey {
+    /// With its combining characters.
+    text: String,
+    bold: bool,
+    italic: bool,
+    cells: u16,
+    room: u16,
+    emoji: bool,
+}
+
+/// Most glyphs kept shaped; more than any screen shows at once.
+const MAX_GLYPHS: usize = 8192;
 
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
@@ -175,6 +196,8 @@ pub struct Renderer {
     palette_caret: Option<(f32, f32)>,
     /// Shaped rows per pane id.
     rows: HashMap<u64, Vec<RowCache>>,
+    /// Shaped single characters and their x offset, shared by all rows.
+    glyphs: HashMap<GlyphKey, (Rc<Buffer>, f32)>,
     /// Shaped tab titles for the current frame: (buffer, left, top).
     tab_text: Vec<(Buffer, f32, f32)>,
     rects: RectPipeline,
@@ -292,6 +315,7 @@ impl Renderer {
             palette_text: Vec::new(),
             palette_caret: None,
             rows: HashMap::new(),
+            glyphs: HashMap::new(),
             tab_text: Vec::new(),
             rects,
             images,
@@ -350,6 +374,7 @@ impl Renderer {
         }
         self.cell_h = metrics.line_height.round().max(1.0);
         self.rows.clear();
+        self.glyphs.clear();
     }
 
     /// Switch fonts (config reload). Returns whether anything changed.
@@ -945,7 +970,6 @@ impl Renderer {
                 right: (r.x + r.w) as i32,
                 bottom: (r.y + r.h) as i32,
             };
-            let default_color = to_gcolor(pane.snap.default_fg);
             rows[&pane.id]
                 .iter()
                 .take(pane.snap.rows as usize)
@@ -957,7 +981,7 @@ impl Renderer {
                     top: r.y + pad + i as f32 * ch,
                     scale: 1.0,
                     bounds,
-                    default_color,
+                    default_color: seg.color,
                     custom_glyphs: &[],
                 })
         });
@@ -1089,18 +1113,30 @@ impl Renderer {
         let metrics = self.metrics();
         let cell_w = self.cell_w;
         let mut cache = self.rows.remove(&id).unwrap_or_default();
-        while cache.len() < snap.rows as usize {
-            cache.push(RowCache {
-                key: u64::MAX,
-                segments: Vec::new(),
-            });
+        cache.resize_with(snap.rows as usize, || RowCache {
+            key: u64::MAX,
+            segments: Rc::default(),
+        });
+        // Rows that changed, by content: scrolled text only moved, and
+        // equal rows share their segments.
+        let mut shaped: HashMap<u64, Rc<Vec<Segment>>> = HashMap::new();
+        let mut changed = Vec::new();
+        for (row, entry) in cache.iter_mut().enumerate() {
+            let key = hash_row(snap.row(row as u16), &snap.marks, ui_text);
+            if entry.key != key {
+                let old = std::mem::take(&mut entry.segments);
+                shaped.insert(std::mem::replace(&mut entry.key, key), old);
+                changed.push(row);
+            }
         }
-        for row in 0..snap.rows {
-            let cells = snap.row(row);
-            let key = hash_row(cells, &snap.marks, ui_text);
-            if cache[row as usize].key == key {
+        shaped.remove(&u64::MAX);
+        for row in changed {
+            let entry = &mut cache[row];
+            if let Some(segments) = shaped.get(&entry.key) {
+                entry.segments = segments.clone();
                 continue;
             }
+            let cells = snap.row(row as u16);
             let mut segments = Vec::new();
             let plans = if ui_text {
                 plan_ui_row(cells, &snap.marks)
@@ -1108,6 +1144,17 @@ impl Renderer {
                 plan_row(cells, &snap.marks)
             };
             for plan in plans {
+                let color = to_gcolor(plan.spans[0].fg);
+                let glyph = plan.glyph().filter(|_| !ui_text);
+                if let Some((buffer, offset_x)) = glyph.as_ref().and_then(|g| self.glyphs.get(g)) {
+                    segments.push(Segment {
+                        col: plan.col,
+                        offset_x: *offset_x,
+                        color,
+                        buffer: buffer.clone(),
+                    });
+                    continue;
+                }
                 let family = match (&self.font.family, &self.cjk_family, &self.emoji_family) {
                     (_, Some(cjk), _)
                         if plan.centered && plan.spans[0].text.chars().all(is_cjk) =>
@@ -1129,7 +1176,10 @@ impl Renderer {
                     Some(metrics.line_height),
                 );
                 let rich = plan.spans.iter().map(|sp| {
-                    let mut a = base.clone().color(to_gcolor(sp.fg));
+                    let mut a = base.clone();
+                    if glyph.is_none() {
+                        a = a.color(to_gcolor(sp.fg));
+                    }
                     if let Some(cjk) = &self.cjk_family
                         && ui_text
                         && sp.text.chars().all(is_cjk)
@@ -1165,14 +1215,22 @@ impl Renderer {
                 } else {
                     0.0
                 };
+                let buffer = Rc::new(buffer);
+                if let Some(g) = glyph {
+                    if self.glyphs.len() >= MAX_GLYPHS {
+                        self.glyphs.clear();
+                    }
+                    self.glyphs.insert(g, (buffer.clone(), offset_x));
+                }
                 segments.push(Segment {
                     col: plan.col,
                     offset_x,
+                    color,
                     buffer,
                 });
             }
-            let entry = &mut cache[row as usize];
-            entry.key = key;
+            let segments = Rc::new(segments);
+            shaped.insert(entry.key, segments.clone());
             entry.segments = segments;
         }
         self.rows.insert(id, cache);
@@ -1393,6 +1451,23 @@ fn cell_text(c: &shellscape_core::ScreenCell, marks: &[String]) -> String {
 /// Half of a flag emoji.
 fn is_regional_indicator(c: char) -> bool {
     ('\u{1f1e6}'..='\u{1f1ff}').contains(&c)
+}
+
+impl SegmentPlan {
+    /// The cache key, if this is a character drawn on its own.
+    fn glyph(&self) -> Option<GlyphKey> {
+        let [span] = self.spans.as_slice() else {
+            return None;
+        };
+        self.centered.then(|| GlyphKey {
+            text: span.text.clone(),
+            bold: span.bold,
+            italic: span.italic,
+            cells: self.cells,
+            room: self.room,
+            emoji: self.emoji,
+        })
+    }
 }
 
 /// Split a row into grid-anchored segments (see [`Segment`]).

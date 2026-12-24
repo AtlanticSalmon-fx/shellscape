@@ -231,6 +231,8 @@ function Stop-App {
 # Programs keep working with bytes added at the end, so this tells an old
 # installation from a new one.
 function Set-Old([string] $dir) {
+    # OpenConsole.exe outlives the window by a moment.
+    for ($i = 0; $i -lt 30 -and (Get-Process shellscape, OpenConsole -ErrorAction SilentlyContinue | Where-Object Path -Like "$dir\*"); $i++) { Start-Sleep 1 }
     foreach ($f in $programs) { [IO.File]::AppendAllText("$dir\$f", 'OLD') }
 }
 function Test-Old([string] $dir) {
