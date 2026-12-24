@@ -220,6 +220,9 @@ fn downloads_stay_in_their_folder() {
         let written: Vec<_> = walk(&dir)
             .into_iter()
             .filter(|p| !p.ends_with("known_hosts"))
+            // A Windows path is a plain name on the server: it is written
+            // here, with its separators replaced.
+            .filter(|p| !(cfg!(windows) && p.parent() == Some(target.as_path())))
             .collect();
         assert!(written.is_empty(), "{name:?} ({r:?}) wrote {written:?}");
     }

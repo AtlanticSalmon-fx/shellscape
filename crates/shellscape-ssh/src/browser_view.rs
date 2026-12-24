@@ -16,8 +16,9 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use shellscape_core::{CellWidth, tail};
 use shellscape_core::{Transport, TransportError, TransportKind, WindowSize};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 use crate::client::{SshClient, SshError};
 use crate::monitor_view::human_bytes;
@@ -535,6 +536,14 @@ impl Browser {
             out.push_str(&clip_ansi(l, cols));
             out.push_str("\x1b[0m\x1b[K\r\n");
         }
+        // Where a name is typed: the input method composes there.
+        let mut caret = None;
+        let mut field = |label: &str, input: &str| {
+            // A long name shows its end, which is being typed.
+            let shown = tail(input, cols.saturating_sub(label.width() + 1));
+            caret = Some(label.width() + shown.width() + 1);
+            format!("{label}\x1b[0m{shown}\x1b[7m \x1b[0m\x1b[90m  Enter 确定 · Esc 取消")
+        };
         let foot = if let Some(p) = &self.prompt {
             match p {
                 Prompt::Delete { name, dir, .. } => format!(
@@ -546,17 +555,8 @@ impl Browser {
                     },
                     clean(name)
                 ),
-                Prompt::Rename { input, .. } => {
-                    let input = clean(input);
-                    format!(
-                        " 重命名为：\x1b[0m{input}\x1b[7m \x1b[0m\x1b[90m  Enter 确定 · Esc 取消"
-                    )
-                }
-                Prompt::Mkdir { input } => {
-                    format!(
-                        " 新文件夹名：\x1b[0m{input}\x1b[7m \x1b[0m\x1b[90m  Enter 确定 · Esc 取消"
-                    )
-                }
+                Prompt::Rename { input, .. } => field(" 重命名为：", &clean(input)),
+                Prompt::Mkdir { input } => field(" 新文件夹名：", &clean(input)),
             }
         } else if self.status.is_empty() {
             " ↑↓ 选择 · Enter 打开 · ← 上一级 · d 下载 · x 取消 · o 显示下载 · D 删除 · R 重命名 · n 新文件夹 · . 隐藏 · r 刷新 · q 关闭"
@@ -564,7 +564,7 @@ impl Browser {
         } else {
             format!(" {}", clean(&self.status))
         };
-        out.push_str(&format!("\x1b[90m{}\x1b[0m\x1b[K", fit(&foot, cols)));
+        out.push_str(&format!("\x1b[90m{}\x1b[0m\x1b[K", clip_ansi(&foot, cols)));
         if let (Some(img), Some(row)) = (&mut self.image, image_row) {
             if let Some(data) = img.pending.take() {
                 out.push_str(&kitty_transmit(img.id, &data));
@@ -577,6 +577,9 @@ impl Browser {
                 row + 1,
                 img.id
             ));
+        }
+        if let Some(col) = caret {
+            out.push_str(&format!("\x1b[{rows};{col}H"));
         }
         out
     }
@@ -1249,6 +1252,25 @@ mod tests {
         }
         let f = b.render(WindowSize::cells(80, 12));
         assert!(f.contains("2小时前") && f.contains("2.0K") && f.contains("world"));
+    }
+
+    #[test]
+    fn typing_a_long_name_shows_its_end_and_leaves_the_cursor_there() {
+        let mut b = browser();
+        b.prompt = Some(Prompt::Mkdir {
+            input: "很长的文件夹名字".repeat(5) + "结尾",
+        });
+        let f = b.render(WindowSize::cells(40, 12));
+        let foot = f.rsplit("\r\n").next().unwrap();
+        assert!(foot.contains("结尾\x1b[7m \x1b[0m"), "{foot:?}");
+        assert!(foot.ends_with("\x1b[12;40H"), "{foot:?}");
+        b.prompt = Some(Prompt::Mkdir {
+            input: "资料".into(),
+        });
+        let f = b.render(WindowSize::cells(80, 12));
+        // Colors don't count as text: the whole hint fits.
+        assert!(f.contains("Enter 确定 · Esc 取消"));
+        assert!(f.ends_with("\x1b[12;18H"), "{f:?}");
     }
 
     #[test]

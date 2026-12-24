@@ -12,15 +12,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+use shellscape_core::CellWidth;
 use shellscape_core::{CellFlags, ScreenSnapshot};
 use shellscape_market::{self as market, Index, Installed, Item, Kind, Status};
-use unicode_width::UnicodeWidthStr;
 use winit::event::KeyEvent;
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
-use crate::settings_page::{
-    ACCENT, BAR_BG, BUTTON_BG, DIM, FG, HEAD_BG, PAGE_BG, SEL_BG, fill, put,
-};
+use crate::ime::Preedit;
+use crate::overlay::fill;
+use crate::settings_page::{ACCENT, BAR_BG, BUTTON_BG, DIM, FG, HEAD_BG, PAGE_BG, SEL_BG, put};
 use crate::table::truncate;
 use shellscape_core::Rgb;
 
@@ -737,7 +737,7 @@ impl MarketPage {
 
     /// `preedit` is the IME's unfinished text, shown in the search. The
     /// (hidden) cursor is left there for the candidate window.
-    pub fn draw(&mut self, snap: &mut ScreenSnapshot, preedit: &str) {
+    pub fn draw(&mut self, snap: &mut ScreenSnapshot, preedit: Option<&Preedit>) {
         let (cols, rows) = (snap.cols as usize, snap.rows as usize);
         self.hits.clear();
         if cols < 30 || rows < 6 {
@@ -788,15 +788,18 @@ impl MarketPage {
             self.hits.push((1, x, end, Hit::Tab(i)));
             x = end + 1;
         }
-        let typed = format!("  搜索：{}{preedit}", self.filter);
-        let (search, fg) = if self.filter.is_empty() && preedit.is_empty() {
+        let preedit = preedit.filter(|p| !p.is_empty());
+        let before = format!("  搜索：{}", self.filter);
+        let typed = format!("{before}{}", preedit.map_or("", |p| &p.text));
+        let (search, fg) = if self.filter.is_empty() && preedit.is_none() {
             ("  输入文字即可搜索".to_owned(), DIM)
         } else {
             (format!("{typed}▏"), FG)
         };
         put(snap, 1, x + 1, &search, fg, plain, HEAD_BG);
         snap.cursor.row = 1;
-        snap.cursor.col = (x + 1 + typed.width()).min(cols - 1) as u16;
+        let caret = before.width() + preedit.map_or(0, Preedit::caret_width);
+        snap.cursor.col = (x + 1 + caret).min(cols - 1) as u16;
 
         let top = 3;
         let body = rows.saturating_sub(top + 1).max(1);
@@ -948,7 +951,7 @@ mod tests {
 
     fn screen(p: &mut MarketPage) -> (ScreenSnapshot, Vec<String>) {
         let mut snap = snapshot(100, 60);
-        p.draw(&mut snap, "");
+        p.draw(&mut snap, None);
         let cols = snap.cols as usize;
         let text = (0..snap.rows as usize)
             .map(|r| {

@@ -412,12 +412,12 @@ fn pane_nodes(pane: &PaneInfo, nodes: &mut Vec<(NodeId, Node)>) -> (NodeId, Node
 fn char_index(line: &str, col: u16) -> usize {
     let mut width = 0usize;
     for (i, c) in line.chars().enumerate() {
-        if width >= col as usize {
+        // Combining characters belong to the character before them.
+        let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if width >= col as usize && w > 0 {
             return i;
         }
-        width += unicode_width::UnicodeWidthChar::width(c)
-            .unwrap_or(0)
-            .max(1);
+        width += w;
     }
     line.chars().count()
 }
@@ -526,6 +526,13 @@ mod tests {
                 assert!(u.nodes.iter().any(|(id, _)| id == c), "missing {c:?}");
             }
         }
+    }
+
+    #[test]
+    fn combining_characters_go_with_their_base() {
+        assert_eq!(char_index("e\u{301}x", 0), 0);
+        assert_eq!(char_index("e\u{301}x", 1), 2);
+        assert_eq!(char_index("e\u{301}", 1), 2);
     }
 
     #[test]

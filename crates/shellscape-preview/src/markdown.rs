@@ -2,7 +2,7 @@
 //! boxes), quotes, code blocks, tables, links and rules.
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use unicode_width::UnicodeWidthStr;
+use shellscape_core::CellWidth;
 
 use crate::line::{Line, Seg, fit};
 
