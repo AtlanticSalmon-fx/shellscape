@@ -60,7 +60,7 @@ cd crates/shellscape-app && cargo packager --release --target <目标三元组> 
 
 改了 `release.yml`、`packaging/`、`.cargo/config.toml` 或打包脚本的 PR 会自动跑一遍打包（不发布）；也可以在 Actions 页面手动运行 Release workflow。安装包在该次运行的 artifacts 里，保留 7 天，可下载试装。
 
-Windows 安装包打好后，`scripts/windows-smoke.ps1` 会在同一台 GitHub Windows 机器上依次用 setup.exe 和 .msi 安装，打开窗口，在 PowerShell 7 和 Windows PowerShell 里输入命令、运行插件、分屏、开新标签，再卸载。macOS 的 .dmg 由 `scripts/macos-smoke.sh` 做同样的事，并检查签名是否完整。任何一步不对就不会发布。日志和截图在 `smoke-*` 这些 artifact 里。
+Windows 安装包打好后，`scripts/windows-smoke.ps1` 会在同一台 GitHub Windows 机器上依次用 setup.exe 和 .msi 安装，打开窗口，在 PowerShell 7 和 Windows PowerShell 里输入命令、运行插件、分屏、开新标签，再卸载。macOS 的 .dmg 由 `scripts/macos-smoke.sh` 做同样的事，并检查签名是否完整。Linux 由 `scripts/linux-smoke.sh` 在 Ubuntu 22.04 和 Debian 12 上安装 .deb、运行 .AppImage，另外检查打包用的环境变量没有漏进 shell（`packaging/linux/AppRun` 就是为此替换了打包工具自带的那个）。任何一步不对就不会发布。日志和截图在 `smoke-*` 这些 artifact 里。
 
 它们代替不了真人试用：没有独立显卡、高分屏、中文输入法，也不会遇到 SmartScreen 和 Gatekeeper 的提示。
 

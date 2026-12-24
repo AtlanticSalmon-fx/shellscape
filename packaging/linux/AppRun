@@ -1,0 +1,12 @@
+#!/bin/sh
+# Entry point of the AppImage.
+#
+# cargo-packager's stock AppRun changes to a temporary directory and sets
+# PYTHONHOME, LD_LIBRARY_PATH, PERLLIB and more. A terminal hands its
+# environment to the shell, so python and other programs of the user's would
+# break inside it. Our binary finds its bundled libraries by itself (RUNPATH),
+# so nothing needs setting.
+here=$(dirname "$(readlink -f "$0")")
+# Set by the AppImage runtime. zsh runs commands under the name in ARGV0.
+unset ARGV0 APPDIR APPIMAGE OWD
+exec "$here/usr/bin/shellscape" "$@"

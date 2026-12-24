@@ -58,6 +58,13 @@ product-name = "Shellscape"
 identifier = "dev.shellscape.Shellscape"
 description = "Cross-platform terminal: commands drive, graphics enhance"
 publisher = "Shellscape"
+# Becomes the .deb's Maintainer; without one, dpkg prints a warning every time
+# it runs.
+authors = ["Shellscape <184856902+AtlanticSalmon-fx@users.noreply.github.com>"]
+long-description = """
+Tabs, splits, command blocks, output as sortable tables, file previews, and
+servers over SSH with a file browser and monitor. Needs a Vulkan or OpenGL
+driver."""
 homepage = "https://github.com/AtlanticSalmon-fx/shellscape"
 category = "DeveloperTool"
 binaries = [{ path = "shellscape", main = true }]
@@ -87,5 +94,24 @@ entitlements = "../../packaging/macos/entitlements.plist"
 [package.metadata.packager.appimage]
 libs = ["libxkbcommon.so.0", "libxkbcommon-x11.so.0", "libxcb-xkb.so.1"]
 
+# The program looks for its libraries in usr/lib (RUNPATH) only; linuxdeploy
+# puts the others there, as dependencies of this one.
+[package.metadata.packager.appimage.files]
+"/usr/lib/x86_64-linux-gnu/libxkbcommon-x11.so.0" = "usr/lib/libxkbcommon-x11.so.0"
+
 [package.metadata.packager.deb]
-depends = ["libxkbcommon0", "libxkbcommon-x11-0"]
+# glibc of the build machine (ubuntu-22.04). wgpu loads Vulkan or EGL when it
+# starts.
+depends = [
+    "libc6 (>= 2.35)",
+    "libgcc-s1",
+    "libvulkan1 | libegl1",
+    "libxkbcommon0",
+    "libxkbcommon-x11-0",
+]
+section = "x11"
+desktop-template = "../../packaging/linux/shellscape.desktop"
+
+[package.metadata.packager.deb.files]
+"../../LICENSE" = "usr/share/doc/shellscape/copyright"
+"../../THIRD_PARTY.md" = "usr/share/doc/shellscape/THIRD_PARTY.md"
