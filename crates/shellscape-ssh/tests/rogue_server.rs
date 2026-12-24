@@ -156,12 +156,14 @@ fn serve(keys: Vec<PrivateKey>) -> u16 {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-            for n in 0.. {
+            let mut n = 0;
+            loop {
                 let (tcp, _) = listener.accept().await.unwrap();
                 let config = russh::server::Config {
                     keys: vec![keys[n.min(keys.len() - 1)].clone()],
                     ..Default::default()
                 };
+                n += 1;
                 tokio::spawn(async move {
                     if let Ok(s) =
                         russh::server::run_stream(Arc::new(config), tcp, Conn(None)).await
