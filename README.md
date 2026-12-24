@@ -7,9 +7,13 @@
 
 *A cross-platform terminal where remote servers feel local: SSH file manager, drag-and-drop transfers, previews and monitoring with nothing installed on the server, plus command output as interactive tables. Written in Rust.*
 
-> 状态：早期开发中，还没有正式发布版本。
+> 状态：早期版本，0.1.0 是第一个公开版本。安装包还没有签名，Windows 版还没有经过日常使用。
 
-## 运行
+## 安装
+
+从 [Releases](https://github.com/AtlanticSalmon-fx/shellscape/releases/latest) 下载 macOS（.dmg）、Windows（setup.exe / .msi）或 Linux（.deb / .AppImage）安装包。第一次打开时系统会提示“未知开发者”，怎么打开、怎么核对文件见[安装说明](docs/INSTALL.md)。
+
+## 从源码运行
 
 需要 Rust 1.95+（推荐最新 stable）。
 
