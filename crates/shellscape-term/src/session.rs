@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener};
@@ -216,6 +217,21 @@ const MAX_BLOCK_EVENTS: usize = 32;
 /// one read (64 KiB), which can't push more lines than this.
 const SLACK: usize = 64 * 1024;
 
+/// Most line feeds and bytes (which wrap into lines) fed between trims.
+const STEP_LINES: usize = 500;
+const STEP_BYTES: usize = 16 * 1024;
+
+/// How much of `bytes` to feed to the parser before trimming again.
+fn step_len(bytes: &[u8]) -> usize {
+    let max = bytes.len().min(STEP_BYTES);
+    bytes[..max]
+        .iter()
+        .enumerate()
+        .filter(|&(_, &b)| b == b'\n')
+        .nth(STEP_LINES - 1)
+        .map_or(max, |(i, _)| i + 1)
+}
+
 impl State {
     /// Absolute line of the live screen's top row.
     fn live_top(&self) -> i64 {
@@ -256,7 +272,20 @@ impl State {
 
     /// Feed bytes to the parser, then drop history beyond the configured
     /// scrollback ourselves so `evicted` stays exact.
+    ///
+    /// In small steps: the emulator reallocates its whole scrollback when
+    /// it has to give back more than 1000 lines at once, which made output
+    /// of short lines (`yes`) 20 to 50 times slower than other output.
     fn advance(&mut self, bytes: &[u8]) {
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let (step, tail) = rest.split_at(step_len(rest));
+            self.advance_step(step);
+            rest = tail;
+        }
+    }
+
+    fn advance_step(&mut self, bytes: &[u8]) {
         self.parser.advance(&mut self.term, bytes);
         if !self.term.mode().contains(TermMode::ALT_SCREEN)
             && let Some(anchors) = self.alt_anchors.take()
@@ -268,6 +297,11 @@ impl State {
             self.images.retain(|i| !i.alt);
         }
         self.trim();
+    }
+
+    /// When an open synchronized update has to end.
+    fn sync_deadline(&self) -> Option<Instant> {
+        self.parser.sync_timeout().sync_timeout()
     }
 
     /// Drop history beyond the configured scrollback, counting it.
@@ -958,6 +992,7 @@ impl TermSession {
             image_rows: MAX_IMAGE_ROWS,
         }));
         let alive = Arc::new(AtomicBool::new(true));
+        let (sync_tx, sync_rx) = channel();
         // Kitty may name image files; only trust that from local programs.
         let graphics = Graphics::new(transport.kind() == TransportKind::LocalPty);
         let transport = Arc::new(Mutex::new(transport));
@@ -979,7 +1014,7 @@ impl TermSession {
                             sink,
                             alive,
                             transport,
-                            (listener, graphics),
+                            (listener, graphics, sync_tx),
                         )
                     }
                 })
@@ -987,10 +1022,9 @@ impl TermSession {
         }
         {
             let state = state.clone();
-            let alive = alive.clone();
             thread::Builder::new()
                 .name(format!("session-{}-sync", id.0))
-                .spawn(move || sync_watchdog(id, state, sink, alive, listener))
+                .spawn(move || sync_watchdog(id, state, sink, sync_rx, listener))
                 .map_err(TransportError::Io)?;
         }
 
@@ -1012,9 +1046,10 @@ fn reader_loop(
     sink: Arc<dyn EventSink>,
     alive: Arc<AtomicBool>,
     transport: Arc<Mutex<Box<dyn Transport>>>,
-    (listener, mut graphics): (Listener, Graphics),
+    (listener, mut graphics, sync_started): (Listener, Graphics, Sender<Instant>),
 ) {
     let mut scanner = Scanner::default();
+    let mut deadline = None;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = match reader.read(&mut buf) {
@@ -1063,6 +1098,10 @@ fn reader_loop(
                 }
             }
             st.advance(&bytes[pos..]);
+            let before = std::mem::replace(&mut deadline, st.sync_deadline());
+            if let Some(d) = deadline.filter(|_| before != deadline) {
+                let _ = sync_started.send(d);
+            }
         }
         listener.flush(id, &*sink);
         let extra = events.len().saturating_sub(MAX_BLOCK_EVENTS);
@@ -1079,28 +1118,34 @@ fn reader_loop(
 /// Synchronized updates (DECSET 2026) buffer output until the program ends
 /// the update. If it never does (crash, bug), flush after the parser's
 /// timeout so the screen can't freeze. The reader blocks on I/O, so this
-/// has to run on its own thread.
+/// has to run on its own thread. It sleeps until the reader reports the
+/// deadline of an update that has begun (an idle tab must not use any CPU),
+/// and ends with the reader.
 fn sync_watchdog(
     id: SessionId,
     state: Arc<Mutex<State>>,
     sink: Arc<dyn EventSink>,
-    alive: Arc<AtomicBool>,
+    started: Receiver<Instant>,
     listener: Listener,
 ) {
-    while alive.load(Ordering::SeqCst) {
-        thread::sleep(Duration::from_millis(25));
-        let mut guard = state.lock().unwrap();
-        let st = &mut *guard;
-        let expired = st
-            .parser
-            .sync_timeout()
-            .sync_timeout()
-            .is_some_and(|deadline| Instant::now() >= deadline);
-        if expired {
-            st.parser.stop_sync(&mut st.term);
-            drop(guard);
-            listener.flush(id, &*sink);
-            sink.send(CoreEvent::Wakeup(id));
+    while let Ok(mut deadline) = started.recv() {
+        // The update may end and others begin meanwhile: look again at the
+        // deadline of the one that is open by then.
+        loop {
+            thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            let mut guard = state.lock().unwrap();
+            let st = &mut *guard;
+            match st.sync_deadline() {
+                None => break,
+                Some(next) if next > Instant::now() => deadline = next,
+                Some(_) => {
+                    st.parser.stop_sync(&mut st.term);
+                    drop(guard);
+                    listener.flush(id, &*sink);
+                    sink.send(CoreEvent::Wakeup(id));
+                    break;
+                }
+            }
         }
     }
 }

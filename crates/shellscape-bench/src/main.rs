@@ -68,7 +68,11 @@ fn main() {
     let rounds: usize = value("--repeat").map_or(1, |n| n.parse().expect("--repeat N"));
     let mut metrics: Vec<Metric> = Vec::new();
     for round in 0..rounds.max(1) {
-        let mut got = vec![Some(startup()), Some(engine_throughput(size_mb))];
+        let mut got = vec![
+            Some(startup()),
+            Some(engine_throughput(size_mb)),
+            Some(engine_short_lines(size_mb / 4)),
+        ];
         got.push(pty_yes(size_mb));
         got.push(pty_cat(size_mb));
         got.push(Some(snapshot_cost()));
@@ -334,10 +338,20 @@ fn sample_output(bytes: usize) -> Vec<u8> {
 
 /// Engine parse + grid update throughput, no PTY in the way.
 fn engine_throughput(size_mb: usize) -> Metric {
+    engine("engine_mb_s", sample_output(MB), size_mb)
+}
+
+/// The same with next to nothing on each line (`yes`, `seq`): thousands of
+/// lines per read, so it is all about how the scrollback turns over.
+fn engine_short_lines(size_mb: usize) -> Metric {
+    engine("engine_short_mb_s", b"y\r\n".repeat(MB / 3), size_mb)
+}
+
+fn engine(name: &'static str, output: Vec<u8>, size_mb: usize) -> Metric {
     let len = size_mb * MB;
     let t = Instant::now();
     let (_s, rx) = spawn(
-        Box::new(Replay::new(sample_output(MB), len)),
+        Box::new(Replay::new(output, len)),
         WindowSize::cells(120, 40),
     );
     assert!(
@@ -345,7 +359,7 @@ fn engine_throughput(size_mb: usize) -> Metric {
         "engine bench timed out"
     );
     Metric {
-        name: "engine_mb_s",
+        name,
         unit: "MB/s",
         higher_is_better: true,
         value: len as f64 / MB as f64 / t.elapsed().as_secs_f64(),
