@@ -27,7 +27,7 @@ alacritty_terminal = "0.26"
 portable-pty = "0.9"
 
 # rendering / windowing (glyphon 0.12 pins wgpu 30 + cosmic-text 0.19)
-wgpu = "30"
+wgpu = "31"
 glyphon = "0.12"
 winit = "0.30.13"
 accesskit = "0.25"
