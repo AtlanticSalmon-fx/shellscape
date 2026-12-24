@@ -11,12 +11,12 @@
 
 use shellscape_config::edit::Value;
 use shellscape_config::{Binding, Config};
+use shellscape_core::CellWidth;
 use shellscape_core::{CellFlags, Rgb, ScreenSnapshot, Theme};
-use unicode_width::UnicodeWidthStr;
 use winit::event::KeyEvent;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
-use crate::overlay;
+use crate::overlay::{self, fill};
 use crate::settings::{self, Kind};
 use crate::shortcuts::{self, Bound, Combo, Keymap};
 
@@ -886,16 +886,6 @@ pub fn rebind(
         out.push((new.to_owned(), Some(name.to_owned())));
     }
     out
-}
-
-pub(crate) fn fill(snap: &mut ScreenSnapshot, row: usize, col: usize, width: usize, bg: Rgb) {
-    let cols = snap.cols as usize;
-    let base = row * cols;
-    for c in &mut snap.cells[base + col.min(cols)..base + (col + width).min(cols)] {
-        c.ch = ' ';
-        c.bg = bg;
-        c.flags = CellFlags::default();
-    }
 }
 
 /// Text on a colored background. Returns the column after it.

@@ -25,7 +25,7 @@
         │                 shellscape-core                  │
         │ Session / Transport trait · ScreenSnapshot ·     │
         │ CommandBlock · CoreEvent / EventSink             │
-        │ （仅依赖 thiserror，不依赖任何 UI/PTY/SSH 库）     │
+        │ （仅 thiserror、unicode-width，不依赖 UI/PTY/SSH） │
         └────────▲──────────────────────▲──────────────────┘
                  │ 实现 Session          │ 实现 Transport
         ┌────────┴────────┐     ┌───────┴───────┐  ┌───────────────┐
@@ -38,7 +38,7 @@
 
 | crate | 职责 | 关键依赖 |
 |---|---|---|
-| `shellscape-core` | 前后端之间的契约：`Session`、`Transport`、`ScreenSnapshot`、`CommandBlock`、`CoreEvent` | 无（仅 thiserror） |
+| `shellscape-core` | 前后端之间的契约：`Session`、`Transport`、`ScreenSnapshot`、`CommandBlock`、`CoreEvent` | 无（仅 thiserror、unicode-width） |
 | `shellscape-term` | 终端引擎：把字节流喂给 VT 状态机，产出屏幕快照与命令块，处理终端回复（DSR/DA 等） | alacritty_terminal |
 | `shellscape-pty` | 本地 shell 传输层（Unix PTY / Windows ConPTY） | portable-pty |
 | `shellscape-ssh` | SSH：解析 `~/.ssh/config`、连接与认证（agent/密钥/密码，known_hosts 校验）、远程 shell 作为 `Transport`、exec 通道；SFTP 远程文件（列目录、预览、上传下载整个目录，带进度和取消）；远程资源监控（每次采样一条 exec 读 /proc 和 df，算 CPU/内存/网络/磁盘/进程） | russh（ring 后端）, russh-sftp, tokio |

@@ -2,7 +2,7 @@
 //! boxes), quotes, code blocks, tables, links and rules.
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use unicode_width::UnicodeWidthStr;
+use shellscape_core::CellWidth;
 
 use crate::line::{Line, Seg, fit};
 
@@ -185,18 +185,7 @@ impl R {
             .width
             .saturating_sub(self.prefix_width() + 3 * n + 1)
             .max(n * 3);
-        while widths.iter().sum::<usize>() > avail {
-            let (i, w) = widths
-                .iter()
-                .enumerate()
-                .max_by_key(|(_, w)| **w)
-                .map(|(i, w)| (i, *w))
-                .unwrap_or((0, 0));
-            if w <= 3 {
-                break;
-            }
-            widths[i] = w - 1;
-        }
+        shrink(&mut widths, avail);
         let border = |l: &str, m: &str, r: &str| -> String {
             let parts: Vec<String> = widths.iter().map(|w| "─".repeat(w + 2)).collect();
             format!("{l}{}{r}", parts.join(m))
@@ -212,7 +201,7 @@ impl R {
             let mut segs = vec![Seg::new(DIM, "│")];
             for (i, w) in widths.iter().enumerate() {
                 let c = fit(row.get(i).map_or("", |s| s.trim()), *w);
-                let space = w - c.width();
+                let space = w.saturating_sub(c.width());
                 let (left, right) = match t.aligns.get(i) {
                     Some(Alignment::Right) => (space, 0),
                     Some(Alignment::Center) => (space / 2, space - space / 2),
@@ -511,6 +500,36 @@ pub fn render(src: &str, width: usize) -> Vec<Line> {
     r.out
 }
 
+/// Cut the widest columns down, to no less than 3, until all fit in `avail`.
+fn shrink(widths: &mut [usize], avail: usize) {
+    if widths
+        .iter()
+        .fold(0, |sum: usize, w| sum.saturating_add(*w))
+        <= avail
+    {
+        return;
+    }
+    let total = |cap: usize| widths.iter().map(|w| *w.min(&cap)).sum::<usize>();
+    // The largest cap that fits.
+    let (mut cap, mut above) = (3, avail.max(3) + 1);
+    while above - cap > 1 {
+        let mid = cap + (above - cap) / 2;
+        if total(mid) <= avail {
+            cap = mid;
+        } else {
+            above = mid;
+        }
+    }
+    let mut spare = avail.saturating_sub(total(cap));
+    for w in widths.iter_mut().filter(|w| **w > cap) {
+        *w = cap;
+        if spare > 0 {
+            *w += 1;
+            spare -= 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -618,5 +637,41 @@ mod tests {
             20,
         );
         assert!(narrow.iter().all(|l| l.width() <= 20), "{narrow:?}");
+    }
+
+    #[test]
+    fn columns_shrink_to_fit() {
+        for (mut widths, avail, expected) in [
+            (vec![2, 5], 10, vec![2, 5]),
+            (vec![2, 50, 60], 21, vec![2, 10, 9]),
+            (vec![50, 50], 4, vec![3, 3]),
+            (vec![usize::MAX / 4, 1], 20, vec![19, 1]),
+        ] {
+            shrink(&mut widths, avail);
+            assert_eq!(widths, expected);
+        }
+    }
+
+    /// Files that are small but take long to lay out, or don't fit.
+    #[test]
+    fn odd_files_render_at_once() {
+        let files = [
+            format!("|a|b|\n|-|-|\n|{}|x|\n", "w".repeat(2_000_000)),
+            format!("|{}\n|{}\n", "a|".repeat(2000), "-|".repeat(2000)),
+            format!("|a|b|\n|-|-|\n|{}|x|\n", "\u{2764}\u{fe0f}".repeat(200)),
+            ">".repeat(20_000),
+            "[".repeat(20_000),
+            "*a_".repeat(10_000),
+            (0..300)
+                .map(|n| format!("{}- x\n", "  ".repeat(n)))
+                .collect(),
+        ];
+        for (n, text) in files.iter().enumerate() {
+            let t = std::time::Instant::now();
+            render(text, 80);
+            render(text, 1);
+            let took = t.elapsed();
+            assert!(took.as_secs() < 10, "file {n} took {took:?}");
+        }
     }
 }

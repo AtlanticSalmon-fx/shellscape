@@ -13,7 +13,7 @@ use std::sync::{Mutex, OnceLock};
 
 use shellscape_core::WindowSize;
 
-use crate::client::{ConnectOptions, HostKeyPolicy, SshClient, SshError, WeakSshClient, runtime};
+use crate::client::{ConnectOptions, SshClient, SshError, WeakSshClient, runtime};
 use crate::shell::{Cmd, Ended, Input, Output, SshShell, pipes, run_shell};
 
 /// How many wrong passwords before giving up (OpenSSH's default).
@@ -212,6 +212,8 @@ impl Term {
     }
 
     async fn fail(&mut self, msg: &str) {
+        // May quote the server.
+        let msg = crate::browser_view::clean(msg);
         self.say(&format!(
             "\x1b[31m{msg}\x1b[0m\n\x1b[2m[press any key to close]\x1b[0m"
         ))
@@ -288,6 +290,7 @@ impl Term {
         self.retries += 1;
         let secs = RECONNECT_BACKOFF[tries.min(RECONNECT_BACKOFF.len() - 1)];
         if !why.is_empty() {
+            let why = crate::browser_view::clean(why);
             self.say(&format!("\x1b[2m{why}\x1b[0m\n")).await;
         }
         self.status(&format!(
@@ -346,12 +349,7 @@ impl Term {
                     if !answer.trim().eq_ignore_ascii_case("yes") {
                         return Err(String::from("Host key verification failed.").into());
                     }
-                    opts.host_key = match opts.host_key.clone() {
-                        HostKeyPolicy::Strict { known_hosts }
-                        | HostKeyPolicy::AcceptNew { known_hosts } => {
-                            HostKeyPolicy::AcceptNew { known_hosts }
-                        }
-                    };
+                    opts.host_key.accept(h.clone(), fingerprint);
                     self.say(&format!(
                         "Warning: Permanently added '{h}' to the list of known hosts.\n"
                     ))

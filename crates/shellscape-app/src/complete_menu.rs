@@ -7,8 +7,8 @@
 //! The menu only reads the screen and writes keystrokes, like the
 //! inline hint: the shell never knows it is there.
 
+use shellscape_core::CellWidth;
 use shellscape_core::{CellFlags, Rgb, ScreenSnapshot};
-use unicode_width::UnicodeWidthStr;
 
 use crate::complete::Candidates;
 use crate::overlay;
@@ -221,7 +221,7 @@ impl Menu {
                 ..CellFlags::default()
             };
             let row = (top_row + r) as u16;
-            fill(snap, row, col, width, row_bg);
+            overlay::fill(snap, row as usize, col, width, row_bg);
             let text = clip(label, width - 2);
             overlay::put_text(snap, row, (col + 1) as u16, &text, text_fg, flags);
             paint_bg(snap, row, col, width, row_bg);
@@ -230,7 +230,7 @@ impl Menu {
             && height > name_rows
         {
             let row = (top_row + name_rows) as u16;
-            fill(snap, row, col, width, box_bg);
+            overlay::fill(snap, row as usize, col, width, box_bg);
             let text = clip(&count, width - 2);
             overlay::put_text(
                 snap,
@@ -248,18 +248,6 @@ impl Menu {
             width: width as u16,
             rows: name_rows as u16,
         });
-    }
-}
-
-/// Blank cells with background `bg`.
-fn fill(snap: &mut ScreenSnapshot, row: u16, col: usize, width: usize, bg: Rgb) {
-    let cols = snap.cols as usize;
-    let base = row as usize * cols;
-    for c in col..(col + width).min(cols) {
-        let cell = &mut snap.cells[base + c];
-        cell.ch = ' ';
-        cell.bg = bg;
-        cell.flags = CellFlags::default();
     }
 }
 
