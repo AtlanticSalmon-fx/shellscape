@@ -1,4 +1,12 @@
-# Third-party data
+# Third-party data and programs
+
+## ConPTY (Windows installers only)
+
+`conpty.dll` and `OpenConsole.exe` are Microsoft's, from
+[Windows Terminal](https://github.com/microsoft/terminal) (MIT License,
+Copyright (c) Microsoft Corporation), unchanged. `scripts/fetch-conpty.sh`
+downloads them when the installers are built; the license text is in
+`packaging/windows/conpty-LICENSE.txt` and next to the installed files.
 
 ## Color schemes
 

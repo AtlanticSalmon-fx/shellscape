@@ -3,7 +3,7 @@
 mod integration;
 
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use shellscape_core::{Transport, TransportError, TransportKind, WindowSize};
@@ -34,13 +34,28 @@ fn pty_size(s: WindowSize) -> PtySize {
 }
 
 /// The process's working directory, unless it is `/` (what an app launched
-/// from Finder/Dock gets), in which case the user's home directory.
+/// from Finder/Dock gets) or, on Windows, a directory the Start menu or
+/// Explorer picked; then the user's home directory.
 fn default_cwd() -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok();
-    if cwd.as_deref().is_some_and(|p| p.parent().is_some()) {
+    if cwd
+        .as_deref()
+        .is_some_and(|p| p.parent().is_some() && !is_launcher_dir(p))
+    {
         return cwd;
     }
     home_dir().or(cwd)
+}
+
+/// Windows starts programs in their own folder (shortcuts, double click) or
+/// in the system folder, neither of which the user asked for.
+fn is_launcher_dir(cwd: &Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let exe = std::env::current_exe().ok();
+    let system = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32"));
+    exe.as_deref().and_then(Path::parent) == Some(cwd) || system.as_deref() == Some(cwd)
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -139,6 +154,10 @@ impl Transport for LocalPty {
 
     fn resize(&mut self, size: WindowSize) -> Result<(), TransportError> {
         self.master.resize(pty_size(size)).map_err(err)
+    }
+
+    fn redraws_on_resize(&self) -> bool {
+        cfg!(windows)
     }
 
     fn kill(&mut self) {

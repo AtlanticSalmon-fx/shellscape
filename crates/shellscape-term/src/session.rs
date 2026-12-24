@@ -117,6 +117,8 @@ struct State {
     /// it is up the main screen can't be read but still reflows on resize,
     /// so the blocks are re-placed from these once it comes back.
     alt_anchors: Option<Anchors>,
+    /// See `Transport::redraws_on_resize`.
+    redraws_on_resize: bool,
     /// The window was resized while the alternate screen was up.
     alt_resized: bool,
     /// Where typing starts at the current prompt (absolute line, column),
@@ -158,8 +160,10 @@ struct Anchors {
     marks: Vec<(BlockId, [Option<Anchor>; 3])>,
     /// Per main-screen image (same order as `State::images`): its top.
     images: Vec<Option<Anchor>>,
-    /// Logical lines in the main screen and scrollback at the time.
-    total: usize,
+    /// Where the cursor was. It stays on its text through a reflow, so it
+    /// tells how many lines dropped off the top (blank ones may also have
+    /// dropped off the bottom).
+    cursor: Option<Anchor>,
 }
 
 /// Most images kept per session, and their pixel data in bytes.
@@ -370,21 +374,22 @@ impl State {
         starts
     }
 
+    /// Where absolute line `abs` sits among the logical lines `starts`.
+    fn anchor(&self, starts: &[i64], abs: i64) -> Option<Anchor> {
+        if abs < self.evicted {
+            return None;
+        }
+        let logical = starts.partition_point(|&s| s <= abs).checked_sub(1)?;
+        Some(Anchor {
+            logical,
+            offset: (abs - starts[logical]) as usize * self.term.columns(),
+        })
+    }
+
     /// Record every block mark as an [`Anchor`], before a reflow.
     fn anchors(&self) -> Anchors {
         let starts = self.logical_starts();
-        let cols = self.term.columns();
-        let anchor = |abs: Option<i64>| {
-            let abs = abs?;
-            if abs < self.evicted {
-                return None;
-            }
-            let logical = starts.partition_point(|&s| s <= abs).checked_sub(1)?;
-            Some(Anchor {
-                logical,
-                offset: (abs - starts[logical]) as usize * cols,
-            })
-        };
+        let anchor = |abs: Option<i64>| self.anchor(&starts, abs?);
         Anchors {
             marks: self
                 .blocks
@@ -405,7 +410,7 @@ impl State {
                 .iter()
                 .map(|i| (!i.alt).then(|| anchor(Some(i.line))).flatten())
                 .collect(),
-            total: starts.len(),
+            cursor: anchor(Some(self.cursor_abs_line())),
         }
     }
 
@@ -418,7 +423,11 @@ impl State {
         }
         let cols = self.term.columns().max(1);
         let max = self.max_line();
-        let dropped = anchors.total.saturating_sub(starts.len());
+        let cursor = self.anchor(&starts, self.cursor_abs_line());
+        let dropped = match (anchors.cursor, cursor) {
+            (Some(before), Some(now)) => before.logical.saturating_sub(now.logical),
+            _ => 0,
+        };
         let line = |a: Anchor| {
             let Some(j) = a.logical.checked_sub(dropped) else {
                 return self.evicted;
@@ -464,17 +473,92 @@ impl State {
             return;
         }
         let reflows = cols != self.term.columns();
-        if reflows {
-            // The input start moves with the rewrap; the shell redraws
-            // its prompt and marks it again.
-            self.input_start = None;
+        let mut input = None;
+        if reflows && let Some((line, col)) = self.input_start.take() {
+            // The input start moves with the rewrap. A Unix shell redraws
+            // its prompt and marks it again; ConPTY's redraw has no marks.
+            if self.redraws_on_resize {
+                input = self.above_cursor(line).map(|a| (a, col));
+            }
         }
         let anchors = reflows.then(|| self.anchors());
+        let top = self
+            .redraws_on_resize
+            .then(|| self.above_cursor(self.live_top()))
+            .flatten();
         self.term.resize(Dims { cols, rows });
+        if let Some(top) = top {
+            self.keep_top(top);
+        }
         if let Some(a) = anchors {
             self.place(&a);
         }
+        if let Some((from_cursor, col)) = input {
+            let offset = from_cursor.offset + col;
+            self.input_start = self
+                .find_above_cursor(Anchor {
+                    offset,
+                    ..from_cursor
+                })
+                .map(|l| (l, offset % self.term.columns()));
+        }
         self.trim();
+    }
+
+    /// Absolute line `abs`, given by how many logical lines it is above the
+    /// cursor's: the cursor stays on its text through a reflow.
+    fn above_cursor(&self, abs: i64) -> Option<Anchor> {
+        let starts = self.logical_starts();
+        let at = self.anchor(&starts, abs)?;
+        let cursor = self.anchor(&starts, self.cursor_abs_line())?;
+        Some(Anchor {
+            logical: cursor.logical.checked_sub(at.logical)?,
+            offset: at.offset,
+        })
+    }
+
+    /// The absolute line an [`State::above_cursor`] anchor is on now;
+    /// `None` if it dropped off the top of the scrollback.
+    fn find_above_cursor(&self, a: Anchor) -> Option<i64> {
+        let starts = self.logical_starts();
+        let cursor = self.cursor_abs_line();
+        let l = self
+            .anchor(&starts, cursor)?
+            .logical
+            .checked_sub(a.logical)?;
+        let end = starts.get(l + 1).map_or(cursor, |&n| n - 1);
+        Some((starts[l] + (a.offset / self.term.columns()) as i64).min(end))
+    }
+
+    /// After a resize, lay the screen out like ConPTY does: the line that
+    /// was at the top stays there, and only scrolls away as far as needed
+    /// to keep the cursor on screen. (The emulator itself fills the screen
+    /// from the scrollback when there is room, and scrolls although there
+    /// are blank lines left at the bottom.)
+    ///
+    /// `old_top` comes from [`State::above_cursor`], before the resize.
+    fn keep_top(&mut self, old_top: Anchor) {
+        let (cols, rows) = (self.term.columns(), self.term.screen_lines());
+        let cursor = self.cursor_abs_line();
+        let old_top = self.find_above_cursor(old_top).unwrap_or(self.evicted);
+        let top = old_top.max(cursor - (rows as i64 - 1)).min(cursor);
+        let live = self.live_top();
+        if top < live {
+            // Grow into the scrollback, then drop the blank lines below.
+            let extra = (live - top) as usize;
+            self.term.resize(Dims {
+                cols,
+                rows: rows + extra,
+            });
+            self.term.resize(Dims { cols, rows });
+        } else if top > live {
+            let n = (top - live) as usize;
+            let grid = self.term.grid_mut();
+            grid.scroll_up(&(Line(0)..Line(rows as i32)), n);
+            grid.cursor.point.line -= n;
+            let saved = &mut grid.saved_cursor.point.line;
+            *saved = (*saved - n).max(Line(0));
+        }
     }
 
     fn prompt_input(&self) -> Option<PromptInput> {
@@ -775,6 +859,7 @@ impl TermSession {
             theme: config.theme,
             alt_anchors: None,
             alt_resized: false,
+            redraws_on_resize: transport.redraws_on_resize(),
             input_start: None,
             images: Vec::new(),
             cell: cell_px(config.size),

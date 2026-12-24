@@ -53,6 +53,14 @@ pub trait Transport: Send {
 
     fn resize(&mut self, size: WindowSize) -> Result<(), TransportError>;
 
+    /// Whether the other end redraws the whole screen after a resize, from
+    /// its own copy of it (Windows' ConPTY), instead of leaving old output
+    /// to the emulator. The emulator then has to lay out the screen the
+    /// same way, or the redraw lands on the wrong lines.
+    fn redraws_on_resize(&self) -> bool {
+        false
+    }
+
     /// Exit status of the child, if it has exited.
     fn try_wait(&mut self) -> Option<i32> {
         None
