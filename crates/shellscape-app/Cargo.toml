@@ -100,12 +100,19 @@ libs = ["libxkbcommon.so.0", "libxkbcommon-x11.so.0", "libxcb-xkb.so.1"]
 "/usr/lib/x86_64-linux-gnu/libxkbcommon-x11.so.0" = "usr/lib/libxkbcommon-x11.so.0"
 
 [package.metadata.packager.deb]
-# glibc of the build machine (ubuntu-22.04). wgpu loads Vulkan or EGL when it
-# starts.
+# glibc of the build machine (ubuntu-22.04). The others are loaded with dlopen
+# (winit, wgpu), so no tool can find them out: without libXcursor and friends
+# the program quits before it shows a window.
 depends = [
     "libc6 (>= 2.35)",
     "libgcc-s1",
     "libvulkan1 | libegl1",
+    "libwayland-client0",
+    "libwayland-egl1",
+    "libx11-6",
+    "libx11-xcb1",
+    "libxcursor1",
+    "libxi6",
     "libxkbcommon0",
     "libxkbcommon-x11-0",
 ]

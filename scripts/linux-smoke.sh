@@ -77,7 +77,8 @@ try_app() { # <name> <program> [arguments...]
     DISPLAY=$display import -window root "$dir/screen.png" || echo "  (no screenshot)"
     wait $pid || code=$?
     echo "----- $name log"
-    cat "$log" 2>/dev/null || cat "$dir/stdout.txt"
+    cat "$log" 2>/dev/null || true
+    grep -v ' INFO ' "$dir/stdout.txt" || true
     echo "-----"
     check "quits with exit code 0 (got $code)" test "$code" = 0
     check "no crash report" test -z "$(find "$dir" -maxdepth 1 -name 'crash-*.txt')"
