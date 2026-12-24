@@ -28,6 +28,7 @@ not_logged() { ! logged "$1"; }
 mnt=$(mktemp -d)
 hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mnt" >/dev/null
 trap 'hdiutil detach "$mnt" -force >/dev/null || true' EXIT
+check "the window offers the Applications folder to drop it on" test "$(readlink "$mnt/Applications")" = /Applications
 cp -R "$mnt/Shellscape.app" "$out/"
 app="$out/Shellscape.app"
 
@@ -78,3 +79,40 @@ check "a plugin runs" logged 'plugin .*: Notify'
 check "a second tab opens" logged 'dump: tabs=2 '
 check "the window splits" logged 'dump:   tab 1 pane 1 '
 rm -rf "$app"
+
+echo "== opened like from Finder, in a folder with a space and Chinese characters"
+dir="$out/测试 目录"
+mkdir -p "$dir"
+cp -R "$mnt/Shellscape.app" "$dir/"
+app="$dir/Shellscape.app"
+plist() { /usr/libexec/PlistBuddy -c "Print $1" "$app/Contents/Info.plist"; }
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)
+check "it says it is version $version" test "$(plist CFBundleShortVersionString)" = "$version"
+needs=$(vtool -show-build "$app/Contents/MacOS/shellscape" | awk '/minos|^ *version/ { print $2; exit }')
+echo "  runs on macOS $needs and later, says $(plist LSMinimumSystemVersion)"
+check "it runs on the oldest macOS it claims to" test "$(printf '%s\n' "$needs" "$(plist LSMinimumSystemVersion)" | sort -V | head -1)" = "$needs"
+rm -f "$log"
+# Its own state, or it restores the tabs of the run above.
+env -u SHELLSCAPE_SCRIPT open -n --env SHELLSCAPE_CONFIG="$SHELLSCAPE_CONFIG" --env SHELLSCAPE_LOG_DIR="$out" \
+    --env SHELLSCAPE_STATE_DIR="$out/state-finder" "$app"
+pid=
+for _ in $(seq 30); do
+    sleep 1
+    pid=$(pgrep -x shellscape || true)
+    [[ -n $pid ]] && [[ -f "$log" ]] && logged 'shell SessionId\(.*started' && break
+done
+sleep 3
+cat "$log"
+check "it starts" test -n "$pid"
+shell=$(pgrep -P "$pid" | head -1 || true)
+check "a shell runs in it" test -n "$shell"
+cwd=$(lsof -a -p "$shell" -d cwd -Fn | sed -n 's/^n//p')
+check "the shell starts in the home directory (got $cwd)" test "$cwd" = "$HOME"
+# Dragging a new version over a running one swaps the bundle under it.
+rm -rf "$app"
+cp -R "$mnt/Shellscape.app" "$dir/"
+check "the replaced bundle is sealed" codesign --verify --deep --strict "$app"
+check "the running copy survives being replaced" kill -0 "$pid"
+kill "$pid"
+for _ in $(seq 10); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+rm -rf "$dir"

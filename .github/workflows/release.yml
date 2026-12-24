@@ -13,6 +13,8 @@ on:
       - scripts/changelog-section.sh
       - scripts/windows-smoke.ps1
       - scripts/macos-smoke.sh
+      - scripts/linux-smoke.sh
+      - crates/shellscape-app/Cargo.toml
       - scripts/fetch-conpty.sh
       - .cargo/config.toml
   workflow_dispatch:
@@ -67,12 +69,11 @@ jobs:
           sudo apt-get update
           # libfuse2 runs linuxdeploy; the xkbcommon libs get bundled into the AppImage.
           sudo apt-get install -y libfuse2 libxkbcommon0 libxkbcommon-x11-0 libxcb-xkb1
-          # cargo-packager saves AppRun as 0764, which appimagetool now rejects;
-          # pre-place it with 0755 so the cached copy is used.
+          # cargo-packager's own AppRun breaks python and more in the shells
+          # we start; it uses ours when it is already in its cache.
           d="$HOME/.cache/.cargo-packager/AppImage"
           mkdir -p "$d"
-          curl -fsSL -o "$d/AppRun-x86_64" https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
-          chmod 755 "$d/AppRun-x86_64"
+          install -m 755 packaging/linux/AppRun "$d/AppRun-x86_64"
       - name: Install cargo-packager
         run: cargo install cargo-packager --locked --version ${{ env.CARGO_PACKAGER_VERSION }}
       - name: Build
@@ -101,11 +102,11 @@ jobs:
           done
           ls -la ../../../dist
           test -n "$(ls ../../../dist)"
-      # Install both installers, open the window, use the shell, uninstall.
+      # Install, upgrade and uninstall both installers, use the shell in them.
       - name: Try the installers on Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: scripts/windows-smoke.ps1 -Dist dist -Out smoke
       # Check the seal, open the window, use the shell. (The Intel build runs
       # under Rosetta here.)
@@ -113,8 +114,18 @@ jobs:
         if: runner.os == 'macOS'
         timeout-minutes: 10
         run: scripts/macos-smoke.sh dist/*.dmg smoke
+      # Install, open the window, use the shell, uninstall. Debian 12 is the
+      # oldest Debian the .deb supports.
+      - name: Try the .deb and .AppImage on Linux
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: |
+          scripts/linux-smoke.sh dist smoke/ubuntu
+          docker run --rm -v "$PWD:/src" -w /src debian:12 scripts/linux-smoke.sh dist smoke/debian
+          # The container's root made these, some readable by root only.
+          sudo chown -R "$(id -u)" smoke
       - uses: actions/upload-artifact@v7
-        if: always() && runner.os != 'Linux'
+        if: always()
         with:
           name: smoke-${{ matrix.target }}
           path: smoke/
