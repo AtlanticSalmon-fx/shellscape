@@ -32,7 +32,7 @@ pub enum SshError {
     #[error("connection to {0} timed out")]
     Timeout(String),
     /// The server's key is not in known_hosts. The UI should show the
-    /// fingerprint, ask, and reconnect with [`HostKeyPolicy::AcceptNew`].
+    /// fingerprint, ask, and reconnect after [`HostKeyPolicy::accept`].
     #[error("unknown host key for {host} ({fingerprint})")]
     HostKeyUnknown { host: String, fingerprint: String },
     /// The server's key differs from the one recorded: possible MITM.
@@ -83,9 +83,32 @@ pub enum HostKeyPolicy {
     /// Like `Strict`, but record unknown keys (OpenSSH's
     /// `StrictHostKeyChecking accept-new`). Changed keys still fail.
     AcceptNew { known_hosts: PathBuf },
+    /// Like `Strict`, but also accept and record exactly these unknown keys
+    /// (host as in [`SshError::HostKeyUnknown`], fingerprint): the ones the
+    /// user was shown and said yes to.
+    Accept {
+        known_hosts: PathBuf,
+        keys: Vec<(String, String)>,
+    },
 }
 
 impl HostKeyPolicy {
+    /// The user accepted this key of an unknown host. Any other key, of this
+    /// host or another one on the way there, still has to be asked about.
+    pub fn accept(&mut self, host: String, fingerprint: String) {
+        let accepted = (host, fingerprint);
+        match self {
+            HostKeyPolicy::Accept { keys, .. } => keys.push(accepted),
+            HostKeyPolicy::Strict { known_hosts } => {
+                *self = HostKeyPolicy::Accept {
+                    known_hosts: std::mem::take(known_hosts),
+                    keys: vec![accepted],
+                }
+            }
+            HostKeyPolicy::AcceptNew { .. } => {}
+        }
+    }
+
     /// `Strict` against `~/.ssh/known_hosts`.
     pub fn strict_default() -> Self {
         HostKeyPolicy::Strict {
@@ -174,6 +197,9 @@ fn collect_jumps(config: &SshConfig, spec: Option<&str>, out: &mut Vec<HostConfi
     }
 }
 
+/// Most output kept from a command run with [`SshClient::exec`].
+const MAX_EXEC_OUTPUT: usize = 64 << 20;
+
 /// Result of a remote command run with [`SshClient::exec`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExecOutput {
@@ -238,6 +264,13 @@ impl client::Handler for ClientHandler {
         let (path, accept_new) = match &self.policy {
             HostKeyPolicy::Strict { known_hosts } => (known_hosts, false),
             HostKeyPolicy::AcceptNew { known_hosts } => (known_hosts, true),
+            HostKeyPolicy::Accept { known_hosts, keys } => {
+                let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+                let accepted = keys
+                    .iter()
+                    .any(|(h, f)| *h == self.host && *f == fingerprint);
+                (known_hosts, accepted)
+            }
         };
         let verdict = match keys::check_known_hosts_path(&self.host, self.port, &key, path) {
             Ok(true) => Ok(()),
@@ -345,6 +378,14 @@ impl SshClient {
         let mut out = ExecOutput::default();
         while let Some(msg) = ch.wait().await {
             match msg {
+                ChannelMsg::Data { data } if out.stdout.len() + data.len() > MAX_EXEC_OUTPUT => {
+                    return Err(SshError::Protocol("too much output".into()));
+                }
+                ChannelMsg::ExtendedData { data, .. }
+                    if out.stderr.len() + data.len() > MAX_EXEC_OUTPUT =>
+                {
+                    return Err(SshError::Protocol("too much output".into()));
+                }
                 ChannelMsg::Data { data } => out.stdout.extend_from_slice(&data),
                 ChannelMsg::ExtendedData { data, ext: 1 } => out.stderr.extend_from_slice(&data),
                 ChannelMsg::ExitStatus { exit_status } => out.status = Some(exit_status),

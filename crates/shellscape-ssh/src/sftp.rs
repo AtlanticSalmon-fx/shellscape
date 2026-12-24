@@ -16,6 +16,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::client::{SshClient, SshError, runtime};
 
 const CHUNK: usize = 256 * 1024;
+/// Deepest folder tree walked. The server decides what is in a folder, so
+/// it could go on forever.
+const MAX_DEPTH: usize = 100;
 /// How long to wait for the SFTP subsystem to come up.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -100,6 +103,56 @@ pub fn remote_name(path: &str) -> &str {
         .rsplit('/')
         .next()
         .unwrap_or(path)
+}
+
+/// `name` from a remote listing as a file name for this machine. `None` for
+/// anything but a plain name: a listing must not lead out of the download
+/// folder.
+pub fn local_name(name: &str) -> Option<String> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+        return None;
+    }
+    if !cfg!(windows) {
+        return Some(name.to_owned());
+    }
+    Some(windows_name(name))
+}
+
+/// Fine on the server, special on Windows: separators, drives and streams
+/// (`:`), wildcards, trailing dots and device names.
+fn windows_name(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| match c {
+            '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    if out.ends_with(['.', ' ']) {
+        out.pop();
+        out.push('_');
+    }
+    let stem = out.split('.').next().unwrap_or("").trim_end();
+    let numbered = |p: &str| {
+        let rest = stem.get(3..).unwrap_or("");
+        stem.get(..3).is_some_and(|s| s.eq_ignore_ascii_case(p))
+            && rest.chars().count() == 1
+            && rest.contains([
+                '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '¹', '²', '³',
+            ])
+    };
+    let device = ["con", "prn", "aux", "nul", "conin$", "conout$"]
+        .iter()
+        .any(|d| stem.eq_ignore_ascii_case(d));
+    if device || numbered("com") || numbered("lpt") {
+        out.insert(0, '_');
+    }
+    out
+}
+
+fn too_deep(path: &str) -> SshError {
+    SshError::Sftp(format!("{path}: folders nested too deeply"))
 }
 
 fn kind_of(t: FileType) -> EntryKind {
@@ -258,9 +311,20 @@ impl RemoteFs {
 
     /// Remove a directory and everything in it.
     pub fn remove_all(&self, path: &str) -> Result<(), SshError> {
+        self.remove_tree(path, 0)
+    }
+
+    fn remove_tree(&self, path: &str, depth: usize) -> Result<(), SshError> {
+        if depth > MAX_DEPTH {
+            return Err(too_deep(path));
+        }
         for e in self.list(path)? {
+            // A name with a `/` would delete something somewhere else.
+            if e.name.contains('/') {
+                return Err(SshError::Sftp(format!("{path}: bad name {:?}", e.name)));
+            }
             if e.is_dir() {
-                self.remove_all(&e.path)?;
+                self.remove_tree(&e.path, depth + 1)?;
             } else {
                 self.remove_file(&e.path)?;
             }
@@ -283,29 +347,33 @@ impl RemoteFs {
         local: &Path,
         progress: &mut dyn FnMut(Progress) -> bool,
     ) -> Result<u64, SshError> {
-        let total = self.remote_size(remote)?;
+        let total = self.remote_size(remote, 0)?;
         let mut done = 0;
-        self.download_inner(remote, local, total, &mut done, progress)?;
+        self.download_inner(remote, local, total, &mut done, progress, 0)?;
         Ok(done)
     }
 
-    fn remote_size(&self, path: &str) -> Result<u64, SshError> {
+    fn remote_size(&self, path: &str, depth: usize) -> Result<u64, SshError> {
+        if depth > MAX_DEPTH {
+            return Err(too_deep(path));
+        }
         let Some(e) = self.stat(path)? else {
             return Err(SshError::Sftp(format!("{path}: no such file")));
         };
         if !e.is_dir() {
             return Ok(e.size);
         }
-        let mut sum = 0;
+        let mut sum: u64 = 0;
         for c in self.list(path)? {
-            sum += match c.kind {
-                EntryKind::Dir => self.remote_size(&c.path)?,
+            let size = match c.kind {
+                EntryKind::Dir => self.remote_size(&c.path, depth + 1)?,
                 EntryKind::Symlink => self.stat(&c.path)?.map_or(0, |t| {
                     // Symlinked dirs are not followed (avoid loops).
                     if t.is_dir() { 0 } else { t.size }
                 }),
                 _ => c.size,
             };
+            sum = sum.saturating_add(size);
         }
         Ok(sum)
     }
@@ -317,20 +385,28 @@ impl RemoteFs {
         total: u64,
         done: &mut u64,
         progress: &mut dyn FnMut(Progress) -> bool,
+        depth: usize,
     ) -> Result<(), SshError> {
+        if depth > MAX_DEPTH {
+            return Err(too_deep(remote));
+        }
         let meta = self
             .stat(remote)?
             .ok_or_else(|| SshError::Sftp(format!("{remote}: no such file")))?;
         if meta.is_dir() {
+            let entries = self.list(remote)?;
             std::fs::create_dir_all(local).map_err(local_err(local))?;
-            for e in self.list(remote)? {
-                let target = local.join(&e.name);
+            for e in entries {
+                let Some(name) = local_name(&e.name) else {
+                    return Err(SshError::Sftp(format!("{remote}: bad name {:?}", e.name)));
+                };
+                let target = local.join(name);
                 let is_dir_link =
                     e.kind == EntryKind::Symlink && self.stat(&e.path)?.is_some_and(|t| t.is_dir());
                 if is_dir_link {
                     continue;
                 }
-                self.download_inner(&e.path, &target, total, done, progress)?;
+                self.download_inner(&e.path, &target, total, done, progress, depth + 1)?;
             }
             return Ok(());
         }
@@ -468,6 +544,26 @@ fn local_size(p: &Path) -> Result<u64, SshError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_for_this_machine() {
+        for bad in ["", ".", "..", "../x", "/etc/passwd", "a/b", "a\0"] {
+            assert_eq!(local_name(bad), None, "{bad:?}");
+        }
+        assert!(local_name("报告 (1).pdf").is_some());
+        for (name, expected) in [
+            ("..\\..\\x.bat", ".._.._x.bat"),
+            ("C:x", "C_x"),
+            ("notes.txt:hidden", "notes.txt_hidden"),
+            ("nul", "_nul"),
+            ("COM1.txt", "_COM1.txt"),
+            ("common.txt", "common.txt"),
+            ("x. ", "x._"),
+            ("报告.pdf", "报告.pdf"),
+        ] {
+            assert_eq!(windows_name(name), expected);
+        }
+    }
 
     #[test]
     fn path_helpers() {

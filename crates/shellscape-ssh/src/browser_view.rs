@@ -462,7 +462,11 @@ impl Browser {
         let cols = size.cols.max(10) as usize;
         let rows = size.rows.max(4) as usize;
         let mut lines: Vec<String> = Vec::new();
-        let title = format!(" {}{}", self.cwd, if self.loading { "  …" } else { "" });
+        let title = format!(
+            " {}{}",
+            clean(&self.cwd),
+            if self.loading { "  …" } else { "" }
+        );
         lines.push(format!("\x1b[7m{}\x1b[0m", pad(&title, cols)));
 
         let preview_rows = match &self.preview {
@@ -489,10 +493,11 @@ impl Browser {
             } else {
                 human_bytes(e.size as f64)
             };
+            let name = clean(&e.name);
             let name = match e.kind {
-                EntryKind::Dir => format!("{}/", e.name),
-                EntryKind::Symlink => format!("{} ↪", e.name),
-                _ => e.name.clone(),
+                EntryKind::Dir => format!("{name}/"),
+                EntryKind::Symlink => format!("{name} ↪"),
+                _ => name,
             };
             let body = format!(
                 "{mark} {color}{}\x1b[0m {:>7}  {}",
@@ -513,14 +518,10 @@ impl Browser {
                 lines.push(String::new());
             }
             image_row = Some(lines.len() + 2);
+            let name = format!("── {} ", clean(crate::sftp::remote_name(path)));
             lines.push(format!(
                 "\x1b[90m{}\x1b[0m",
-                fit(&format!("── {} ", crate::sftp::remote_name(path)), cols)
-                    + &"─".repeat(
-                        cols.saturating_sub(
-                            format!("── {} ", crate::sftp::remote_name(path)).width()
-                        )
-                    )
+                fit(&name, cols) + &"─".repeat(cols.saturating_sub(name.width()))
             ));
             for l in text.iter().take(preview_rows.saturating_sub(1)) {
                 lines.push(l.clone());
@@ -546,21 +547,22 @@ impl Browser {
         let foot = if let Some(p) = &self.prompt {
             match p {
                 Prompt::Delete { name, dir, .. } => format!(
-                    " \x1b[33m删除{} {name}？\x1b[0m\x1b[90m y 确定，其他键取消",
+                    " \x1b[33m删除{} {}？\x1b[0m\x1b[90m y 确定，其他键取消",
                     if *dir {
                         "文件夹（含里面所有文件）"
                     } else {
                         ""
-                    }
+                    },
+                    clean(name)
                 ),
-                Prompt::Rename { input, .. } => field(" 重命名为：", input),
-                Prompt::Mkdir { input } => field(" 新文件夹名：", input),
+                Prompt::Rename { input, .. } => field(" 重命名为：", &clean(input)),
+                Prompt::Mkdir { input } => field(" 新文件夹名：", &clean(input)),
             }
         } else if self.status.is_empty() {
             " ↑↓ 选择 · Enter 打开 · ← 上一级 · d 下载 · x 取消 · o 显示下载 · D 删除 · R 重命名 · n 新文件夹 · . 隐藏 · r 刷新 · q 关闭"
                 .to_string()
         } else {
-            format!(" {}", self.status)
+            format!(" {}", clean(&self.status))
         };
         out.push_str(&format!("\x1b[90m{}\x1b[0m\x1b[K", clip_ansi(&foot, cols)));
         if let (Some(img), Some(row)) = (&mut self.image, image_row) {
@@ -630,6 +632,14 @@ fn fit(s: &str, width: usize) -> String {
         out.push(c);
     }
     out
+}
+
+/// Text from the server (names, error messages) without control characters,
+/// which could otherwise act as escape sequences in the pane.
+pub(crate) fn clean(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .collect()
 }
 
 fn pad(s: &str, width: usize) -> String {
@@ -911,6 +921,10 @@ fn io_worker(
             }
             Job::Download(path) => {
                 let name = crate::sftp::remote_name(&path).to_string();
+                let Some(name) = crate::sftp::local_name(&name) else {
+                    let _ = back.send(Msg::Status(format!("下载不了：文件名 {name:?} 不正常")));
+                    continue;
+                };
                 let _ = std::fs::create_dir_all(&downloads);
                 let target = unique_local_path(&downloads, &name);
                 let transfer =

@@ -218,7 +218,9 @@ impl Line {
                 out.push_str(&s.style);
             }
             out.push('m');
-            out.push_str(&s.text);
+            // The text comes from the file: it must not hold sequences of
+            // its own (a Markdown file with an ESC in it, say).
+            out.extend(s.text.chars().filter(|c| !c.is_control()));
         }
         if let Some(fill) = &self.fill {
             let pad = width.saturating_sub(self.width());
@@ -231,8 +233,10 @@ impl Line {
 
 /// `s` cut to `width` cells, with `…` when cut.
 pub fn fit(s: &str, width: usize) -> String {
+    // Titles hold file names, which may contain anything.
+    let s: String = s.chars().filter(|c| !c.is_control()).collect();
     if s.width() <= width {
-        return s.to_string();
+        return s;
     }
     let mut out = String::new();
     let mut w = 0;
