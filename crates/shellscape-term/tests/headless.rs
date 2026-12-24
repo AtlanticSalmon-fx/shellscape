@@ -557,3 +557,41 @@ fn prompt_input_is_what_follows_the_input_mark() {
     let s = run_to_exit(r"printf '\033]133;A\007$ ls'");
     assert_eq!(s.prompt_input(), None);
 }
+
+#[test]
+fn output_longer_than_the_scrollback_can_be_read() {
+    // 5000 lines into a 100-line scrollback: most of the block is gone.
+    let session = run_with_scrollback(
+        r#"printf '\033]133;A\007$ '; printf '\033]133;C\007\n'; seq 1 5000; printf '\033]133;D;0\007'"#,
+        100,
+    );
+    let b = session.blocks()[0].clone();
+    assert!(b.output_line.unwrap() < session.oldest_line());
+
+    let text = session.block_output(b.id).expect("the lines that are left");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.last(), Some(&"5000"));
+    assert!((100..=105).contains(&lines.len()), "{} lines", lines.len());
+
+    session.select_block_output(b.id);
+    let selected = session.selection_text().expect("selected");
+    assert_eq!(selected.trim_end(), text);
+
+    // Folded, it is one row; unfolding shows the text again.
+    assert!(session.set_folded(b.id, true));
+    session.snapshot();
+    assert!(session.set_folded(b.id, false));
+    assert!(session.snapshot().text().contains("5000"));
+}
+
+#[test]
+fn a_block_that_left_the_scrollback_has_no_output() {
+    let session = run_with_scrollback(
+        r#"printf '\033]133;A\007$ '; printf '\033]133;C\007\n'; echo old; printf '\033]133;D;0\007'; seq 1 5000"#,
+        100,
+    );
+    let id = session.blocks()[0].id;
+    assert_eq!(session.block_output(id).as_deref(), Some(""));
+    session.select_block_output(id);
+    assert_eq!(session.selection_text(), None);
+}

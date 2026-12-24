@@ -272,6 +272,10 @@ impl Pane {
 
     /// Check newly finished blocks for tabular output (once per block).
     fn scan_tables(&mut self) {
+        // The output can't be read now; look again afterwards.
+        if self.session.mouse_mode().alt_screen {
+            return;
+        }
         for b in self.session.blocks() {
             if !matches!(b.state, BlockState::Finished { .. }) || self.tables.contains_key(&b.id) {
                 continue;
@@ -279,6 +283,8 @@ impl Pane {
             let found = self
                 .session
                 .block_output(b.id)
+                // Without its first lines (the header) it is no table.
+                .filter(|_| b.output_line >= Some(self.session.oldest_line()))
                 .and_then(|out| table::detect(&b, &out, &self.plugins));
             if let Some(t) = &found {
                 log::info!(

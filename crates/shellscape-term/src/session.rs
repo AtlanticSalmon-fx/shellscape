@@ -693,7 +693,7 @@ impl State {
         let row = (at.row as usize).min(sources.len().saturating_sub(1));
         let abs = match sources.get(row) {
             Some(RowSource::Line(l)) => *l,
-            Some(RowSource::Fold { end, .. }) => end - 1,
+            Some(RowSource::Fold { end, .. }) => (end - 1).min(self.max_line()),
             _ => self.max_line(),
         };
         let col = (at.col as usize).min(self.term.columns().saturating_sub(1));
@@ -1261,8 +1261,15 @@ impl Session for TermSession {
 
     fn block_output(&self, id: BlockId) -> Option<String> {
         let st = self.state.lock().unwrap();
+        // The blocks' lines are on the main screen.
+        if st.term.mode().contains(TermMode::ALT_SCREEN) {
+            return None;
+        }
         let b = st.blocks.iter().find(|b| b.id == id)?;
-        let (start, end) = (b.output_line?, b.end_line?);
+        // Output longer than the scrollback: only what is left of it can be
+        // read.
+        let start = b.output_line?.max(st.evicted);
+        let end = b.end_line?.min(st.max_line() + 1);
         if end <= start {
             return Some(String::new());
         }
@@ -1274,12 +1281,20 @@ impl Session for TermSession {
         Some(text.trim_end_matches('\n').to_string())
     }
 
+    fn oldest_line(&self) -> i64 {
+        self.state.lock().unwrap().evicted
+    }
+
     fn select_block_output(&self, id: BlockId) {
         let mut st = self.state.lock().unwrap();
+        if st.term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
         let Some(b) = st.blocks.iter().find(|b| b.id == id).cloned() else {
             return;
         };
         let Some(start) = b.output_line else { return };
+        let start = start.max(st.evicted);
         let end = b.end_line.unwrap_or_else(|| st.cursor_abs_line() + 1);
         if end <= start {
             return;
