@@ -356,7 +356,14 @@ impl Pane {
                 }
                 // Ctrl+U clears anything half-typed at the prompt.
                 self.session.scroll(i32::MIN / 2);
-                let _ = self.session.write(format!("\x15{cmd}\r").as_bytes());
+                let cmd = if cfg!(windows) && self.remote.is_none() {
+                    clipboard::powershell_quotes(&cmd)
+                } else {
+                    cmd
+                };
+                let _ = self.session.write(b"\x15");
+                self.type_text(&cmd);
+                let _ = self.session.write(b"\r");
                 self.table = None;
             }
             ActionKind::Copy(text) => {
@@ -410,7 +417,7 @@ impl Pane {
             }
             ActionKind::Open(name) => {
                 let msg = match self.resolve_path(&name) {
-                    Some(path) => match open_path(&path) {
+                    Some(path) => match links::open_file(&path) {
                         Ok(()) => format!("已打开：{}", path.display()),
                         Err(e) => format!("打开失败：{e}"),
                     },
@@ -439,7 +446,7 @@ impl Pane {
             }
         }
         let path = base.join(expand_home(name));
-        path.exists().then_some(path)
+        (!links::on_network(&path) && path.exists()).then_some(path)
     }
 
     fn toggle_fold(&self, id: BlockId, folded: bool) {
@@ -455,6 +462,12 @@ impl Pane {
         }
         let bytes = clipboard::encode_paste(&text, self.session.bracketed_paste_mode());
         self.session.scroll(i32::MIN / 2);
+        let _ = self.session.write(&bytes);
+    }
+
+    /// Put text at the prompt without running it.
+    fn type_text(&self, text: &str) {
+        let bytes = clipboard::encode_typed(text, self.session.bracketed_paste_mode());
         let _ = self.session.write(&bytes);
     }
 
@@ -495,20 +508,6 @@ fn expand_home(p: &str) -> std::path::PathBuf {
         _ if p == "~" => dirs_home().unwrap_or_default().into(),
         _ => p.into(),
     }
-}
-
-/// Open a file or folder with the system's default app.
-pub(crate) fn open_path(path: &std::path::Path) -> std::io::Result<()> {
-    let mut cmd = if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
-    } else if cfg!(windows) {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", ""]);
-        c
-    } else {
-        std::process::Command::new("xdg-open")
-    };
-    cmd.arg(path).spawn().map(|_| ())
 }
 
 /// "vim" while `vim notes.md` runs; "~" or "src" at a prompt.
@@ -1060,7 +1059,10 @@ impl Frontend {
             menu_model::CTX_RERUN => {
                 if let Some(cmd) = &block.command {
                     pane.session.scroll(i32::MIN / 2);
-                    let _ = pane.session.write(format!("{cmd}\r").as_bytes());
+                    let bracketed = cmd.contains('\n') && pane.session.bracketed_paste_mode();
+                    let mut bytes = clipboard::encode_paste(cmd, bracketed);
+                    bytes.push(b'\r');
+                    let _ = pane.session.write(&bytes);
                 }
             }
             _ => {}
@@ -1242,8 +1244,8 @@ impl Frontend {
             let n = input.text.trim_end().chars().count();
             bytes.extend(std::iter::repeat_n(0x7f, n));
         }
-        bytes.extend_from_slice(cmd.as_bytes());
         let _ = pane.session.write(&bytes);
+        pane.type_text(cmd);
     }
 
     /// The first-launch tour (see `welcome`).
@@ -1268,8 +1270,11 @@ impl Frontend {
             self.window.focus_window();
             return;
         }
-        let session = &pane.session;
-        let _ = session.write(format!("{} ", clipboard::shell_quote(path)).as_bytes());
+        let mut path = clipboard::shell_quote(path);
+        if cfg!(windows) {
+            path = clipboard::powershell_quotes(&path);
+        }
+        pane.type_text(&format!("{path} "));
         self.window.focus_window();
     }
 
@@ -2185,7 +2190,7 @@ impl App {
                 // Typed at the prompt, not run: the user can still edit it.
                 let pane = ui.focused();
                 pane.session.scroll(i32::MIN / 2);
-                let _ = pane.session.write(cmd.as_bytes());
+                pane.type_text(cmd);
                 return;
             }
             if let Some(step) = welcome::step(&id) {
@@ -2381,7 +2386,7 @@ impl App {
         log::info!("completion: {:?}", menu.label(i));
         pane.session.scroll(i32::MIN / 2);
         pane.session.clear_selection();
-        let _ = pane.session.write(text.as_bytes());
+        pane.type_text(&text);
         // Until the shell echoes it, the old input would bring the menu back.
         ui.completion_closed = Some((id, menu.typed));
         ui.window.request_redraw();
@@ -2442,7 +2447,7 @@ impl App {
             return false;
         };
         pane.session.scroll(i32::MIN / 2);
-        let _ = pane.session.write(rest.as_bytes());
+        pane.type_text(&rest);
         true
     }
 
@@ -3510,7 +3515,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::TypeInto(id, text) => {
                 if let Some(p) = self.ui.as_ref().and_then(|ui| ui.panes.get(&id)) {
-                    let _ = p.session.write(text.as_bytes());
+                    p.type_text(&text);
                 }
                 return;
             }

@@ -105,6 +105,10 @@ impl History {
         if cmd.starts_with(' ') || cmd.trim().is_empty() {
             return false;
         }
+        // Nothing a person typed: keys, not text, when put at the prompt.
+        if cmd.contains(|c: char| c.is_control() && !matches!(c, '\n' | '\t')) {
+            return false;
+        }
         let entry = Entry {
             cmd: cmd.trim_end().to_owned(),
             cwd,
@@ -137,15 +141,16 @@ impl History {
                     text.push('\n');
                 }
                 let tmp = path.with_extension("jsonl.tmp");
-                std::fs::write(&tmp, text)?;
+                let _ = std::fs::remove_file(&tmp);
+                private(std::fs::OpenOptions::new().write(true).create_new(true))
+                    .open(&tmp)?
+                    .write_all(text.as_bytes())?;
                 std::fs::rename(&tmp, path)?;
                 self.lines = self.entries.len();
                 return Ok(());
             }
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)?;
+            let mut f =
+                private(std::fs::OpenOptions::new().create(true).append(true)).open(path)?;
             writeln!(f, "{}", serde_json::to_string(entry)?)?;
             self.lines += 1;
             Ok(())
@@ -245,6 +250,13 @@ fn ago(secs: u64) -> String {
         3600..86400 => format!("{} 小时前", secs / 3600),
         _ => format!("{} 天前", secs / 86400),
     }
+}
+
+/// Commands may hold passwords: a new history file is for its user only.
+fn private(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(options, 0o600);
+    options
 }
 
 #[cfg(test)]
@@ -363,5 +375,28 @@ mod tests {
         let back = History::from_lines(&text);
         assert_eq!(back.entries, h.entries);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_typed_text_is_kept_and_only_for_the_user() {
+        let dir = std::env::temp_dir().join(format!("ss-history-{}", std::process::id()));
+        let path = dir.join("history.jsonl");
+        let mut h = History {
+            path: Some(path.clone()),
+            ..History::from_lines("")
+        };
+        assert!(!h.add("ls\x03evil", None, None, None));
+        assert!(!h.add("ls \u{9b}201~", None, None, None));
+        assert!(h.add("for i in 1; do\n\techo\ndone", None, None, None));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&path), 0o600);
+            h.lines = COMPACT_AT;
+            assert!(h.add("ls", None, None, None));
+            assert_eq!(mode(&path), 0o600);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
