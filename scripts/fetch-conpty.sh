@@ -21,7 +21,13 @@ curl -fsSL --retry 3 -o "$tmp/conpty.zip" \
     "https://api.nuget.org/v3-flatcontainer/$name/$version/$name.$version.nupkg"
 echo "$sha256  $tmp/conpty.zip" | sha256sum -c -
 mkdir -p "$out"
-unzip -joq "$tmp/conpty.zip" runtimes/win-x64/native/conpty.dll \
-    build/native/runtimes/x64/OpenConsole.exe -d "$out"
+files=(runtimes/win-x64/native/conpty.dll build/native/runtimes/x64/OpenConsole.exe)
+if command -v unzip >/dev/null; then
+    unzip -q "$tmp/conpty.zip" "${files[@]}" -d "$tmp"
+else
+    # Git Bash has no unzip, but Windows' own tar reads zip files.
+    (cd "$tmp" && "$SYSTEMROOT/System32/tar.exe" -xf conpty.zip "${files[@]}")
+fi
+cp "${files[@]/#/$tmp/}" "$out/"
 cp "$root/packaging/windows/conpty-LICENSE.txt" "$out/"
 ls -l "$out"
