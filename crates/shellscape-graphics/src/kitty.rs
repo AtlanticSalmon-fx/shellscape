@@ -8,6 +8,7 @@
 //! get an error reply.
 
 use std::io::Read;
+use std::path::Path;
 
 use base64::Engine;
 
@@ -136,6 +137,24 @@ impl Assembler {
     }
 }
 
+/// A file named for this protocol that really is in a temporary folder
+/// (`..` and links resolved).
+fn is_protocol_temp_file(path: &Path) -> bool {
+    let named = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.contains("tty-graphics-protocol"));
+    let Some(folder) = path.parent().and_then(|p| p.canonicalize().ok()) else {
+        return false;
+    };
+    let temp = [std::env::temp_dir(), "/tmp".into(), "/dev/shm".into()];
+    named
+        && temp
+            .iter()
+            .filter_map(|t| t.canonicalize().ok())
+            .any(|t| folder.starts_with(t))
+}
+
 /// The image data of a transmit command, as a bitmap.
 ///
 /// `allow_files` permits the file mediums (`t=f`, `t=t`); turn it off for
@@ -152,14 +171,14 @@ pub fn bitmap(cmd: &Command, allow_files: bool) -> Result<Bitmap, Error> {
         'f' | 't' => {
             let path = String::from_utf8(cmd.payload.clone())
                 .map_err(|_| Error::Invalid("file name".into()))?;
+            // Merely looking at a network path makes Windows send the user's
+            // credentials there.
+            if cfg!(windows) && path.starts_with(['/', '\\']) {
+                return Err(Error::Invalid("file name".into()));
+            }
             // Temp files must look like ones made for this protocol, so a
             // program can't make us delete arbitrary files.
-            if cmd.medium == 't'
-                && (!path.contains("tty-graphics-protocol")
-                    || !std::path::Path::new(&path).starts_with(std::env::temp_dir())
-                        && !path.starts_with("/tmp/")
-                        && !path.starts_with("/dev/shm/"))
-            {
+            if cmd.medium == 't' && !is_protocol_temp_file(Path::new(&path)) {
                 return Err(Error::Invalid("temp file name".into()));
             }
             // Only plain files of a sane size (not /dev/zero, not a FIFO).
@@ -229,18 +248,21 @@ pub fn bitmap(cmd: &Command, allow_files: bool) -> Result<Bitmap, Error> {
 
 /// The reply a program waits for, or `None` when it asked for quiet (or
 /// gave no id/number to reply to).
+///
+/// It arrives as if typed, possibly at a shell prompt, so it only ever holds
+/// numbers and fixed words, never text taken from the command.
 pub fn reply(cmd: &Command, id: u32, result: &Result<(), Error>) -> Option<Vec<u8>> {
     if cmd.id == 0 && cmd.number == 0 {
         return None;
     }
     let msg = match result {
         Ok(()) if cmd.quiet >= 1 => return None,
-        Ok(()) => "OK".to_string(),
+        Ok(()) => "OK",
         Err(_) if cmd.quiet >= 2 => return None,
-        Err(Error::Unsupported(m)) => format!("ENOTSUP:{m}"),
-        Err(Error::TooLarge) => "EFBIG:image too large".into(),
-        Err(Error::Decode(m)) => format!("EBADF:{m}"),
-        Err(Error::Invalid(m)) => format!("EINVAL:{m}"),
+        Err(Error::Unsupported(_)) => "ENOTSUP:not supported",
+        Err(Error::TooLarge) => "EFBIG:image too large",
+        Err(Error::Decode(_)) => "EBADF:cannot decode the image",
+        Err(Error::Invalid(_)) => "EINVAL:invalid command or file",
     };
     let mut keys = format!("i={id}");
     if cmd.number != 0 {
@@ -270,6 +292,45 @@ mod tests {
         let bm = bitmap(&cmd, true).unwrap();
         assert_eq!((bm.width, bm.height), (5, 4));
         assert_eq!(reply(&cmd, 7, &Ok(())).unwrap(), b"\x1b_Gi=7;OK\x1b\\");
+    }
+
+    #[test]
+    fn replies_hold_nothing_from_the_command() {
+        let mut a = Assembler::default();
+        for keys in ["a=q,i=1,t=f", "a=T,i=1,t=t", "a=q,i=1,t=\r", "a=q,i=1,o=\r"] {
+            let apc = format!("G{keys};{}", b64(b"/no/such\rmarker\n"));
+            let cmd = a.feed(apc.as_bytes()).unwrap().unwrap();
+            let r = bitmap(&cmd, true).map(|_| ());
+            assert!(r.is_err(), "{keys:?}");
+            let text = String::from_utf8(reply(&cmd, 1, &r).unwrap()).unwrap();
+            let text = text.strip_prefix("\x1b_Gi=1;").unwrap();
+            let text = text.strip_suffix("\x1b\\").unwrap();
+            assert!(!text.contains(char::is_control), "{text:?}");
+            assert!(!text.contains("marker"), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn only_protocol_temp_files_are_deleted() {
+        let dir = std::env::temp_dir().join(format!("ss-kitty-{}", std::process::id()));
+        let trap = dir.join("tty-graphics-protocol");
+        std::fs::create_dir_all(&trap).unwrap();
+        let sent = dir.join("tty-graphics-protocol-1.png");
+        let other = dir.join("precious.png");
+        for f in [&sent, &other] {
+            std::fs::write(f, png(1, 1)).unwrap();
+        }
+        let load = |p: &Path| {
+            let path = b64(p.to_str().unwrap().as_bytes());
+            let apc = format!("Ga=T,f=100,t=t;{path}");
+            let cmd = Assembler::default().feed(apc.as_bytes()).unwrap().unwrap();
+            bitmap(&cmd, true)
+        };
+        assert!(load(&trap.join("../precious.png")).is_err());
+        assert!(other.exists());
+        assert!(load(&sent).is_ok());
+        assert!(!sent.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -114,11 +114,17 @@ pub fn decode(params: &[u8], data: &[u8], background: [u8; 3]) -> Result<Bitmap,
                 if let Some(&ch) = data.get(i)
                     && (0x3f..=0x7e).contains(&ch)
                 {
-                    let bits = ch - 0x3f;
-                    for _ in 0..n {
-                        paint(x, y, bits, palette[color], &mut px)?;
-                        x += 1;
+                    // Even an unpainted run makes the image that wide.
+                    if (x as u64).saturating_add(n as u64) > MAX_PIXELS {
+                        return Err(Error::TooLarge);
                     }
+                    let bits = ch - 0x3f;
+                    if bits != 0 {
+                        for x in x..x + n {
+                            paint(x, y, bits, palette[color], &mut px)?;
+                        }
+                    }
+                    x += n;
                     width = width.max(x);
                     i += 1;
                 }
@@ -204,6 +210,21 @@ mod tests {
     fn at(b: &Bitmap, x: u32, y: u32) -> [u8; 4] {
         let i = ((y * b.width + x) * 4) as usize;
         b.rgba[i..i + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn absurd_repeats_end_at_once() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // `?` paints nothing, so no pixel check stops the repeat.
+            for data in [&b"!18446744073709551615?"[..], b"?!9999999999999?"] {
+                let _ = tx.send(decode(b"", data, [0; 3]));
+            }
+        });
+        for _ in 0..2 {
+            let r = rx.recv_timeout(std::time::Duration::from_secs(5));
+            assert_eq!(r.expect("still looping"), Err(Error::TooLarge));
+        }
     }
 
     #[test]
