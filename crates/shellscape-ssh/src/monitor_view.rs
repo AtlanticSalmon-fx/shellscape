@@ -126,6 +126,10 @@ impl Transport for MonitorPane {
     fn try_wait(&mut self) -> Option<i32> {
         *self.exit.lock().unwrap()
     }
+
+    fn kill(&mut self) {
+        let _ = self.tx.send(Msg::Quit);
+    }
 }
 
 struct PaneReader {
