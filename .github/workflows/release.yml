@@ -122,6 +122,8 @@ jobs:
         run: |
           scripts/linux-smoke.sh dist smoke/ubuntu
           docker run --rm -v "$PWD:/src" -w /src debian:12 scripts/linux-smoke.sh dist smoke/debian
+          # The container's root made these, some readable by root only.
+          sudo chown -R "$(id -u)" smoke
       - uses: actions/upload-artifact@v7
         if: always()
         with:
