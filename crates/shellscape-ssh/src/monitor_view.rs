@@ -10,8 +10,9 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use shellscape_core::CellWidth;
 use shellscape_core::{Transport, TransportError, TransportKind, WindowSize};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 use crate::client::{SshClient, SshError};
 use crate::monitor::{Monitor, Snapshot};

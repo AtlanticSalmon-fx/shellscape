@@ -1448,7 +1448,7 @@ impl Frontend {
                 };
                 pane.chips = blocks::draw_cards(&mut snap, &blocks, &ctx, |b| {
                     if pane.has_table(b) {
-                        unicode_width::UnicodeWidthStr::width(table::BADGE) + 1
+                        shellscape_core::CellWidth::width(table::BADGE) + 1
                     } else {
                         0
                     }

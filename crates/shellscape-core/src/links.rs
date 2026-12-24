@@ -52,7 +52,7 @@ pub fn link_at(snap: &ScreenSnapshot, row: u16, col: u16) -> Option<LinkHit> {
     }
     let (rows, text, map) = logical_line(snap, row);
     // Char index of the pointer in `text`.
-    let at = map.iter().position(|&(r, c)| r == row && c >= col)?;
+    let at = map.iter().rposition(|&(r, c)| r == row && c <= col)?;
     if let Some(hit) = osc8_at(snap, &rows, row, col) {
         return Some(hit);
     }
@@ -60,7 +60,7 @@ pub fn link_at(snap: &ScreenSnapshot, row: u16, col: u16) -> Option<LinkHit> {
     let (start, end, target) = url_at(&chars, at).or_else(|| path_at(&chars, at))?;
     Some(LinkHit {
         target,
-        spans: spans(&map, start, end),
+        spans: spans(snap, &map, start, end),
     })
 }
 
@@ -88,11 +88,13 @@ fn logical_line(snap: &ScreenSnapshot, row: u16) -> (Vec<u16>, String, Vec<(u16,
     let mut map = Vec::new();
     for &r in &rows {
         for (c, cell) in snap.row(r).iter().enumerate() {
-            if cell.flags.wide_spacer {
+            if cell.flags.wide_spacer || cell.flags.leading_spacer {
                 continue;
             }
-            text.push(cell.ch);
-            map.push((r, c as u16));
+            for ch in std::iter::once(cell.ch).chain(snap.marks_of(cell).chars()) {
+                text.push(ch);
+                map.push((r, c as u16));
+            }
         }
     }
     (rows, text, map)
@@ -131,17 +133,27 @@ fn osc8_at(snap: &ScreenSnapshot, rows: &[u16], row: u16, col: u16) -> Option<Li
     };
     Some(LinkHit {
         target,
-        spans: spans(&cells, s, e),
+        spans: spans(snap, &cells, s, e),
     })
 }
 
 /// Group chars `start..end` of a line into per-row cell spans.
-fn spans(map: &[(u16, u16)], start: usize, end: usize) -> Vec<(u16, u16, u16)> {
+fn spans(
+    snap: &ScreenSnapshot,
+    map: &[(u16, u16)],
+    start: usize,
+    end: usize,
+) -> Vec<(u16, u16, u16)> {
     let mut out: Vec<(u16, u16, u16)> = Vec::new();
     for &(r, c) in &map[start..end] {
+        let wide = snap
+            .row(r)
+            .get(c as usize + 1)
+            .is_some_and(|n| n.flags.wide_spacer);
+        let past = c + 1 + u16::from(wide);
         match out.last_mut() {
-            Some(s) if s.0 == r => s.2 = c + 1,
-            _ => out.push((r, c, c + 1)),
+            Some(s) if s.0 == r => s.2 = past,
+            _ => out.push((r, c, past)),
         }
     }
     out
@@ -286,12 +298,51 @@ mod tests {
             default_bg: Rgb::default(),
             default_fg: Rgb::default(),
             links: Vec::new(),
+            marks: Vec::new(),
             images: Vec::new(),
         }
     }
 
     fn target_at(s: &ScreenSnapshot, row: u16, col: u16) -> Option<String> {
         link_at(s, row, col).map(|h| h.target.text())
+    }
+
+    /// Give `row` the two-cell layout of a real terminal.
+    fn widen(s: &mut ScreenSnapshot, row: u16, text: &str) {
+        let base = row as usize * s.cols as usize;
+        let mut col = 0;
+        for ch in text.chars() {
+            s.cells[base + col].ch = ch;
+            col += 1;
+            if ch as u32 >= 0x2e80 {
+                s.cells[base + col].flags.wide_spacer = true;
+                col += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn wide_names_are_covered_whole() {
+        let mut s = snap(12, &["", ""]);
+        widen(&mut s, 0, "a 报告.md 文");
+        // Either half of a character hits it.
+        for col in [2, 3, 4, 5, 8] {
+            let hit = link_at(&s, 0, col).unwrap();
+            assert_eq!(hit.target.text(), "报告.md", "col {col}");
+            assert_eq!(hit.spans, vec![(0, 2, 9)]);
+        }
+        let hit = link_at(&s, 0, 11).unwrap();
+        assert_eq!(hit.spans, vec![(0, 10, 12)]);
+    }
+
+    #[test]
+    fn a_wide_character_wrapped_early_does_not_break_the_name() {
+        let mut s = snap(6, &["", ""]);
+        widen(&mut s, 0, "/tmp/");
+        widen(&mut s, 1, "文a");
+        s.cells[5].flags.leading_spacer = true;
+        s.cells[5].flags.wraps = true;
+        assert_eq!(target_at(&s, 1, 1).as_deref(), Some("/tmp/文a"));
     }
 
     #[test]

@@ -10,6 +10,7 @@ use crate::log::{self, Level};
 use crate::markdown;
 use crate::source::{Cut, HEAD_MAX, Loaded, Meta, TAIL_MAX, human_size};
 use crate::text;
+use shellscape_core::{CellWidth, tail};
 
 /// A key typed into the pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -516,7 +517,7 @@ impl Viewer {
             (_, State::Loading) => " 读取中… ".into(),
             _ => String::new(),
         };
-        let right_w = unicode_width::UnicodeWidthStr::width(right.as_str()).min(width / 2);
+        let right_w = CellWidth::width(right.as_str()).min(width / 2);
         let title = pad(&format!(" {}", self.title), width - right_w);
         screen.push(format!("\x1b[0;7m{title}{}\x1b[0m", fit(&right, right_w)));
 
@@ -586,17 +587,23 @@ impl Viewer {
             screen.push(String::new());
         }
         screen.truncate(height - 1);
+        // Where the filter is typed: the input method composes there.
+        let mut caret = None;
         // Footer: the filter being typed, a message, or the key hints.
         let foot = if let Some(buf) = &self.editing {
-            format!(
-                "\x1b[0;1m 过滤：\x1b[0m{}\x1b[7m \x1b[0;90m  Enter 确定 · Esc 清除",
-                fit(buf, width.saturating_sub(30))
-            )
+            let label = " 过滤：";
+            let hint = "  Enter 确定 · Esc 清除";
+            let room = width.saturating_sub(label.width() + 1);
+            let shown = tail(buf, room.saturating_sub(hint.width()).max(room.min(10)));
+            let used = label.width() + shown.width();
+            caret = Some(used + 1);
+            let hint = fit(hint, width.saturating_sub(used + 1));
+            format!("\x1b[0;1m{label}\x1b[0m{shown}\x1b[7m \x1b[0;90m{hint}")
         } else if let Some(f) = &self.flash {
             format!("\x1b[0;33m {}", fit(f, width - 1))
         } else {
             let plain = strip(&footer);
-            if unicode_width::UnicodeWidthStr::width(plain.as_str()) > width {
+            if CellWidth::width(plain.as_str()) > width {
                 format!("\x1b[0;90m{}", fit(&plain, width))
             } else {
                 format!("\x1b[0;36m{footer}")
@@ -613,6 +620,9 @@ impl Viewer {
         out.push_str("\x1b[?7h");
         if let Some(p) = image_place {
             out.push_str(&p);
+        }
+        if let Some(col) = caret {
+            out.push_str(&format!("\x1b[{height};{col}H"));
         }
         out
     }
@@ -806,12 +816,27 @@ mod tests {
             for w in [10u16, 23, 80] {
                 for row in rows(&mut v, w, 12) {
                     assert!(
-                        unicode_width::UnicodeWidthStr::width(row.as_str()) <= w as usize,
+                        CellWidth::width(row.as_str()) <= w as usize,
                         "{name} at {w}: {row:?}"
                     );
                 }
             }
         }
+    }
+
+    #[test]
+    fn typing_a_long_filter_shows_its_end_and_leaves_the_cursor_there() {
+        let mut v = Viewer::new("", "a.log");
+        v.loaded(file("a.log", "10:00:00 INFO 好\n".as_bytes()));
+        for c in format!("/{}结尾", "连接超时".repeat(10)).chars() {
+            v.key(Key::Char(c));
+        }
+        let f = v.render(40, 6, (8, 16));
+        let foot = f.rsplit("\r\n").next().unwrap();
+        assert!(foot.contains("结尾\x1b[7m \x1b[0;90m"), "{foot:?}");
+        assert!(strip(foot).width() <= 40, "{foot:?}");
+        let col = 1 + strip(foot).split("结尾").next().unwrap().width() + 4;
+        assert!(foot.ends_with(&format!("\x1b[6;{col}H")), "{foot:?}");
     }
 
     #[test]

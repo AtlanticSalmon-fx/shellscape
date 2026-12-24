@@ -1,7 +1,8 @@
 //! Styled lines: runs of text with an SGR style, word-wrapped to the pane
 //! and turned into ANSI.
 
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use shellscape_core::CellWidth;
+use unicode_width::UnicodeWidthChar;
 
 use crate::log::Level;
 
