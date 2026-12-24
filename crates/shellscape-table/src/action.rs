@@ -122,10 +122,14 @@ pub fn row_actions(table: &Table, row: usize) -> Vec<RowAction> {
         c.map(|c| table.cell(row, c).trim())
             .filter(|s| !s.is_empty())
     };
-    let tool = if table.source.program.is_empty() {
+    // The command line comes from the output's marks, which any program can
+    // print: only take a plain name.
+    let program = &table.source.program;
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    let tool = if program.is_empty() || program.starts_with('-') || !program.chars().all(plain) {
         "docker".to_string()
     } else {
-        table.source.program.clone()
+        program.clone()
     };
     let mut id: Option<String> = None;
     match table.kind {
@@ -457,5 +461,20 @@ node     77 jo     23u  IPv6    0x1      0t0  TCP *:3000 (LISTEN)\n";
             kinds(&t, 0),
             [(ActionId::CopyRow, ActionKind::Copy("1\tx".into()))]
         );
+    }
+
+    #[test]
+    fn only_a_plain_program_name_is_run() {
+        let out = "CONTAINER ID   IMAGE   COMMAND   CREATED   STATUS   PORTS   NAMES\n\
+                   0123456789ab   nginx   \"x\"       1h ago    Up 1h            web\n";
+        let mut t = detect(Some("docker ps"), out).unwrap();
+        for bad in ["x;id;", "$(id)", "a b", "-x"] {
+            t.source.program = bad.into();
+            for (_, kind) in kinds(&t, 0) {
+                if let ActionKind::Run(cmd) = kind {
+                    assert!(cmd.starts_with("docker "), "{cmd}");
+                }
+            }
+        }
     }
 }
