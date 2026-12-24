@@ -107,6 +107,10 @@ pub fn candidates(typed: &str, cwd: &Path, home: Option<&Path>) -> Option<Candid
     for entry in std::fs::read_dir(&dir).ok()?.take(MAX_ENTRIES).flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
+        // Can't be typed at the prompt.
+        if name.contains(char::is_control) {
+            continue;
+        }
         if !name.starts_with(prefix) || (name.starts_with('.') && !prefix.starts_with('.')) {
             continue;
         }

@@ -12,7 +12,7 @@ __shellscape_prompt() {
     __shellscape_in_prompt=1
     [[ -n "$__shellscape_ran" ]] && printf '\e]133;D;%s\a' "$ret"
     __shellscape_ran=
-    printf '\e]7;file://%s%s\a' "$HOSTNAME" "$PWD"
+    printf '\e]7;file://%s%s\a' "$HOSTNAME" "$(__shellscape_urlencode "$PWD")"
     printf '\e]133;A\a'
 }
 

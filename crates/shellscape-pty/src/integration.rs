@@ -50,12 +50,7 @@ pub fn shell_kind(program: &str) -> ShellKind {
 
 /// Write the scripts to a per-user directory and return it.
 fn install() -> io::Result<PathBuf> {
-    let user = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "user".into());
-    let dir = std::env::temp_dir()
-        .join(format!("shellscape-{user}"))
-        .join("shell");
+    let dir = crate::private_dir()?.join("shell");
     std::fs::create_dir_all(dir.join("zsh"))?;
     std::fs::create_dir_all(dir.join("fish-data/fish/vendor_conf.d"))?;
     std::fs::write(dir.join("shellscape.zsh"), ZSH_SCRIPT)?;
