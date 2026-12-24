@@ -107,43 +107,12 @@ jobs:
         shell: pwsh
         timeout-minutes: 10
         run: scripts/windows-smoke.ps1 -Dist dist -Out smoke
-      - name: TEMP show screenshots
-        if: always() && runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Add-Type -AssemblyName System.Drawing
-          foreach ($f in Get-ChildItem smoke -Recurse -Filter screen.png) {
-            $b = [System.Drawing.Bitmap]::new($f.FullName)
-            $m = [System.IO.MemoryStream]::new()
-            $b.Save($m, [System.Drawing.Imaging.ImageFormat]::Jpeg)
-            $s = [Convert]::ToBase64String($m.ToArray())
-            Write-Host "IMG-BEGIN $($f.Directory.Name)"
-            for ($i = 0; $i -lt $s.Length; $i += 4000) { Write-Host "IMG $($s.Substring($i, [Math]::Min(4000, $s.Length - $i)))" }
-          }
-      - name: TEMP show screenshots
-        if: always() && runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Add-Type -AssemblyName System.Drawing
-          foreach ($f in Get-ChildItem smoke -Recurse -Filter screen.png) {
-            $b = [System.Drawing.Bitmap]::new($f.FullName)
-            $m = [System.IO.MemoryStream]::new()
-            $b.Save($m, [System.Drawing.Imaging.ImageFormat]::Jpeg)
-            $s = [Convert]::ToBase64String($m.ToArray())
-            Write-Host "IMG-BEGIN $($f.Directory.Name)"
-            for ($i = 0; $i -lt $s.Length; $i += 4000) { Write-Host "IMG $($s.Substring($i, [Math]::Min(4000, $s.Length - $i)))" }
-          }
       # Check the seal, open the window, use the shell. (The Intel build runs
       # under Rosetta here.)
       - name: Try the .dmg on macOS
         if: runner.os == 'macOS'
         timeout-minutes: 10
         run: scripts/macos-smoke.sh dist/*.dmg smoke
-      - name: TEMP show mac screenshot
-        if: always() && runner.os == 'macOS'
-        run: |
-          sips -s format jpeg -Z 1400 smoke/screen.png --out /tmp/s.jpg
-          echo "IMG-BEGIN mac"; base64 -i /tmp/s.jpg | tr -d '\n' | fold -w 4000 | sed 's/^/IMG /'
       - uses: actions/upload-artifact@v7
         if: always() && runner.os != 'Linux'
         with:
