@@ -38,6 +38,12 @@ xvfb=$!
 trap 'kill $xvfb 2>/dev/null || true' EXIT
 sleep 2
 
+# Without a .zshrc zsh asks its first-run questions. Ubuntu's global zshrc runs
+# compinit, which stops at "insecure directories [y/n]?" on GitHub's machines
+# and swallows the first key.
+touch "$HOME/.zshrc"
+echo 'skip_global_compinit=1' >> "$HOME/.zshenv"
+
 # What a user might run in the terminal, and what it finds there.
 cat > "$out/probe.sh" <<'EOF'
 env | sort > "$SMOKE_DIR/env.txt"
@@ -54,7 +60,6 @@ try_app() { # <name> <program> [arguments...]
     cp -R "$root/market/plugins/hello" "$dir/plugins/"
     printf 'name,size,owner\nalpha,10,root\nbeta,20,admin\ngamma,30,guest\n' > "$dir/files.csv"
     printf '[shell]\nprogram = "/bin/zsh"\n' > "$dir/config.toml"
-    touch "$HOME/.zshrc" # else zsh asks its first-run questions
     # `;` separates steps; `\n` is Enter. Started in `/`, like from a menu.
     (
         cd /
