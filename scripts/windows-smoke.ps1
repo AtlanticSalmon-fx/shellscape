@@ -82,6 +82,8 @@ function Test-App([string] $name, [string] $exe, [string] $shell) {
     }
     Start-Sleep 2
     Save-Screenshot (Join-Path $dir 'screen.png')
+    $console = Get-Process OpenConsole -ErrorAction SilentlyContinue |
+        Where-Object Path -Like "$(Split-Path $exe)*"
     $exited = $p.WaitForExit(60000)
     if (-not $exited) { $p.Kill() }
 
@@ -97,6 +99,7 @@ function Test-App([string] $name, [string] $exe, [string] $shell) {
     Assert ($text -match 'cwd=Some\("C:[\\/]+Windows"\)') 'the shell reports its directory'
     Assert ($text -match 'output is a Csv table \(3 rows\)') 'command output becomes a table'
     Assert ($text -match 'plugin .*: Notify') 'a plugin runs'
+    Assert ($null -ne $console) 'the shells run in the bundled ConPTY'
     Assert ($text -match 'dump: tabs=2 ') 'a second tab opens'
     Assert ($text -match 'dump:   tab 1 pane 1 ') 'the window splits'
     $first = [regex]::Match($text, 'cwd=Some\("([^"]*)"\)').Groups[1].Value -replace '[\\/]+', '/'
@@ -114,6 +117,7 @@ $exe = Join-Path $perUser 'shellscape.exe'
 Assert (Test-Path $exe) "installed to $perUser"
 $bytes = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($exe))
 Assert ($bytes -notmatch '(?i)vcruntime140') 'needs no Visual C++ runtime'
+Assert ((Test-Path "$perUser\conpty.dll") -and (Test-Path "$perUser\OpenConsole.exe")) 'brings its own ConPTY'
 Test-App 'setup' $exe 'pwsh.exe'
 Invoke-Installer (Join-Path $perUser 'uninstall.exe') '/S'
 Assert (Wait-Gone $exe) 'uninstalled'

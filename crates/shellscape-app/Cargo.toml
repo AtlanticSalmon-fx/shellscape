@@ -44,6 +44,10 @@ muda.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
 
+# Icon and version details inside the .exe (build.rs).
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 # Clipboard on Wayland sessions too (X11 works without it).
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 arboard = { workspace = true, features = ["wayland-data-control"] }
@@ -67,8 +71,16 @@ icons = [
     "../../packaging/icons/shellscape.icns",
 ]
 
+# Windows only: filled by scripts/fetch-conpty.sh, no such files elsewhere.
+resources = ["../../packaging/windows/bundle/*"]
+
 [package.metadata.packager.macos]
 minimum-system-version = "11.0"
+# "-" = ad-hoc: no Apple account needed, but the whole bundle is sealed.
+# Without it, macOS calls the downloaded app "damaged" and offers no way to
+# open it; with it, "Open Anyway" in System Settings works.
+signing-identity = "-"
+entitlements = "../../packaging/macos/entitlements.plist"
 
 # winit loads these with dlopen, so linuxdeploy can't see them; bundle them
 # explicitly. GPU drivers (Vulkan/GL) and Wayland always come from the system.

@@ -10,4 +10,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test -p shellscape-term --test zz_diag --locked -- --nocapture
+      - run: cargo test -p shellscape-term --test conpty --test redraw --locked
+        continue-on-error: true
+      - run: scripts/fetch-conpty.sh crates/shellscape-term
+        shell: bash
+      - run: cargo test -p shellscape-term --test conpty --locked -- --nocapture

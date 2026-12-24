@@ -156,6 +156,10 @@ impl Transport for LocalPty {
         self.master.resize(pty_size(size)).map_err(err)
     }
 
+    fn redraws_on_resize(&self) -> bool {
+        cfg!(windows)
+    }
+
     fn kill(&mut self) {
         let _ = self.child.kill();
     }
