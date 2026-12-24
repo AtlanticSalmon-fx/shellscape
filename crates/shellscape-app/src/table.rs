@@ -12,6 +12,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use winit::event::KeyEvent;
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
+use crate::ime::{self, Preedit};
 use crate::overlay;
 
 const BAR_BG: Rgb = Rgb::new(0x30, 0x34, 0x3c);
@@ -466,11 +467,17 @@ impl TableUi {
         }
     }
 
-    /// Paint the table over the whole pane.
-    pub fn draw(&mut self, snap: &mut ScreenSnapshot) {
+    /// Paint the table over the whole pane, with the input method's
+    /// unfinished text (if it goes here) in the filter. Returns the cell
+    /// of the filter's caret.
+    pub fn draw(
+        &mut self,
+        snap: &mut ScreenSnapshot,
+        preedit: Option<&Preedit>,
+    ) -> Option<(u16, u16)> {
         let (cols, rows) = (snap.cols as usize, snap.rows as usize);
         if cols < 10 || rows < 4 {
-            return;
+            return None;
         }
         let lay = self.layout(cols, rows);
         // Keep the wheel's scroll position; only clamp it to the new size.
@@ -513,8 +520,11 @@ impl TableUi {
         x = put(snap, 0, x + 3, "筛选 ", DIM, plain, BAR_BG);
         let filter_room = cols.saturating_sub(x + close.width() + 2);
         let f = self.view.filter();
-        let f_shown = tail(f, filter_room.saturating_sub(1));
-        if f.is_empty() {
+        let preedit = preedit.filter(|p| !p.is_empty());
+        let composing = preedit.map_or(0, Preedit::width);
+        let f_shown = tail(f, filter_room.saturating_sub(1 + composing));
+        let mut caret = x;
+        if f.is_empty() && preedit.is_none() {
             let hint = "输入文字筛选，如 user:root %cpu>5";
             put(snap, 0, x, "▏", ACCENT, plain, BAR_BG);
             put(
@@ -527,7 +537,15 @@ impl TableUi {
                 BAR_BG,
             );
         } else {
-            let x2 = put(snap, 0, x, &f_shown, FG, plain, BAR_BG);
+            let mut x2 = put(snap, 0, x, &f_shown, FG, plain, BAR_BG);
+            caret = x2;
+            if let Some(p) = preedit {
+                let from = x2.min(cols);
+                (x2, caret) = ime::put_in_field(snap, 0, from, p, FG);
+                for c in &mut snap.cells[from..x2.max(from)] {
+                    c.bg = BAR_BG;
+                }
+            }
             put(snap, 0, x2, "▏", ACCENT, plain, BAR_BG);
         }
         put(snap, 0, cols - close.width(), &close, ACCENT, plain, BAR_BG);
@@ -628,6 +646,7 @@ impl TableUi {
                 BAR_BG,
             );
         }
+        Some((caret.min(cols - 1) as u16, 0))
     }
 }
 
@@ -932,7 +951,7 @@ mod tests {
     fn draws_header_rows_and_actions() {
         let mut t = ui();
         let mut s = snap(80, 10);
-        t.draw(&mut s);
+        t.draw(&mut s, None);
         let text = s.text();
         assert!(s.row_text(0).contains("⊞ ps"), "{text}");
         assert!(s.row_text(0).contains("3 行"));
@@ -944,10 +963,31 @@ mod tests {
     }
 
     #[test]
+    fn composing_shows_in_the_filter() {
+        let mut p = Preedit::default();
+        p.set("bi ji".into(), None);
+        let mut t = ui();
+        let mut s = snap(80, 10);
+        let (col, row) = t.draw(&mut s, Some(&p)).unwrap();
+        let top = s.row_text(0);
+        assert!(top.contains("筛选 bi ji▏"), "{top}");
+        assert!(!top.contains("输入文字"), "no hint under it: {top}");
+        assert_eq!(row, 0);
+        assert_eq!(s.row(0)[col as usize].ch, '▏', "candidates at the caret");
+        assert!(s.row(0)[col as usize - 1].flags.underline);
+        // After what is already typed, and with the bar's background.
+        t.key(TableKey::Text("vim".into()));
+        let mut s = snap(80, 10);
+        let (col, _) = t.draw(&mut s, Some(&p)).unwrap();
+        assert!(s.row_text(0).contains("筛选 vimbi ji▏"));
+        assert_eq!(s.row(0)[col as usize - 1].bg, BAR_BG);
+    }
+
+    #[test]
     fn click_header_sorts_and_keeps_selection() {
         let mut t = ui();
         let mut s = snap(80, 10);
-        t.draw(&mut s);
+        t.draw(&mut s, None);
         t.key(TableKey::Down); // select pid 777
         assert_eq!(t.selected_row(), Some(1));
         // Click "PID": numbers sort biggest first.
@@ -955,7 +995,7 @@ mod tests {
         assert_eq!(t.sort(), Some((0, SortDir::Desc)));
         assert_eq!(t.visible_rows(), [1, 0, 2]);
         assert_eq!(t.selected_row(), Some(1), "selection follows the row");
-        t.draw(&mut s);
+        t.draw(&mut s, None);
         assert!(s.row_text(1).contains("PID ▼"));
         assert!(s.row_text(2).contains("777"));
     }
@@ -968,13 +1008,13 @@ mod tests {
         assert_eq!(t.filter(), "vim");
         assert_eq!(t.visible_rows(), [1]);
         let mut s = snap(80, 10);
-        t.draw(&mut s);
+        t.draw(&mut s, None);
         assert!(s.row_text(0).contains("1/3 行"));
         assert!(s.row_text(0).contains("筛选 vim▏"));
         t.key(TableKey::DeleteWord);
         assert_eq!(t.visible_rows().len(), 3);
         t.key(TableKey::Text("nothing".into()));
-        t.draw(&mut s);
+        t.draw(&mut s, None);
         assert!(s.text().contains("没有匹配的行"));
     }
 
@@ -984,7 +1024,7 @@ mod tests {
         assert_eq!(t.key(TableKey::Enter), Outcome::Redraw);
         assert!(t.armed().is_some());
         let mut s = snap(80, 10);
-        t.draw(&mut s);
+        t.draw(&mut s, None);
         assert!(
             s.row_text(9).contains("再按一次确认：kill 501"),
             "{}",
@@ -1016,7 +1056,7 @@ mod tests {
     fn click_action_buttons() {
         let mut t = ui();
         let mut s = snap(80, 10);
-        t.draw(&mut s);
+        t.draw(&mut s, None);
         let row = s.row_text(9);
         // The third button is "复制" (copy pid).
         let col = row.find("复制").map(|b| row[..b].width()).unwrap() as u16;
@@ -1036,14 +1076,14 @@ mod tests {
         let b = block("ps");
         let mut t = TableUi::new(&b, detect(&b, &out, &Default::default()).unwrap());
         let mut s = snap(40, 10); // 7 body rows
-        t.draw(&mut s);
+        t.draw(&mut s, None);
         t.key(TableKey::End);
-        t.draw(&mut s);
+        t.draw(&mut s, None);
         assert!(s.row_text(8).contains("cmd99"), "{}", s.text());
         t.key(TableKey::PageUp);
         assert_eq!(t.selected_row(), Some(92));
         t.scroll_by(1000);
-        t.draw(&mut s);
+        t.draw(&mut s, None);
         assert!(s.row_text(2).contains("cmd0"));
     }
 
