@@ -92,8 +92,9 @@ needs=$(vtool -show-build "$app/Contents/MacOS/shellscape" | awk '/minos|^ *vers
 echo "  runs on macOS $needs and later, says $(plist LSMinimumSystemVersion)"
 check "it runs on the oldest macOS it claims to" test "$(printf '%s\n' "$needs" "$(plist LSMinimumSystemVersion)" | sort -V | head -1)" = "$needs"
 rm -f "$log"
+# Its own state, or it restores the tabs of the run above.
 env -u SHELLSCAPE_SCRIPT open -n --env SHELLSCAPE_CONFIG="$SHELLSCAPE_CONFIG" --env SHELLSCAPE_LOG_DIR="$out" \
-    --env SHELLSCAPE_STATE_DIR="$out/state" "$app"
+    --env SHELLSCAPE_STATE_DIR="$out/state-finder" "$app"
 pid=
 for _ in $(seq 30); do
     sleep 1
