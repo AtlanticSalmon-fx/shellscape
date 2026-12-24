@@ -24,6 +24,10 @@ pub enum Step {
     /// Resize the window (logical pixels).
     Resize(u32, u32),
     Wait(Duration),
+    /// Unfinished input method text, as if composing (empty = cancelled).
+    Compose(String),
+    /// Text the input method finished.
+    Commit(String),
     /// Log the current layout.
     Dump,
     /// Panic on purpose (tests the crash report).
@@ -131,6 +135,8 @@ pub fn parse_step(s: &str) -> Result<Step, String> {
         "prev-prompt" => Step::Action(Action::JumpPrompt(true)),
         "next-prompt" => Step::Action(Action::JumpPrompt(false)),
         "type" => Step::Type(arg.ok_or_else(bad)?.replace("\\n", "\r")),
+        "compose" => Step::Compose(arg.unwrap_or_default().to_owned()),
+        "commit" => Step::Commit(arg.ok_or_else(bad)?.to_owned()),
         "wait" => Step::Wait(Duration::from_millis(num(arg)?)),
         "resize" => {
             let (w, h) = arg.and_then(|a| a.trim().split_once('x')).ok_or_else(bad)?;
@@ -280,6 +286,14 @@ mod tests {
             vec![Step::Action(Action::ClearScrollback)]
         );
         assert!(parse("action:explode").is_err());
+        assert_eq!(
+            parse("compose:ni hao; commit:你好; compose").unwrap(),
+            vec![
+                Step::Compose("ni hao".into()),
+                Step::Commit("你好".into()),
+                Step::Compose(String::new()),
+            ]
+        );
         assert_eq!(
             parse("ssh:me@web:2222").unwrap(),
             vec![Step::Ssh("me@web:2222".into())]

@@ -13,7 +13,7 @@ use std::sync::{Mutex, OnceLock};
 
 use shellscape_core::WindowSize;
 
-use crate::client::{ConnectOptions, HostKeyPolicy, SshClient, SshError, WeakSshClient, runtime};
+use crate::client::{ConnectOptions, SshClient, SshError, WeakSshClient, runtime};
 use crate::shell::{Cmd, Ended, Input, Output, SshShell, pipes, run_shell};
 
 /// How many wrong passwords before giving up (OpenSSH's default).
@@ -81,6 +81,7 @@ pub fn connect_in_terminal(opts: ConnectOptions, size: WindowSize) -> SshShell {
             size,
             line_dirty: false,
             retries: 0,
+            closed: false,
         };
         let key = pool_key(&opts);
         let mut opts = opts;
@@ -95,7 +96,7 @@ pub fn connect_in_terminal(opts: ConnectOptions, size: WindowSize) -> SshShell {
             let client = match connected {
                 Ok(c) => c,
                 Err(e) if reconnecting && e.transient => {
-                    t.clear_status();
+                    t.clear_status().await;
                     if t.wait_to_retry(&e.message).await {
                         continue;
                     }
@@ -104,18 +105,19 @@ pub fn connect_in_terminal(opts: ConnectOptions, size: WindowSize) -> SshShell {
                 }
                 Err(e) => {
                     *exit.lock().unwrap() = Some(255);
-                    t.fail(&e.message);
+                    t.fail(&e.message).await;
                     t.wait_any_key().await;
                     return;
                 }
             };
-            t.clear_status();
+            t.clear_status().await;
             t.retries = 0;
             if reconnecting {
                 t.say(&format!(
                     "\x1b[32m已重新连接到 {}\x1b[0m\x1b[2m（新的 shell 会话）\x1b[0m\n",
                     opts.host.alias
-                ));
+                ))
+                .await;
             }
             let Term {
                 output,
@@ -134,7 +136,8 @@ pub fn connect_in_terminal(opts: ConnectOptions, size: WindowSize) -> SshShell {
                     t.say(&format!(
                         "\r\n\x1b[33m与 {} 的连接已断开。\x1b[0m\n",
                         opts.host.alias
-                    ));
+                    ))
+                    .await;
                     if !t.wait_to_retry("").await {
                         *exit.lock().unwrap() = Some(255);
                         return;
@@ -142,7 +145,7 @@ pub fn connect_in_terminal(opts: ConnectOptions, size: WindowSize) -> SshShell {
                 }
                 Err(e) => {
                     *exit.lock().unwrap() = Some(255);
-                    t.fail(&e.to_string());
+                    t.fail(&e.to_string()).await;
                     t.wait_any_key().await;
                     return;
                 }
@@ -176,36 +179,45 @@ struct Term {
     line_dirty: bool,
     /// Reconnect attempts since the last good connection.
     retries: usize,
+    /// The pane was closed: don't wait for keys.
+    closed: bool,
 }
 
 impl Term {
-    fn say(&mut self, text: &str) {
+    async fn say(&mut self, text: &str) {
         if self.line_dirty {
-            let _ = self.output.send(b"\r\n".to_vec());
+            let _ = self.output.send(b"\r\n".to_vec()).await;
             self.line_dirty = false;
         }
-        let _ = self.output.send(text.replace('\n', "\r\n").into_bytes());
-    }
-
-    fn status(&mut self, text: &str) {
         let _ = self
             .output
-            .send(format!("\x1b[2m{text}\x1b[0m").into_bytes());
+            .send(text.replace('\n', "\r\n").into_bytes())
+            .await;
+    }
+
+    async fn status(&mut self, text: &str) {
+        let _ = self
+            .output
+            .send(format!("\x1b[2m{text}\x1b[0m").into_bytes())
+            .await;
         self.line_dirty = true;
     }
 
     /// Erase the "Connecting…" line if nothing else was printed after it.
-    fn clear_status(&mut self) {
+    async fn clear_status(&mut self) {
         if self.line_dirty {
-            let _ = self.output.send(b"\r\x1b[2K".to_vec());
+            let _ = self.output.send(b"\r\x1b[2K".to_vec()).await;
             self.line_dirty = false;
         }
     }
 
-    fn fail(&mut self, msg: &str) {
+    async fn fail(&mut self, msg: &str) {
+        // May quote the server.
+        let msg = crate::browser_view::clean(msg);
         self.say(&format!(
             "\x1b[31m{msg}\x1b[0m\n\x1b[2m[press any key to close]\x1b[0m"
-        ));
+        ))
+        .await;
     }
 
     /// Read a line the user types. `echo: false` for secrets. `None` if the
@@ -214,20 +226,24 @@ impl Term {
         let mut line: Vec<u8> = Vec::new();
         loop {
             match self.input.recv().await? {
+                Cmd::Close => {
+                    self.closed = true;
+                    return None;
+                }
                 Cmd::Resize(s) => self.size = s,
                 Cmd::Data(bytes) => {
                     for b in bytes {
                         match b {
                             b'\r' | b'\n' => {
-                                let _ = self.output.send(b"\r\n".to_vec());
+                                let _ = self.output.send(b"\r\n".to_vec()).await;
                                 return Some(String::from_utf8_lossy(&line).into_owned());
                             }
                             0x03 => {
-                                let _ = self.output.send(b"^C\r\n".to_vec());
+                                let _ = self.output.send(b"^C\r\n".to_vec()).await;
                                 return None;
                             }
                             0x04 if line.is_empty() => {
-                                let _ = self.output.send(b"\r\n".to_vec());
+                                let _ = self.output.send(b"\r\n".to_vec()).await;
                                 return None;
                             }
                             0x7f | 0x08 => {
@@ -238,7 +254,7 @@ impl Term {
                                     }
                                 }
                                 if echo {
-                                    let _ = self.output.send(b"\x08 \x08".to_vec());
+                                    let _ = self.output.send(b"\x08 \x08".to_vec()).await;
                                 }
                             }
                             0x1b => {} // ignore escape sequences' lead byte
@@ -246,7 +262,7 @@ impl Term {
                             b => {
                                 line.push(b);
                                 if echo {
-                                    let _ = self.output.send(vec![b]);
+                                    let _ = self.output.send(vec![b]).await;
                                 }
                             }
                         }
@@ -257,8 +273,11 @@ impl Term {
     }
 
     async fn wait_any_key(&mut self) {
+        if self.closed {
+            return;
+        }
         while let Some(cmd) = self.input.recv().await {
-            if let Cmd::Data(_) = cmd {
+            if let Cmd::Data(_) | Cmd::Close = cmd {
                 return;
             }
         }
@@ -271,22 +290,24 @@ impl Term {
         self.retries += 1;
         let secs = RECONNECT_BACKOFF[tries.min(RECONNECT_BACKOFF.len() - 1)];
         if !why.is_empty() {
-            self.say(&format!("\x1b[2m{why}\x1b[0m\n"));
+            let why = crate::browser_view::clean(why);
+            self.say(&format!("\x1b[2m{why}\x1b[0m\n")).await;
         }
         self.status(&format!(
             "{secs} 秒后重新连接…（Enter 立即重试，Ctrl+C 关闭）"
-        ));
+        ))
+        .await;
         let sleep = tokio::time::sleep(std::time::Duration::from_secs(secs));
         tokio::pin!(sleep);
         loop {
             tokio::select! {
                 _ = &mut sleep => break,
                 cmd = self.input.recv() => match cmd {
-                    None => return false,
+                    None | Some(Cmd::Close) => return false,
                     Some(Cmd::Resize(s)) => self.size = s,
                     Some(Cmd::Data(bytes)) => {
                         if bytes.iter().any(|b| matches!(b, 0x03 | 0x04 | b'q')) {
-                            self.clear_status();
+                            self.clear_status().await;
                             return false;
                         }
                         if bytes.iter().any(|b| matches!(b, b'\r' | b'\n')) {
@@ -296,7 +317,7 @@ impl Term {
                 }
             }
         }
-        self.clear_status();
+        self.clear_status().await;
         true
     }
 
@@ -305,7 +326,7 @@ impl Term {
     async fn connect(&mut self, opts: &mut ConnectOptions) -> Result<SshClient, ConnectFailure> {
         let host = opts.host.clone();
         let user = host.user.clone().unwrap_or_else(crate::client::local_user);
-        self.status(&format!("Connecting to {}…", host.alias));
+        self.status(&format!("Connecting to {}…", host.alias)).await;
         let mut passwords = 0;
         let mut asked_passphrase = false;
         loop {
@@ -322,20 +343,17 @@ impl Term {
                         "The authenticity of host '{h}' can't be established.\n\
                          Key fingerprint is {fingerprint}.\n\
                          Are you sure you want to continue connecting (yes/no)? "
-                    ));
+                    ))
+                    .await;
                     let answer = self.read_line(true).await.unwrap_or_default();
                     if !answer.trim().eq_ignore_ascii_case("yes") {
                         return Err(String::from("Host key verification failed.").into());
                     }
-                    opts.host_key = match opts.host_key.clone() {
-                        HostKeyPolicy::Strict { known_hosts }
-                        | HostKeyPolicy::AcceptNew { known_hosts } => {
-                            HostKeyPolicy::AcceptNew { known_hosts }
-                        }
-                    };
+                    opts.host_key.accept(h.clone(), fingerprint);
                     self.say(&format!(
                         "Warning: Permanently added '{h}' to the list of known hosts.\n"
-                    ));
+                    ))
+                    .await;
                 }
                 SshError::AuthFailed { ref tried, .. }
                     if tried.contains("unreadable")
@@ -343,7 +361,7 @@ impl Term {
                         && !asked_passphrase =>
                 {
                     asked_passphrase = true;
-                    self.say("Enter passphrase for key: ");
+                    self.say("Enter passphrase for key: ").await;
                     match self.read_line(false).await {
                         Some(p) if !p.is_empty() => opts.key_passphrase = Some(p),
                         Some(_) => {}
@@ -355,10 +373,11 @@ impl Term {
                     ..
                 } if passwords < PASSWORD_TRIES => {
                     if passwords > 0 {
-                        self.say("Permission denied, please try again.\n");
+                        self.say("Permission denied, please try again.\n").await;
                     }
                     passwords += 1;
-                    self.say(&format!("{user}@{}'s password: ", host.hostname));
+                    self.say(&format!("{user}@{}'s password: ", host.hostname))
+                        .await;
                     match self.read_line(false).await {
                         Some(p) => opts.password = Some(p),
                         None => return Err(err.to_string().into()),

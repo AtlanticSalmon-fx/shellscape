@@ -1,4 +1,5 @@
-use std::io::{Read, Write};
+use std::collections::HashMap;
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -10,7 +11,7 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{Config, TermMode};
+use alacritty_terminal::term::{Config, SEMANTIC_ESCAPE_CHARS, TermMode};
 use alacritty_terminal::vte::ansi::{self, Color, CursorShape, NamedColor};
 
 use shellscape_core::{
@@ -22,6 +23,7 @@ use shellscape_core::{
 
 use crate::images::{Advance, Graphics, Op, Place};
 use crate::osc133::{Mark, Scanner};
+use crate::outbox::Outbox;
 use crate::palette;
 
 #[derive(Debug, Clone)]
@@ -58,38 +60,57 @@ impl Dimensions for Dims {
     }
 }
 
-type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
-
 /// Bridges alacritty's events into core events.
+///
+/// Titles, bells and clipboard writes are kept until [`Listener::flush`]:
+/// only the last of each counts, and output full of them must not bury the
+/// UI in events.
 #[derive(Clone)]
 struct Listener {
-    id: SessionId,
-    sink: Arc<dyn EventSink>,
-    writer: SharedWriter,
+    writer: Outbox,
     title: Arc<Mutex<String>>,
+    pending: Arc<Mutex<Pending>>,
+}
+
+#[derive(Default)]
+struct Pending {
+    title: bool,
+    bell: bool,
+    clipboard: Option<String>,
+}
+
+impl Listener {
+    /// Tell the UI what happened since the last call.
+    fn flush(&self, id: SessionId, sink: &dyn EventSink) {
+        let p = std::mem::take(&mut *self.pending.lock().unwrap());
+        if p.title {
+            let title = self.title.lock().unwrap().clone();
+            sink.send(CoreEvent::TitleChanged(id, title));
+        }
+        if p.bell {
+            sink.send(CoreEvent::Bell(id));
+        }
+        if let Some(text) = p.clipboard {
+            sink.send(CoreEvent::ClipboardStore(id, text));
+        }
+    }
 }
 
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
         match event {
             Event::Title(t) => {
-                *self.title.lock().unwrap() = t.clone();
-                self.sink.send(CoreEvent::TitleChanged(self.id, t));
+                *self.title.lock().unwrap() = t;
+                self.pending.lock().unwrap().title = true;
             }
             Event::ResetTitle => {
                 *self.title.lock().unwrap() = String::new();
-                self.sink
-                    .send(CoreEvent::TitleChanged(self.id, String::new()));
+                self.pending.lock().unwrap().title = true;
             }
-            Event::Bell => self.sink.send(CoreEvent::Bell(self.id)),
-            Event::ClipboardStore(_, s) => self.sink.send(CoreEvent::ClipboardStore(self.id, s)),
+            Event::Bell => self.pending.lock().unwrap().bell = true,
+            Event::ClipboardStore(_, s) => self.pending.lock().unwrap().clipboard = Some(s),
             // Replies the terminal must send back to the program (DSR, DA, …).
-            Event::PtyWrite(s) => {
-                let mut w = self.writer.lock().unwrap();
-                let _ = w.write_all(s.as_bytes());
-                let _ = w.flush();
-            }
-            Event::Wakeup => self.sink.send(CoreEvent::Wakeup(self.id)),
+            Event::PtyWrite(s) => self.writer.reply(s.as_bytes()),
             // TODO: ClipboardLoad, ColorRequest, TextAreaSizeRequest.
             _ => {}
         }
@@ -128,6 +149,9 @@ struct State {
     images: Vec<Placed>,
     /// Pixel size of one cell (for sizing images given in pixels).
     cell: (u32, u32),
+    /// Rows that images may still take up in this read, see
+    /// [`MAX_IMAGE_ROWS`].
+    image_rows: u32,
 }
 
 /// An image placed on the grid.
@@ -166,9 +190,27 @@ struct Anchors {
     cursor: Option<Anchor>,
 }
 
+/// Punctuation that ends a word on double click, besides the ASCII set.
+const CJK_PUNCTUATION: &str = "\u{3000}，。、；：？！…—·“”‘’（）【】《》〈〉「」『』〔〕～￥";
+
+/// Combining characters shown per cell, at most.
+const MAX_MARKS: usize = 16;
+
 /// Most images kept per session, and their pixel data in bytes.
 const MAX_PLACEMENTS: usize = 256;
 const MAX_IMAGE_BYTES: usize = 384 * 1024 * 1024;
+
+/// Rows all images in one read may take up together. A few bytes can ask for
+/// thousands of them, each scrolling the screen while the UI waits.
+const MAX_IMAGE_ROWS: u32 = 16 * 1024;
+
+/// Most command blocks kept; the oldest go first, some at a time.
+const MAX_BLOCKS: usize = 4096;
+const DROP_BLOCKS: usize = 512;
+
+/// Most block events passed on per read. A shell sends a handful; only the
+/// last ones matter when a file full of marks is printed.
+const MAX_BLOCK_EVENTS: usize = 32;
 
 /// Headroom above the configured scrollback. Every parser step is at most
 /// one read (64 KiB), which can't push more lines than this.
@@ -237,6 +279,12 @@ impl State {
             grid.update_history(self.scrollback + SLACK);
             self.evicted += (history - self.scrollback) as i64;
         }
+        // The emulator lets the view offset outgrow a shrunken history (some
+        // clear, scroll-region and resize combinations): pull it back, or
+        // drawing would read lines that don't exist.
+        if self.term.grid().display_offset() > self.term.grid().history_size() {
+            self.term.grid_mut().scroll_display(Scroll::Delta(0));
+        }
         self.prune_images();
     }
 
@@ -284,6 +332,11 @@ impl State {
         // Make room: new lines scroll the screen like text would, and the
         // image (anchored to its absolute line) scrolls with them.
         let h = h.min(4096);
+        let Some(left) = self.image_rows.checked_sub(h) else {
+            log::debug!("too many image rows at once, image dropped");
+            return;
+        };
+        self.image_rows = left;
         let mut moves = "\n".repeat(h.saturating_sub(1) as usize);
         match p.advance {
             Advance::NextLine => moves.push_str("\r\n"),
@@ -438,8 +491,7 @@ impl State {
             let end = starts.get(j + 1).map_or(max, |&n| n - 1);
             (start + (a.offset / cols) as i64).min(end)
         };
-        let by_id: std::collections::HashMap<_, _> =
-            anchors.marks.iter().map(|(id, m)| (*id, *m)).collect();
+        let by_id: HashMap<_, _> = anchors.marks.iter().map(|(id, m)| (*id, *m)).collect();
         for b in &mut self.blocks {
             let Some([prompt, output, end]) = by_id.get(&b.id) else {
                 continue;
@@ -589,8 +641,12 @@ impl State {
                     cursor_at = Some(chars.len());
                 }
                 let cell = &row[Column(x)];
-                if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                if !cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
                     chars.push(cell.c);
+                    chars.extend(cell.zerowidth().unwrap_or_default());
                 }
             }
             let wraps = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
@@ -609,6 +665,28 @@ impl State {
     /// Last absolute line of the live screen.
     fn max_line(&self) -> i64 {
         self.live_top() + self.term.screen_lines() as i64 - 1
+    }
+
+    /// Clamp the absolute lines `start..end` to those that still exist (the
+    /// top may have left the scrollback, a clear may have cut the bottom).
+    /// `None` when nothing is left.
+    fn existing(&self, start: i64, end: i64) -> Option<(i64, i64)> {
+        let (start, end) = (start.max(self.evicted), end.min(self.max_line() + 1));
+        (start < end).then_some((start, end))
+    }
+
+    /// Run `read` (which turns lines up to `end` into text) without the
+    /// emulator's lookup of a wide character that didn't fit on `end`: it
+    /// looks one line up instead of down, so it adds a wrong character, or
+    /// reads past the top of the scrollback.
+    fn text_up_to<R>(&mut self, end: Line, read: impl FnOnce(&Term<Listener>) -> R) -> R {
+        let last = Point::new(end, Column(self.term.columns() - 1));
+        let flags = self.term.grid()[last].flags;
+        let spacer = Flags::LEADING_WIDE_CHAR_SPACER;
+        self.term.grid_mut()[last].flags.remove(spacer);
+        let text = read(&self.term);
+        self.term.grid_mut()[last].flags.insert(flags & spacer);
+        text
     }
 
     /// Folded output ranges (`start..end`, absolute), sorted. Folds only
@@ -693,7 +771,7 @@ impl State {
         let row = (at.row as usize).min(sources.len().saturating_sub(1));
         let abs = match sources.get(row) {
             Some(RowSource::Line(l)) => *l,
-            Some(RowSource::Fold { end, .. }) => end - 1,
+            Some(RowSource::Fold { end, .. }) => (end - 1).min(self.max_line()),
             _ => self.max_line(),
         };
         let col = (at.col as usize).min(self.term.columns().saturating_sub(1));
@@ -718,6 +796,9 @@ impl State {
                     folded: false,
                     cwd: None,
                 };
+                if self.blocks.len() >= MAX_BLOCKS {
+                    self.blocks.drain(..DROP_BLOCKS);
+                }
                 self.blocks.push(b.clone());
                 Some(CoreEvent::BlockStarted(SessionId(0), b))
             }
@@ -785,7 +866,7 @@ impl State {
                 None
             }
             // Decoded and applied by the reader loop.
-            Mark::Graphic(_) => None,
+            Mark::Graphic(_) | Mark::Skip(_) => None,
             Mark::CommandEnd(code) => {
                 let b = self.blocks.last_mut()?;
                 match b.state {
@@ -809,21 +890,32 @@ impl State {
 pub struct TermSession {
     id: SessionId,
     state: Arc<Mutex<State>>,
-    writer: SharedWriter,
+    writer: Outbox,
     transport: Arc<Mutex<Box<dyn Transport>>>,
     title: Arc<Mutex<String>>,
     alive: Arc<AtomicBool>,
+}
+
+/// The emulator needs two columns: a wide character panics in one.
+fn usable(size: WindowSize) -> WindowSize {
+    WindowSize {
+        cols: size.cols.max(alacritty_terminal::term::MIN_COLUMNS as u16),
+        rows: size.rows.max(1),
+        ..size
+    }
 }
 
 impl TermSession {
     pub fn spawn(
         id: SessionId,
         mut transport: Box<dyn Transport>,
-        config: SessionConfig,
+        mut config: SessionConfig,
         sink: Arc<dyn EventSink>,
     ) -> Result<Self, TransportError> {
+        config.size = usable(config.size);
         let reader = transport.take_reader()?;
-        let writer: SharedWriter = Arc::new(Mutex::new(transport.take_writer()?));
+        let writer = Outbox::new(format!("session-{}-writer", id.0), transport.take_writer()?)
+            .map_err(TransportError::Io)?;
         // The transport was usually opened at this size already; a backend
         // that can't resize (Wine's ConPTY) should still get a working pane.
         if let Err(e) = transport.resize(config.size) {
@@ -832,20 +924,20 @@ impl TermSession {
 
         let title = Arc::new(Mutex::new(String::new()));
         let listener = Listener {
-            id,
-            sink: sink.clone(),
             writer: writer.clone(),
             title: title.clone(),
+            pending: Arc::default(),
         };
         let term_config = Config {
             scrolling_history: config.scrollback + SLACK,
+            semantic_escape_chars: format!("{SEMANTIC_ESCAPE_CHARS}{CJK_PUNCTUATION}"),
             ..Config::default()
         };
         let dims = Dims {
             cols: config.size.cols as usize,
             rows: config.size.rows as usize,
         };
-        let term = Term::new(term_config, &dims, listener);
+        let term = Term::new(term_config, &dims, listener.clone());
 
         let state = Arc::new(Mutex::new(State {
             term,
@@ -863,6 +955,7 @@ impl TermSession {
             input_start: None,
             images: Vec::new(),
             cell: cell_px(config.size),
+            image_rows: MAX_IMAGE_ROWS,
         }));
         let alive = Arc::new(AtomicBool::new(true));
         // Kitty may name image files; only trust that from local programs.
@@ -877,7 +970,7 @@ impl TermSession {
                 .name(format!("session-{}-reader", id.0))
                 .spawn({
                     let sink = sink.clone();
-                    let writer = writer.clone();
+                    let listener = listener.clone();
                     move || {
                         reader_loop(
                             id,
@@ -886,7 +979,7 @@ impl TermSession {
                             sink,
                             alive,
                             transport,
-                            (writer, graphics),
+                            (listener, graphics),
                         )
                     }
                 })
@@ -897,7 +990,7 @@ impl TermSession {
             let alive = alive.clone();
             thread::Builder::new()
                 .name(format!("session-{}-sync", id.0))
-                .spawn(move || sync_watchdog(id, state, sink, alive))
+                .spawn(move || sync_watchdog(id, state, sink, alive, listener))
                 .map_err(TransportError::Io)?;
         }
 
@@ -919,7 +1012,7 @@ fn reader_loop(
     sink: Arc<dyn EventSink>,
     alive: Arc<AtomicBool>,
     transport: Arc<Mutex<Box<dyn Transport>>>,
-    (writer, mut graphics): (SharedWriter, Graphics),
+    (listener, mut graphics): (Listener, Graphics),
 ) {
     let mut scanner = Scanner::default();
     let mut buf = vec![0u8; 64 * 1024];
@@ -939,8 +1032,7 @@ fn reader_loop(
                     let g = std::mem::replace(g, crate::osc133::Graphic::Kitty(Vec::new()));
                     let (op, reply) = graphics.process(g, [bg.r, bg.g, bg.b]);
                     if let Some(r) = reply {
-                        let mut w = writer.lock().unwrap();
-                        let _ = w.write_all(&r).and_then(|_| w.flush());
+                        listener.writer.reply(&r);
                     }
                     ops.push(op);
                 }
@@ -951,9 +1043,14 @@ fn reader_loop(
         {
             let mut guard = state.lock().unwrap();
             let st = &mut *guard;
+            st.image_rows = MAX_IMAGE_ROWS;
             let mut pos = 0;
             for (end, mark) in marks {
-                st.advance(&bytes[pos..end]);
+                let skip = match mark {
+                    Mark::Skip(n) => n,
+                    _ => 0,
+                };
+                st.advance(&bytes[pos..end - skip]);
                 pos = end;
                 if matches!(mark, Mark::Graphic(_)) {
                     if let Some(op) = ops.next().flatten() {
@@ -967,7 +1064,9 @@ fn reader_loop(
             }
             st.advance(&bytes[pos..]);
         }
-        for ev in events {
+        listener.flush(id, &*sink);
+        let extra = events.len().saturating_sub(MAX_BLOCK_EVENTS);
+        for ev in events.into_iter().skip(extra) {
             sink.send(ev);
         }
         sink.send(CoreEvent::Wakeup(id));
@@ -986,6 +1085,7 @@ fn sync_watchdog(
     state: Arc<Mutex<State>>,
     sink: Arc<dyn EventSink>,
     alive: Arc<AtomicBool>,
+    listener: Listener,
 ) {
     while alive.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(25));
@@ -999,6 +1099,7 @@ fn sync_watchdog(
         if expired {
             st.parser.stop_sync(&mut st.term);
             drop(guard);
+            listener.flush(id, &*sink);
             sink.send(CoreEvent::Wakeup(id));
         }
     }
@@ -1032,16 +1133,14 @@ impl Session for TermSession {
     }
 
     fn write(&self, bytes: &[u8]) -> Result<(), TransportError> {
-        let mut w = self.writer.lock().unwrap();
-        w.write_all(bytes)?;
-        w.flush()?;
-        Ok(())
+        Ok(self.writer.send(bytes)?)
     }
 
     fn resize(&self, size: WindowSize) -> Result<(), TransportError> {
         if size.cols == 0 || size.rows == 0 {
             return Ok(());
         }
+        let size = usable(size);
         {
             let mut st = self.state.lock().unwrap();
             st.cell = cell_px(size);
@@ -1056,11 +1155,20 @@ impl Session for TermSession {
         let cols = term.columns();
         let rows = term.screen_lines();
         let live_top = st.live_top();
-        let content = term.renderable_content();
-        let colors = content.colors;
-        let selection = content.selection;
-        let cursor_point = content.cursor.point;
-        let cursor_shape = content.cursor.shape;
+        // Not `renderable_content()`: it underflows when half of a wide
+        // character ends up in the first column with the cursor on it.
+        let colors = term.colors();
+        let selection = term.selection.as_ref().and_then(|s| s.to_range(term));
+        let mut cursor_point = term.grid().cursor.point;
+        if cursor_point.column > 0
+            && term.grid()[cursor_point]
+                .flags
+                .contains(Flags::WIDE_CHAR_SPACER)
+        {
+            cursor_point.column -= 1;
+        }
+        let cursor_shown = term.mode().contains(TermMode::SHOW_CURSOR)
+            && term.cursor_style().shape != CursorShape::Hidden;
         let sources = st.view_sources();
 
         let blank = ScreenCell {
@@ -1071,6 +1179,8 @@ impl Session for TermSession {
         };
         let mut cells = vec![blank; cols * rows];
         let mut links: Vec<String> = Vec::new();
+        let mut marks: Vec<String> = Vec::new();
+        let mut link_ids: HashMap<String, usize> = HashMap::new();
 
         for (r, src) in sources.iter().enumerate() {
             let abs = match *src {
@@ -1117,12 +1227,20 @@ impl Session for TermSession {
                 let point = Point::new(line, Column(col));
                 let link = cell.hyperlink().map_or(0, |h| {
                     let uri = h.uri();
-                    let i = links.iter().position(|l| l == uri).unwrap_or_else(|| {
+                    let i = link_ids.get(uri).copied().unwrap_or_else(|| {
                         links.push(uri.to_owned());
+                        link_ids.insert(uri.to_owned(), links.len() - 1);
                         links.len() - 1
                     });
                     (i + 1).min(u16::MAX as usize) as u16
                 });
+                let marks = match cell.zerowidth() {
+                    Some(z) if !z.is_empty() && marks.len() < u16::MAX as usize => {
+                        marks.push(z.iter().take(MAX_MARKS).collect());
+                        marks.len() as u16
+                    }
+                    _ => 0,
+                };
                 cells[r * cols + col] = ScreenCell {
                     ch: cell.c,
                     fg,
@@ -1133,11 +1251,21 @@ impl Session for TermSession {
                         underline: f.intersects(Flags::ALL_UNDERLINES),
                         strikeout: f.contains(Flags::STRIKEOUT),
                         wide_spacer: f.contains(Flags::WIDE_CHAR_SPACER),
+                        leading_spacer: f.contains(Flags::LEADING_WIDE_CHAR_SPACER),
                         selected: selection.is_some_and(|s| s.contains(point)),
                         wraps: f.contains(Flags::WRAPLINE),
                         link,
+                        marks,
                     },
                 };
+                // Copying takes a wide character whole when either half
+                // is selected: show it that way.
+                if col > 0 && f.contains(Flags::WIDE_CHAR_SPACER) {
+                    let i = r * cols + col;
+                    let selected = cells[i - 1].flags.selected || cells[i].flags.selected;
+                    cells[i - 1].flags.selected = selected;
+                    cells[i].flags.selected = selected;
+                }
             }
         }
 
@@ -1148,7 +1276,7 @@ impl Session for TermSession {
         let cursor = Cursor {
             col: cursor_point.column.0 as u16,
             row: cursor_row.unwrap_or(0) as u16,
-            visible: cursor_shape != CursorShape::Hidden && cursor_row.is_some(),
+            visible: cursor_shown && cursor_row.is_some(),
         };
 
         let images = st.image_placements(&sources);
@@ -1164,6 +1292,7 @@ impl Session for TermSession {
             default_bg: palette::resolve(Color::Named(NamedColor::Background), colors, &st.theme),
             default_fg: palette::resolve(Color::Named(NamedColor::Foreground), colors, &st.theme),
             links,
+            marks,
             images,
         }
     }
@@ -1252,38 +1381,51 @@ impl Session for TermSession {
     }
 
     fn selection_text(&self) -> Option<String> {
-        let st = self.state.lock().unwrap();
-        if st.term.selection.as_ref()?.is_empty() {
+        let mut st = self.state.lock().unwrap();
+        let selection = st.term.selection.as_ref()?;
+        if selection.is_empty() {
             return None;
         }
-        st.term.selection_to_string().filter(|s| !s.is_empty())
+        let end = selection.to_range(&st.term)?.end.line;
+        st.text_up_to(end, Term::selection_to_string)
+            .filter(|s| !s.is_empty())
     }
 
     fn block_output(&self, id: BlockId) -> Option<String> {
-        let st = self.state.lock().unwrap();
-        let b = st.blocks.iter().find(|b| b.id == id)?;
-        let (start, end) = (b.output_line?, b.end_line?);
-        if end <= start {
-            return Some(String::new());
+        let mut st = self.state.lock().unwrap();
+        // The blocks' lines are on the main screen.
+        if st.term.mode().contains(TermMode::ALT_SCREEN) {
+            return None;
         }
+        let b = st.blocks.iter().find(|b| b.id == id)?;
+        let Some((start, end)) = st.existing(b.output_line?, b.end_line?) else {
+            return Some(String::new());
+        };
         let last_col = Column(st.term.columns().saturating_sub(1));
-        let text = st.term.bounds_to_string(
-            Point::new(st.line_of(start), Column(0)),
-            Point::new(st.line_of(end - 1), last_col),
-        );
+        let (first, last) = (st.line_of(start), st.line_of(end - 1));
+        let text = st.text_up_to(last, |term| {
+            term.bounds_to_string(Point::new(first, Column(0)), Point::new(last, last_col))
+        });
         Some(text.trim_end_matches('\n').to_string())
+    }
+
+    fn oldest_line(&self) -> i64 {
+        self.state.lock().unwrap().evicted
     }
 
     fn select_block_output(&self, id: BlockId) {
         let mut st = self.state.lock().unwrap();
+        if st.term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
         let Some(b) = st.blocks.iter().find(|b| b.id == id).cloned() else {
             return;
         };
         let Some(start) = b.output_line else { return };
         let end = b.end_line.unwrap_or_else(|| st.cursor_abs_line() + 1);
-        if end <= start {
+        let Some((start, end)) = st.existing(start, end) else {
             return;
-        }
+        };
         let mut sel = Selection::new(
             SelectionType::Lines,
             Point::new(st.line_of(start), Column(0)),

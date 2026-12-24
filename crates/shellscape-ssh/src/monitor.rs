@@ -676,7 +676,13 @@ impl Monitor {
     pub fn sample(&mut self) -> Result<Snapshot, SshError> {
         let out = self.client.exec(SAMPLE_SCRIPT)?;
         let now = Instant::now();
-        let raw = parse_sample(&out.stdout_str());
+        // Process and disk names end up in the pane: no escape sequences.
+        let text: String = out
+            .stdout_str()
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            .collect();
+        let raw = parse_sample(&text);
         if raw.os != "Linux" && raw.os != "Darwin" {
             return Err(SshError::Unsupported(format!(
                 "资源监控目前只支持 Linux 和 macOS 服务器（这台是 {}）",

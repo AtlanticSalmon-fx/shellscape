@@ -2,19 +2,38 @@
 
 /// Turn clipboard text into the bytes a terminal sends for a paste.
 ///
-/// Line endings become CR (what the Enter key sends). In bracketed-paste
-/// mode the text is wrapped in `ESC[200~ … ESC[201~` and any ESC inside is
-/// dropped, so pasted text can't end the bracket early and run as keystrokes.
+/// Line endings become CR (what the Enter key sends). Other control
+/// characters except tab are dropped: they would act as keys (ESC, Ctrl+C,
+/// …), and could end the `ESC[200~ … ESC[201~` around the text in
+/// bracketed-paste mode, so that the rest runs as if typed.
 pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
-    let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+    let text: String = text
+        .replace("\r\n", "\r")
+        .replace('\n', "\r")
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\r' | '\t'))
+        .collect();
     if bracketed {
-        let mut out = b"\x1b[200~".to_vec();
-        out.extend(normalized.bytes().filter(|&b| b != 0x1b));
-        out.extend_from_slice(b"\x1b[201~");
-        out
+        format!("\x1b[200~{text}\x1b[201~").into_bytes()
     } else {
-        normalized.into_bytes()
+        text.into_bytes()
     }
+}
+
+/// Text we put at the prompt for the user (a command from the history, a
+/// path, …), without running it: file names and recorded commands may hold
+/// line breaks or other control characters. Several lines go in as a paste,
+/// or as one line where the shell doesn't know pastes.
+pub fn encode_typed(text: &str, bracketed: bool) -> Vec<u8> {
+    let several = text.trim_end().contains(['\n', '\r', '\t']);
+    if several && bracketed {
+        return encode_paste(text.trim_end(), true);
+    }
+    text.chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .into_bytes()
 }
 
 pub struct Clipboard {
@@ -53,6 +72,20 @@ pub fn shell_quote(s: &str) -> String {
     }
 }
 
+/// Turn quoting for Unix shells, as [`shell_quote`] does it, into
+/// PowerShell's: a quote inside single quotes is doubled, and curly ones
+/// count too.
+pub fn powershell_quotes(cmd: &str) -> String {
+    let mut out = String::new();
+    for c in cmd.replace("'\\''", "''").chars() {
+        out.push(c);
+        if matches!(c, '\u{2018}'..='\u{201b}') {
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,6 +101,28 @@ mod tests {
             encode_paste("x\x1b[201~rm", true),
             b"\x1b[200~x[201~rm\x1b[201~".to_vec()
         );
+    }
+
+    #[test]
+    fn control_characters_are_not_pasted() {
+        let text = "a\x03b\x04c\x7fd\u{9b}201~e\tf";
+        assert_eq!(encode_paste(text, false), b"abcd201~e\tf");
+        assert_eq!(encode_paste(text, true), b"\x1b[200~abcd201~e\tf\x1b[201~");
+    }
+
+    #[test]
+    fn typed_text_never_presses_enter() {
+        assert_eq!(encode_typed("ls 中文 ", true), "ls 中文 ".as_bytes());
+        assert_eq!(encode_typed("ls\x1b[A\x03", true), b"ls[A");
+        assert_eq!(encode_typed("a\nb\n", true), b"\x1b[200~a\rb\x1b[201~");
+        assert_eq!(encode_typed("a\nb\tc", false), b"a b c");
+    }
+
+    #[test]
+    fn powershell_quoting() {
+        let q = |s| powershell_quotes(&shell_quote(s));
+        assert_eq!(q(r"C:\it's a.txt"), r"'C:\it''s a.txt'");
+        assert_eq!(q("a\u{2019}; b"), "'a\u{2019}\u{2019}; b'");
     }
 
     #[test]

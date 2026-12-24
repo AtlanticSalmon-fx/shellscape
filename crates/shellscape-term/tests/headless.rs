@@ -557,3 +557,86 @@ fn prompt_input_is_what_follows_the_input_mark() {
     let s = run_to_exit(r"printf '\033]133;A\007$ ls'");
     assert_eq!(s.prompt_input(), None);
 }
+
+#[test]
+fn combining_characters_stay_on_their_cell() {
+    // "é" as e + U+0301, the way macOS writes file names.
+    let s = run_to_exit("printf 'caf\\145\\314\\201 \\344\\270\\255|'");
+    let snap = s.snapshot();
+    assert_eq!(snap.row_text(0), "cafe\u{301} 中|");
+    assert_eq!(snap.marks_of(&snap.row(0)[3]), "\u{301}");
+    assert_eq!(snap.marks_of(&snap.row(0)[2]), "");
+    assert_eq!(snap.row(0)[7].ch, '|', "takes no column of its own");
+}
+
+#[test]
+fn a_wide_character_that_wraps_leaves_no_blank_in_the_text() {
+    let x = "x".repeat(37);
+    let s = run_to_exit(&format!(
+        "printf '\\033]133;A\\007$ \\033]133;B\\007{x}中文'"
+    ));
+    let snap = s.snapshot();
+    assert!(snap.row(0)[39].flags.leading_spacer);
+    assert_eq!(snap.row_text(1), "中文");
+    assert_eq!(s.prompt_input().unwrap().text, format!("{x}中文"));
+}
+
+#[test]
+fn selecting_half_a_wide_character_selects_all_of_it() {
+    use shellscape_core::{CellSide, GridPoint, SelectionKind};
+    let s = run_to_exit("printf 'a中文b，好的。'");
+    let p = |col| GridPoint { col, row: 0 };
+    let selected = || -> Vec<u16> {
+        let snap = s.snapshot();
+        (0..12)
+            .filter(|&c| snap.row(0)[c as usize].flags.selected)
+            .collect()
+    };
+    // Ends on the left cell of 文; starts on the right cell of 中.
+    s.start_selection(p(2), CellSide::Left, SelectionKind::Simple);
+    s.update_selection(p(3), CellSide::Right);
+    assert_eq!(s.selection_text().as_deref(), Some("中文"));
+    assert_eq!(selected(), [1, 2, 3, 4], "what shows is what is copied");
+
+    // Chinese punctuation ends a word.
+    s.start_selection(p(8), CellSide::Left, SelectionKind::Word);
+    assert_eq!(s.selection_text().as_deref(), Some("好的"));
+}
+
+#[test]
+fn output_longer_than_the_scrollback_can_be_read() {
+    // 5000 lines into a 100-line scrollback: most of the block is gone.
+    let session = run_with_scrollback(
+        r#"printf '\033]133;A\007$ '; printf '\033]133;C\007\n'; seq 1 5000; printf '\033]133;D;0\007'"#,
+        100,
+    );
+    let b = session.blocks()[0].clone();
+    assert!(b.output_line.unwrap() < session.oldest_line());
+
+    let text = session.block_output(b.id).expect("the lines that are left");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.last(), Some(&"5000"));
+    assert!((100..=105).contains(&lines.len()), "{} lines", lines.len());
+
+    session.select_block_output(b.id);
+    let selected = session.selection_text().expect("selected");
+    assert_eq!(selected.trim_end(), text);
+
+    // Folded, it is one row; unfolding shows the text again.
+    assert!(session.set_folded(b.id, true));
+    session.snapshot();
+    assert!(session.set_folded(b.id, false));
+    assert!(session.snapshot().text().contains("5000"));
+}
+
+#[test]
+fn a_block_that_left_the_scrollback_has_no_output() {
+    let session = run_with_scrollback(
+        r#"printf '\033]133;A\007$ '; printf '\033]133;C\007\n'; echo old; printf '\033]133;D;0\007'; seq 1 5000"#,
+        100,
+    );
+    let id = session.blocks()[0].id;
+    assert_eq!(session.block_output(id).as_deref(), Some(""));
+    session.select_block_output(id);
+    assert_eq!(session.selection_text(), None);
+}

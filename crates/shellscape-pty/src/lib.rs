@@ -1,6 +1,9 @@
 //! Local shell transport backed by `portable-pty` (Unix PTY / Windows ConPTY).
 
 mod integration;
+mod private_dir;
+
+pub use private_dir::private_dir;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};

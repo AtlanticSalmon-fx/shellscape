@@ -1,8 +1,8 @@
 //! CSV / TSV files as an aligned table: frozen header, one column
 //! selected (←/→) for sorting, filtered with the table filter syntax.
 
+use shellscape_core::CellWidth;
 use shellscape_table::{ColumnKind, SortDir, Table, TableView};
-use unicode_width::UnicodeWidthStr;
 
 use crate::line::{Line, Seg, pad, pad_left};
 

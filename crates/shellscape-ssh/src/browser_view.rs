@@ -16,8 +16,9 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use shellscape_core::{CellWidth, tail};
 use shellscape_core::{Transport, TransportError, TransportKind, WindowSize};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 use crate::client::{SshClient, SshError};
 use crate::monitor_view::human_bytes;
@@ -461,7 +462,11 @@ impl Browser {
         let cols = size.cols.max(10) as usize;
         let rows = size.rows.max(4) as usize;
         let mut lines: Vec<String> = Vec::new();
-        let title = format!(" {}{}", self.cwd, if self.loading { "  …" } else { "" });
+        let title = format!(
+            " {}{}",
+            clean(&self.cwd),
+            if self.loading { "  …" } else { "" }
+        );
         lines.push(format!("\x1b[7m{}\x1b[0m", pad(&title, cols)));
 
         let preview_rows = match &self.preview {
@@ -488,10 +493,11 @@ impl Browser {
             } else {
                 human_bytes(e.size as f64)
             };
+            let name = clean(&e.name);
             let name = match e.kind {
-                EntryKind::Dir => format!("{}/", e.name),
-                EntryKind::Symlink => format!("{} ↪", e.name),
-                _ => e.name.clone(),
+                EntryKind::Dir => format!("{name}/"),
+                EntryKind::Symlink => format!("{name} ↪"),
+                _ => name,
             };
             let body = format!(
                 "{mark} {color}{}\x1b[0m {:>7}  {}",
@@ -512,14 +518,10 @@ impl Browser {
                 lines.push(String::new());
             }
             image_row = Some(lines.len() + 2);
+            let name = format!("── {} ", clean(crate::sftp::remote_name(path)));
             lines.push(format!(
                 "\x1b[90m{}\x1b[0m",
-                fit(&format!("── {} ", crate::sftp::remote_name(path)), cols)
-                    + &"─".repeat(
-                        cols.saturating_sub(
-                            format!("── {} ", crate::sftp::remote_name(path)).width()
-                        )
-                    )
+                fit(&name, cols) + &"─".repeat(cols.saturating_sub(name.width()))
             ));
             for l in text.iter().take(preview_rows.saturating_sub(1)) {
                 lines.push(l.clone());
@@ -534,34 +536,35 @@ impl Browser {
             out.push_str(&clip_ansi(l, cols));
             out.push_str("\x1b[0m\x1b[K\r\n");
         }
+        // Where a name is typed: the input method composes there.
+        let mut caret = None;
+        let mut field = |label: &str, input: &str| {
+            // A long name shows its end, which is being typed.
+            let shown = tail(input, cols.saturating_sub(label.width() + 1));
+            caret = Some(label.width() + shown.width() + 1);
+            format!("{label}\x1b[0m{shown}\x1b[7m \x1b[0m\x1b[90m  Enter 确定 · Esc 取消")
+        };
         let foot = if let Some(p) = &self.prompt {
             match p {
                 Prompt::Delete { name, dir, .. } => format!(
-                    " \x1b[33m删除{} {name}？\x1b[0m\x1b[90m y 确定，其他键取消",
+                    " \x1b[33m删除{} {}？\x1b[0m\x1b[90m y 确定，其他键取消",
                     if *dir {
                         "文件夹（含里面所有文件）"
                     } else {
                         ""
-                    }
+                    },
+                    clean(name)
                 ),
-                Prompt::Rename { input, .. } => {
-                    format!(
-                        " 重命名为：\x1b[0m{input}\x1b[7m \x1b[0m\x1b[90m  Enter 确定 · Esc 取消"
-                    )
-                }
-                Prompt::Mkdir { input } => {
-                    format!(
-                        " 新文件夹名：\x1b[0m{input}\x1b[7m \x1b[0m\x1b[90m  Enter 确定 · Esc 取消"
-                    )
-                }
+                Prompt::Rename { input, .. } => field(" 重命名为：", &clean(input)),
+                Prompt::Mkdir { input } => field(" 新文件夹名：", &clean(input)),
             }
         } else if self.status.is_empty() {
             " ↑↓ 选择 · Enter 打开 · ← 上一级 · d 下载 · x 取消 · o 显示下载 · D 删除 · R 重命名 · n 新文件夹 · . 隐藏 · r 刷新 · q 关闭"
                 .to_string()
         } else {
-            format!(" {}", self.status)
+            format!(" {}", clean(&self.status))
         };
-        out.push_str(&format!("\x1b[90m{}\x1b[0m\x1b[K", fit(&foot, cols)));
+        out.push_str(&format!("\x1b[90m{}\x1b[0m\x1b[K", clip_ansi(&foot, cols)));
         if let (Some(img), Some(row)) = (&mut self.image, image_row) {
             if let Some(data) = img.pending.take() {
                 out.push_str(&kitty_transmit(img.id, &data));
@@ -574,6 +577,9 @@ impl Browser {
                 row + 1,
                 img.id
             ));
+        }
+        if let Some(col) = caret {
+            out.push_str(&format!("\x1b[{rows};{col}H"));
         }
         out
     }
@@ -626,6 +632,14 @@ fn fit(s: &str, width: usize) -> String {
         out.push(c);
     }
     out
+}
+
+/// Text from the server (names, error messages) without control characters,
+/// which could otherwise act as escape sequences in the pane.
+pub(crate) fn clean(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .collect()
 }
 
 fn pad(s: &str, width: usize) -> String {
@@ -683,6 +697,8 @@ enum Msg {
     Previewed(String, Result<Vec<u8>, String>),
     Status(String),
     Downloaded(PathBuf, String),
+    /// The pane was closed.
+    Quit,
 }
 
 /// See the module docs.
@@ -765,6 +781,7 @@ impl FileBrowserPane {
                             break;
                         }
                     }
+                    Msg::Quit => break,
                     Msg::Resize(s) => size = s,
                     Msg::Listed(dir, r) => b.listed(dir, r),
                     Msg::Previewed(path, r) => match r {
@@ -907,6 +924,10 @@ fn io_worker(
             }
             Job::Download(path) => {
                 let name = crate::sftp::remote_name(&path).to_string();
+                let Some(name) = crate::sftp::local_name(&name) else {
+                    let _ = back.send(Msg::Status(format!("下载不了：文件名 {name:?} 不正常")));
+                    continue;
+                };
                 let _ = std::fs::create_dir_all(&downloads);
                 let target = unique_local_path(&downloads, &name);
                 let transfer =
@@ -975,6 +996,10 @@ impl Transport for FileBrowserPane {
 
     fn try_wait(&mut self) -> Option<i32> {
         *self.exit.lock().unwrap()
+    }
+
+    fn kill(&mut self) {
+        let _ = self.tx.send(Msg::Quit);
     }
 }
 
@@ -1234,6 +1259,25 @@ mod tests {
         }
         let f = b.render(WindowSize::cells(80, 12));
         assert!(f.contains("2小时前") && f.contains("2.0K") && f.contains("world"));
+    }
+
+    #[test]
+    fn typing_a_long_name_shows_its_end_and_leaves_the_cursor_there() {
+        let mut b = browser();
+        b.prompt = Some(Prompt::Mkdir {
+            input: "很长的文件夹名字".repeat(5) + "结尾",
+        });
+        let f = b.render(WindowSize::cells(40, 12));
+        let foot = f.rsplit("\r\n").next().unwrap();
+        assert!(foot.contains("结尾\x1b[7m \x1b[0m"), "{foot:?}");
+        assert!(foot.ends_with("\x1b[12;40H"), "{foot:?}");
+        b.prompt = Some(Prompt::Mkdir {
+            input: "资料".into(),
+        });
+        let f = b.render(WindowSize::cells(80, 12));
+        // Colors don't count as text: the whole hint fits.
+        assert!(f.contains("Enter 确定 · Esc 取消"));
+        assert!(f.ends_with("\x1b[12;18H"), "{f:?}");
     }
 
     #[test]

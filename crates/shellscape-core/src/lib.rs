@@ -14,6 +14,7 @@ pub mod links;
 pub mod screen;
 pub mod search;
 pub mod session;
+pub mod text;
 pub mod theme;
 pub mod transport;
 
@@ -26,5 +27,6 @@ pub use screen::{
 };
 pub use search::{LinePoint, SearchError, SearchMatch, SearchQuery};
 pub use session::{CellSide, GridPoint, MouseMode, PromptInput, SelectionKind, Session, SessionId};
+pub use text::{CellWidth, tail};
 pub use theme::Theme;
 pub use transport::{Transport, TransportError, TransportKind, WindowSize};

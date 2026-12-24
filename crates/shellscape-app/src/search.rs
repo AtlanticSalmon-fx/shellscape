@@ -2,13 +2,14 @@
 //! stepping between matches. The matching itself happens in the engine
 //! ([`Session::search`]); this module only keeps UI state.
 
+use shellscape_core::CellWidth;
 use shellscape_core::{
     BlockId, CellFlags, CommandBlock, Rgb, ScreenSnapshot, SearchMatch, SearchQuery, Session,
 };
-use unicode_width::UnicodeWidthStr;
 use winit::event::KeyEvent;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
+use crate::ime::{self, Preedit};
 use crate::overlay;
 
 /// Keep at most this many matches (the newest).
@@ -210,6 +211,10 @@ impl Search {
                     continue;
                 };
                 let base = row as usize * cols as usize;
+                let next = base + to as usize + 1;
+                // The last character may be a wide one.
+                let wide = (to + 1) < cols && snap.cells[next].flags.wide_spacer;
+                let to = to + u16::from(wide);
                 for c in &mut snap.cells[base + from as usize..=base + to as usize] {
                     if is_focus {
                         c.bg = FOCUS_BG;
@@ -224,45 +229,45 @@ impl Search {
 
     /// Draw the find bar in the top-right corner of the view:
     /// ` 查找 query▏  3/17  .* `
-    pub fn draw_bar(&self, snap: &mut ScreenSnapshot) {
+    /// with the input method's unfinished text (if it goes here) after the
+    /// query. Returns the cell of the caret.
+    pub fn draw_bar(
+        &self,
+        snap: &mut ScreenSnapshot,
+        preedit: Option<&Preedit>,
+    ) -> Option<(u16, u16)> {
         if snap.rows == 0 || snap.cols < 10 {
-            return;
+            return None;
         }
+        let composing = preedit.map_or(0, Preedit::width);
         let status = self.status();
         let label = "查找 ";
         let regex = " .* ";
         let fixed = 1 + label.width() + 1 + 2 + status.width() + 1 + regex.width();
         let cols = snap.cols as usize;
-        let want = (fixed + self.query.width().max(14)).min(cols);
+        let want = (fixed + (self.query.width() + composing).max(14)).min(cols);
         // Show the end of a long query.
-        let room = want.saturating_sub(fixed);
-        let mut shown = self.query.as_str();
-        while shown.width() > room {
-            let mut it = shown.chars();
-            it.next();
-            shown = it.as_str();
-        }
+        let room = want.saturating_sub(fixed + composing);
+        let shown = shellscape_core::tail(&self.query, room);
         let start = cols - want;
         let row = 0;
         let base = row * cols;
-        for c in &mut snap.cells[base + start..base + cols] {
-            c.ch = ' ';
-            c.bg = BAR_BG;
-            c.fg = BAR_FG;
-            c.flags = CellFlags::default();
-        }
+        overlay::fill(snap, row, start, cols, BAR_BG);
         let flags = CellFlags::default();
         let mut col = start + 1;
         col = overlay::put_text_with(snap, 0, col as u16, label, BAR_DIM, flags, |_, _| {});
         col = overlay::put_text_with(snap, 0, col as u16, shown, BAR_FG, flags, |_, _| {});
-        col = overlay::put_text_with(snap, 0, col as u16, "▏", BAR_ON, flags, |_, _| {});
+        let mut caret = col;
+        if let Some(p) = preedit {
+            (col, caret) = ime::put_in_field(snap, 0, col, p, BAR_FG);
+        }
+        overlay::put_text(snap, 0, col as u16, "▏", BAR_ON, flags);
         let status_col = cols - regex.width() - 1 - status.width();
         let color = if self.error.is_some() {
             BAR_ERR
         } else {
             BAR_DIM
         };
-        let _ = col;
         overlay::put_text_with(snap, 0, status_col as u16, &status, color, flags, |_, _| {});
         let regex_col = cols - regex.width();
         let (fg, bold) = if self.regex {
@@ -286,6 +291,7 @@ impl Search {
         if snap.cursor.row == 0 && snap.cursor.col as usize >= start {
             snap.cursor.visible = false;
         }
+        Some((caret.min(cols - 1) as u16, 0))
     }
 }
 
@@ -397,6 +403,16 @@ mod tests {
     }
 
     #[test]
+    fn highlight_covers_both_cells_of_a_wide_character() {
+        let s = search_with(vec![m(10, 0, 2)]);
+        let mut v = snap(5, &[10]);
+        overlay::put_text(&mut v, 0, 0, "中文", BAR_FG, CellFlags::default());
+        s.highlight(&mut v);
+        let hit: Vec<bool> = v.row(0).iter().map(|c| c.bg == FOCUS_BG).collect();
+        assert_eq!(hit, [true, true, true, true, false]);
+    }
+
+    #[test]
     fn typing_editing_and_keys() {
         let mut s = Search::new(false);
         assert_eq!(s.insert("foo\nbar"), KeyOutcome::Edited);
@@ -413,7 +429,7 @@ mod tests {
     fn bar_fits_and_shows_status() {
         let s = search_with(vec![m(1, 0, 0), m(2, 0, 0)]);
         let mut v = snap(60, &[0, 1, 2]);
-        s.draw_bar(&mut v);
+        s.draw_bar(&mut v, None);
         let top = v.row_text(0);
         assert!(top.contains("查找 x"), "{top:?}");
         assert!(top.contains("2/2"), "{top:?}");
@@ -422,8 +438,24 @@ mod tests {
         let mut long = Search::new(true);
         long.query = "a".repeat(100) + "END";
         let mut v = snap(30, &[0]);
-        long.draw_bar(&mut v);
+        long.draw_bar(&mut v, None);
         assert!(v.row_text(0).contains("END"));
+    }
+
+    #[test]
+    fn composing_shows_after_the_query() {
+        let mut p = Preedit::default();
+        p.set("中 guo".into(), Some("中".len()));
+        for cols in [60, 30] {
+            let mut s = Search::new(false);
+            s.query = "日志错误信息很长很长很长很长".into();
+            let mut v = snap(cols, &[0, 1]);
+            let (col, row) = s.draw_bar(&mut v, Some(&p)).unwrap();
+            let top = v.row_text(0);
+            assert!(top.contains("很长中 guo▏"), "{cols}: {top:?}");
+            assert_eq!(row, 0);
+            assert_eq!(v.row(0)[col as usize + 1].ch, 'g', "at the caret");
+        }
     }
 
     #[test]

@@ -3,8 +3,8 @@
 
 use std::time::{Duration, Instant};
 
+use shellscape_core::CellWidth;
 use shellscape_core::{CellFlags, Rgb, ScreenSnapshot};
-use unicode_width::UnicodeWidthStr;
 
 use crate::overlay;
 

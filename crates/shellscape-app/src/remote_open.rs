@@ -2,12 +2,12 @@
 //! existing connection into a temporary folder, then open it with the
 //! system's default app (like a local file).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use shellscape_ssh::{ConnectOptions, SshConfig, sftp};
 use winit::event_loop::EventLoopProxy;
 
-use crate::UserEvent;
+use crate::{UserEvent, links};
 
 /// Remote path of `name` from a listing: relative to the directory `ls`
 /// was given (if any) and the shell's directory (or the login directory).
@@ -37,8 +37,8 @@ pub fn remote_path(cwd: &str, ls_dir: Option<&str>, home: &str, name: &str) -> S
     sftp::remote_join(&base, &name)
 }
 
-/// Local copy location: `<tmp>/shellscape-remote/<dest>/<file name>`.
-pub fn local_copy(dest: &str, remote: &str) -> PathBuf {
+/// Local copy location: `<dir>/remote/<dest>/<file name>`.
+pub fn local_copy(dir: &Path, dest: &str, remote: &str) -> PathBuf {
     let safe: String = dest
         .chars()
         .map(|c| {
@@ -49,11 +49,10 @@ pub fn local_copy(dest: &str, remote: &str) -> PathBuf {
             }
         })
         .collect();
-    let file = remote.rsplit('/').find(|s| !s.is_empty()).unwrap_or("file");
-    std::env::temp_dir()
-        .join("shellscape-remote")
-        .join(safe)
-        .join(file)
+    let file = remote.rsplit('/').find(|s| !s.is_empty()).unwrap_or("");
+    dir.join("remote")
+        .join(sftp::local_name(&safe).unwrap_or_else(|| "server".into()))
+        .join(sftp::local_name(file).unwrap_or_else(|| "file".into()))
 }
 
 /// Download and open in the background; progress goes to notices.
@@ -73,6 +72,14 @@ pub fn start(
             say(format!("打开失败：还没连上 {dest}"), true);
             return;
         };
+        // Not a folder that other users of this machine can get into.
+        let dir = match shellscape_pty::private_dir() {
+            Ok(d) => d,
+            Err(e) => {
+                say(format!("打开失败：没有临时文件夹：{e}"), true);
+                return;
+            }
+        };
         let result = (|| {
             let fs = client.sftp()?;
             let home = fs.home().unwrap_or_else(|_| ".".into());
@@ -80,7 +87,7 @@ pub fn start(
                 .filter(|d| d.starts_with('/'))
                 .unwrap_or_else(|| home.clone());
             let remote = remote_path(&cwd, ls_dir.as_deref(), &home, &name);
-            let local = local_copy(&dest, &remote);
+            let local = local_copy(&dir, &dest, &remote);
             if let Some(parent) = local.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -89,7 +96,18 @@ pub fn start(
             Ok::<_, shellscape_ssh::SshError>((remote, local))
         })();
         match result {
-            Ok((remote, local)) => match crate::open_path(&local) {
+            // The server chose the name: never run it.
+            Ok((remote, local)) if links::runs(&local) => {
+                let _ = links::reveal(&local);
+                say(
+                    format!(
+                        "已下载 {dest}:{remote}。它是程序，没有直接运行，在 {}",
+                        local.display()
+                    ),
+                    false,
+                );
+            }
+            Ok((remote, local)) => match links::open_file(&local) {
                 Ok(()) => say(format!("已下载并打开 {dest}:{remote}"), false),
                 Err(e) => say(
                     format!("已下载到 {}，但打开失败：{e}", local.display()),
@@ -124,10 +142,11 @@ mod tests {
             remote_path("/srv", None, "/home/u", "/etc/hosts"),
             "/etc/hosts"
         );
-        let p = local_copy("me@web:2222", "/srv/a b.txt");
-        assert!(
-            p.ends_with("shellscape-remote/me@web_2222/a b.txt"),
-            "{p:?}"
+        let copy = |dest, remote| local_copy(Path::new("tmp"), dest, remote);
+        assert_eq!(
+            copy("me@web:2222", "/srv/a b.txt"),
+            Path::new("tmp/remote/me@web_2222/a b.txt")
         );
+        assert_eq!(copy("..", "/srv/.."), Path::new("tmp/remote/server/file"));
     }
 }

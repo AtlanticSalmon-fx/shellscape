@@ -9,3 +9,6 @@ rust-version.workspace = true
 [dependencies]
 shellscape-core.workspace = true
 portable-pty.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
