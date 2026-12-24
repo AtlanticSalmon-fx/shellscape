@@ -33,6 +33,10 @@ pub enum Mark {
     EnterAlt,
     /// An inline-image sequence, still encoded.
     Graphic(Graphic),
+    /// The last this many bytes before the offset are the rest of an
+    /// overlong OSC string: don't feed them to the parser, which would
+    /// keep them all in memory.
+    Skip(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,13 +72,33 @@ enum StrKind {
     Dcs,
 }
 
+/// How far into a DCS string we are.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Dcs {
+    /// Still in the parameters before the first letter.
+    #[default]
+    Params,
+    /// That letter was `q`: image data follows.
+    Sixel,
+    Other,
+}
+
 #[derive(Default)]
 pub struct Scanner {
     state: State,
     buf: Vec<u8>,
+    /// Length of the OSC string so far, including what `buf` left out.
+    osc_len: usize,
+    /// Bytes of an overlong OSC string to skip, up to the current one.
+    skipped: usize,
+    dcs: Dcs,
 }
 
 const MAX_OSC: usize = 4096;
+/// Longest OSC string (title, link, …) the parser gets to see.
+const MAX_OSC_FED: usize = 64 * 1024;
+/// The same for a clipboard write (OSC 52).
+const MAX_CLIPBOARD_FED: usize = 16 * 1024 * 1024;
 /// Encoded images can be large; anything bigger is dropped.
 const MAX_IMAGE: usize = 64 * 1024 * 1024;
 
@@ -99,15 +123,8 @@ impl Scanner {
                     0
                 }
             }
-            Some(StrKind::Dcs) => {
-                // Parameters, then `q` for sixel.
-                let sixel = self
-                    .buf
-                    .iter()
-                    .position(|b| !matches!(b, b'0'..=b'9' | b';'))
-                    .is_none_or(|i| self.buf[i] == b'q');
-                if sixel { MAX_IMAGE } else { 0 }
-            }
+            Some(StrKind::Dcs) if self.dcs == Dcs::Other => 0,
+            Some(StrKind::Dcs) => MAX_IMAGE,
         };
         self.buf.len() < limit
     }
@@ -141,6 +158,7 @@ impl Scanner {
     fn after_esc(&mut self, i: usize, b: u8, out: &mut Vec<(usize, Mark)>) -> State {
         if b == b']' {
             self.buf.clear();
+            self.osc_len = 0;
             State::Osc
         } else if b == b'[' {
             self.buf.clear();
@@ -150,14 +168,28 @@ impl Scanner {
             State::Str(StrKind::Apc)
         } else if b == b'P' {
             self.buf.clear();
+            self.dcs = Dcs::Params;
             State::Str(StrKind::Dcs)
         } else if b == b'c' {
             out.push((i, Mark::ClearHistory));
             State::Ground
-        } else if b == 0x1b {
+        } else if b == 0x1b || (b < 0x20 && !matches!(b, 0x18 | 0x1a)) || b >= 0x7f {
+            // Controls take effect inside a sequence without ending it.
             State::Esc
         } else {
             State::Ground
+        }
+    }
+
+    /// The most bytes of the current OSC string to feed to the parser.
+    fn osc_limit(&self) -> usize {
+        if self.buf.starts_with(b"52;") {
+            MAX_CLIPBOARD_FED
+        } else if is_iterm_file(&self.buf) {
+            // Collected here; the parser has no use for it.
+            MAX_OSC
+        } else {
+            MAX_OSC_FED
         }
     }
 
@@ -166,6 +198,9 @@ impl Scanner {
     pub fn scan(&mut self, bytes: &[u8]) -> Vec<(usize, Mark)> {
         let mut out = Vec::new();
         for (i, &b) in bytes.iter().enumerate() {
+            if self.skipped > 0 && matches!(b, 0x07 | 0x18 | 0x1a | 0x1b) {
+                out.push((i, Mark::Skip(std::mem::take(&mut self.skipped))));
+            }
             self.state = match std::mem::take(&mut self.state) {
                 State::Ground => {
                     if b == 0x1b {
@@ -188,9 +223,14 @@ impl Scanner {
                         State::Ground
                     }
                     0x1b => State::OscEsc,
+                    0x18 | 0x1a => State::Ground,
                     _ => {
                         if self.keep(None) {
                             self.buf.push(b);
+                        }
+                        self.osc_len += 1;
+                        if self.osc_len > self.osc_limit() {
+                            self.skipped += 1;
                         }
                         State::Osc
                     }
@@ -200,6 +240,13 @@ impl Scanner {
                     // BEL doesn't end these, but CAN/SUB abort them.
                     0x18 | 0x1a => State::Ground,
                     _ => {
+                        if kind == StrKind::Dcs && self.dcs == Dcs::Params {
+                            self.dcs = match b {
+                                b'0'..=b'9' | b';' => Dcs::Params,
+                                b'q' => Dcs::Sixel,
+                                _ => Dcs::Other,
+                            };
+                        }
                         if self.keep(Some(kind)) {
                             self.buf.push(b);
                         } else if self.buf.len() >= MAX_IMAGE {
@@ -253,14 +300,14 @@ impl Scanner {
                             out.push((i + 1, m));
                         }
                         State::Ground
-                    } else if b == b']' {
-                        self.buf.clear();
-                        State::Osc
                     } else {
-                        State::Ground
+                        self.after_esc(i, b, &mut out)
                     }
                 }
             };
+        }
+        if self.skipped > 0 {
+            out.push((bytes.len(), Mark::Skip(std::mem::take(&mut self.skipped))));
         }
         out
     }
@@ -280,6 +327,11 @@ fn parse(body: &[u8]) -> Option<Mark> {
         // file://host/path: drop the scheme and host, keep the path.
         let path = url.strip_prefix("file://")?;
         let path = percent_decode(&path[path.find('/')?..]);
+        // A network share: looking at it (for links, suggestions) would make
+        // Windows send the user's credentials to whatever server it names.
+        if cfg!(windows) && (path.starts_with("//") || path.starts_with("/\\")) {
+            return None;
+        }
         // Windows: file://host/C:/Users/x -> C:/Users/x
         let b = path.as_bytes();
         if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
@@ -392,7 +444,9 @@ mod tests {
         );
         let big = format!("\x1b]1337;File=inline=1:{}\x07", "A".repeat(10_000));
         let m = s.scan(big.as_bytes());
-        let Mark::Graphic(Graphic::Iterm(body)) = &m[0].1 else {
+        // Most of it is kept from the parser, which has no use for it.
+        assert!(matches!(m[0].1, Mark::Skip(_)));
+        let Mark::Graphic(Graphic::Iterm(body)) = &m[1].1 else {
             panic!()
         };
         assert_eq!(body.len(), 10_000 + 19, "image OSCs aren't cut at 4 KiB");
@@ -405,6 +459,36 @@ mod tests {
         let m = s.scan(b"\x1bP$qm\x1b\\\x1b_Xyz\x1b\\\x1b_Ga=T\x1b]133;A\x07");
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].1, Mark::PromptStart);
+    }
+
+    #[test]
+    fn overlong_strings_are_skipped() {
+        let mut s = Scanner::default();
+        let long = "x".repeat(MAX_OSC_FED + 10);
+        // `2;` counts too, so 12 bytes are over the limit.
+        let m = s.scan(format!("\x1b]2;{long}").as_bytes());
+        assert_eq!(m, vec![(4 + long.len(), Mark::Skip(12))]);
+        let m = s.scan(b"yyy\x07\x1b]133;A\x07");
+        assert_eq!(m, vec![(3, Mark::Skip(3)), (12, Mark::PromptStart)]);
+        // A copied text may be longer.
+        let m = s.scan(format!("\x1b]52;c;{long}\x07").as_bytes());
+        assert!(m.is_empty());
+    }
+
+    #[test]
+    fn stays_in_step_with_the_parser() {
+        let mut s = Scanner::default();
+        // Controls inside `ESC ]`, a string cut off by CAN or another ESC.
+        assert_eq!(s.scan(b"\x1b\n]133;A\x07")[0].1, Mark::PromptStart);
+        assert_eq!(
+            s.scan(b"\x1b]2;a\x18\x1b]133;A\x07"),
+            vec![(14, Mark::PromptStart)]
+        );
+        assert_eq!(
+            s.scan(b"\x1b]2;a\x1b[2J"),
+            vec![(9, Mark::ClearScreen)],
+            "a new sequence ends the string"
+        );
     }
 
     #[test]
