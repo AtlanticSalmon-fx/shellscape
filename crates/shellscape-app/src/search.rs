@@ -2,10 +2,10 @@
 //! stepping between matches. The matching itself happens in the engine
 //! ([`Session::search`]); this module only keeps UI state.
 
+use shellscape_core::CellWidth;
 use shellscape_core::{
     BlockId, CellFlags, CommandBlock, Rgb, ScreenSnapshot, SearchMatch, SearchQuery, Session,
 };
-use unicode_width::UnicodeWidthStr;
 use winit::event::KeyEvent;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
@@ -211,6 +211,10 @@ impl Search {
                     continue;
                 };
                 let base = row as usize * cols as usize;
+                let next = base + to as usize + 1;
+                // The last character may be a wide one.
+                let wide = (to + 1) < cols && snap.cells[next].flags.wide_spacer;
+                let to = to + u16::from(wide);
                 for c in &mut snap.cells[base + from as usize..=base + to as usize] {
                     if is_focus {
                         c.bg = FOCUS_BG;
@@ -244,21 +248,11 @@ impl Search {
         let want = (fixed + (self.query.width() + composing).max(14)).min(cols);
         // Show the end of a long query.
         let room = want.saturating_sub(fixed + composing);
-        let mut shown = self.query.as_str();
-        while shown.width() > room {
-            let mut it = shown.chars();
-            it.next();
-            shown = it.as_str();
-        }
+        let shown = shellscape_core::tail(&self.query, room);
         let start = cols - want;
         let row = 0;
         let base = row * cols;
-        for c in &mut snap.cells[base + start..base + cols] {
-            c.ch = ' ';
-            c.bg = BAR_BG;
-            c.fg = BAR_FG;
-            c.flags = CellFlags::default();
-        }
+        overlay::fill(snap, row, start, cols, BAR_BG);
         let flags = CellFlags::default();
         let mut col = start + 1;
         col = overlay::put_text_with(snap, 0, col as u16, label, BAR_DIM, flags, |_, _| {});
@@ -406,6 +400,16 @@ mod tests {
         let mut v = snap(5, &[10, 11, 12]);
         s.highlight(&mut v);
         assert_eq!(v.row(1)[0].bg, FOCUS_BG);
+    }
+
+    #[test]
+    fn highlight_covers_both_cells_of_a_wide_character() {
+        let s = search_with(vec![m(10, 0, 2)]);
+        let mut v = snap(5, &[10]);
+        overlay::put_text(&mut v, 0, 0, "中文", BAR_FG, CellFlags::default());
+        s.highlight(&mut v);
+        let hit: Vec<bool> = v.row(0).iter().map(|c| c.bg == FOCUS_BG).collect();
+        assert_eq!(hit, [true, true, true, true, false]);
     }
 
     #[test]

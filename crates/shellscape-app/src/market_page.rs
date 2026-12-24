@@ -12,16 +12,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+use shellscape_core::CellWidth;
 use shellscape_core::{CellFlags, ScreenSnapshot};
 use shellscape_market::{self as market, Index, Installed, Item, Kind, Status};
-use unicode_width::UnicodeWidthStr;
 use winit::event::KeyEvent;
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 use crate::ime::Preedit;
-use crate::settings_page::{
-    ACCENT, BAR_BG, BUTTON_BG, DIM, FG, HEAD_BG, PAGE_BG, SEL_BG, fill, put,
-};
+use crate::overlay::fill;
+use crate::settings_page::{ACCENT, BAR_BG, BUTTON_BG, DIM, FG, HEAD_BG, PAGE_BG, SEL_BG, put};
 use crate::table::truncate;
 use shellscape_core::Rgb;
 

@@ -4,8 +4,7 @@
 //! The preedit never reaches the program; only the committed text does.
 //! Drawing it into a copy of the snapshot keeps the renderer unaware of IME.
 
-use shellscape_core::{CellFlags, Rgb, ScreenSnapshot};
-use unicode_width::UnicodeWidthChar;
+use shellscape_core::{CellFlags, CellWidth, Rgb, ScreenSnapshot, tail};
 
 use crate::overlay;
 
@@ -40,16 +39,12 @@ impl Preedit {
 
     /// Columns of the text before the caret.
     pub fn caret_width(&self) -> usize {
-        cells(&self.text[..self.caret()])
+        self.text[..self.caret()].width()
     }
 
     pub fn width(&self) -> usize {
-        cells(&self.text)
+        self.text.width()
     }
-}
-
-fn cells(s: &str) -> usize {
-    s.chars().map(|c| c.width().unwrap_or(0)).sum()
 }
 
 /// Where typed text goes, and so where the composition is drawn, the
@@ -107,17 +102,12 @@ pub fn overlay(snap: &mut ScreenSnapshot, preedit: &Preedit) {
         underline: true,
         ..Default::default()
     };
-    let mut text = preedit.text.as_str();
-    let mut caret = preedit.caret();
-    while cells(text) > cols {
-        let first = text.chars().next().map_or(0, char::len_utf8);
-        text = &text[first..];
-        caret = caret.saturating_sub(first);
-    }
-    let start = (snap.cursor.col as usize).min(cols - cells(text));
+    let text = tail(&preedit.text, cols);
+    let caret = (preedit.caret() + text.len()).saturating_sub(preedit.text.len());
+    let start = (snap.cursor.col as usize).min(cols - text.width());
     let (row, fg) = (snap.cursor.row, snap.default_fg);
     overlay::put_text(snap, row, start as u16, text, fg, flags);
-    snap.cursor.col = (start + cells(&text[..caret])).min(cols - 1) as u16;
+    snap.cursor.col = (start + text[..caret].width()).min(cols - 1) as u16;
 }
 
 /// Draw the composition inside one of the app's own text fields: what is

@@ -11,7 +11,7 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{Config, TermMode};
+use alacritty_terminal::term::{Config, SEMANTIC_ESCAPE_CHARS, TermMode};
 use alacritty_terminal::vte::ansi::{self, Color, CursorShape, NamedColor};
 
 use shellscape_core::{
@@ -189,6 +189,12 @@ struct Anchors {
     /// dropped off the bottom).
     cursor: Option<Anchor>,
 }
+
+/// Punctuation that ends a word on double click, besides the ASCII set.
+const CJK_PUNCTUATION: &str = "\u{3000}，。、；：？！…—·“”‘’（）【】《》〈〉「」『』〔〕～￥";
+
+/// Combining characters shown per cell, at most.
+const MAX_MARKS: usize = 16;
 
 /// Most images kept per session, and their pixel data in bytes.
 const MAX_PLACEMENTS: usize = 256;
@@ -635,8 +641,12 @@ impl State {
                     cursor_at = Some(chars.len());
                 }
                 let cell = &row[Column(x)];
-                if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                if !cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
                     chars.push(cell.c);
+                    chars.extend(cell.zerowidth().unwrap_or_default());
                 }
             }
             let wraps = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
@@ -920,6 +930,7 @@ impl TermSession {
         };
         let term_config = Config {
             scrolling_history: config.scrollback + SLACK,
+            semantic_escape_chars: format!("{SEMANTIC_ESCAPE_CHARS}{CJK_PUNCTUATION}"),
             ..Config::default()
         };
         let dims = Dims {
@@ -1168,6 +1179,7 @@ impl Session for TermSession {
         };
         let mut cells = vec![blank; cols * rows];
         let mut links: Vec<String> = Vec::new();
+        let mut marks: Vec<String> = Vec::new();
         let mut link_ids: HashMap<String, usize> = HashMap::new();
 
         for (r, src) in sources.iter().enumerate() {
@@ -1222,6 +1234,13 @@ impl Session for TermSession {
                     });
                     (i + 1).min(u16::MAX as usize) as u16
                 });
+                let marks = match cell.zerowidth() {
+                    Some(z) if !z.is_empty() && marks.len() < u16::MAX as usize => {
+                        marks.push(z.iter().take(MAX_MARKS).collect());
+                        marks.len() as u16
+                    }
+                    _ => 0,
+                };
                 cells[r * cols + col] = ScreenCell {
                     ch: cell.c,
                     fg,
@@ -1232,11 +1251,21 @@ impl Session for TermSession {
                         underline: f.intersects(Flags::ALL_UNDERLINES),
                         strikeout: f.contains(Flags::STRIKEOUT),
                         wide_spacer: f.contains(Flags::WIDE_CHAR_SPACER),
+                        leading_spacer: f.contains(Flags::LEADING_WIDE_CHAR_SPACER),
                         selected: selection.is_some_and(|s| s.contains(point)),
                         wraps: f.contains(Flags::WRAPLINE),
                         link,
+                        marks,
                     },
                 };
+                // Copying takes a wide character whole when either half
+                // is selected: show it that way.
+                if col > 0 && f.contains(Flags::WIDE_CHAR_SPACER) {
+                    let i = r * cols + col;
+                    let selected = cells[i - 1].flags.selected || cells[i].flags.selected;
+                    cells[i - 1].flags.selected = selected;
+                    cells[i].flags.selected = selected;
+                }
             }
         }
 
@@ -1263,6 +1292,7 @@ impl Session for TermSession {
             default_bg: palette::resolve(Color::Named(NamedColor::Background), colors, &st.theme),
             default_fg: palette::resolve(Color::Named(NamedColor::Foreground), colors, &st.theme),
             links,
+            marks,
             images,
         }
     }

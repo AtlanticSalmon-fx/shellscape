@@ -7,13 +7,14 @@
 use std::sync::Arc;
 
 use shellscape_core::{BlockId, BlockState, CellFlags, CommandBlock, Rgb, ScreenSnapshot};
+use shellscape_core::{CellWidth, tail};
 use shellscape_table::{ActionKind, RowAction, SortDir, Table, TableKind, TableView, row_actions};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 use winit::event::KeyEvent;
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 use crate::ime::{self, Preedit};
-use crate::overlay;
+use crate::overlay::{self, fill};
 
 const BAR_BG: Rgb = Rgb::new(0x30, 0x34, 0x3c);
 const HEAD_BG: Rgb = Rgb::new(0x26, 0x29, 0x30);
@@ -181,7 +182,7 @@ impl TableUi {
         // Sample at most 2000 rows: enough for widths, quick for huge tables.
         for r in table.rows.iter().take(2000) {
             for (w, c) in widths.iter_mut().zip(&r.cells) {
-                *w = (*w).max(display_width(c));
+                *w = (*w).max(c.width());
             }
         }
         for w in &mut widths {
@@ -537,7 +538,7 @@ impl TableUi {
                 BAR_BG,
             );
         } else {
-            let mut x2 = put(snap, 0, x, &f_shown, FG, plain, BAR_BG);
+            let mut x2 = put(snap, 0, x, f_shown, FG, plain, BAR_BG);
             caret = x2;
             if let Some(p) = preedit {
                 let from = x2.min(cols);
@@ -756,10 +757,6 @@ fn fit_widths(natural: &[usize], avail: usize, gap: usize) -> Vec<usize> {
     w
 }
 
-fn display_width(s: &str) -> usize {
-    s.chars().map(|c| c.width().unwrap_or(0)).sum()
-}
-
 fn one_line(s: &str) -> String {
     if s.contains(['\n', '\t', '\r']) {
         s.replace(['\n', '\t', '\r'], " ")
@@ -788,27 +785,6 @@ pub(crate) fn truncate(s: &str, max: usize) -> String {
     }
     out.push('…');
     out
-}
-
-/// The end of `s` that fits in `max` cells.
-fn tail(s: &str, max: usize) -> String {
-    let mut shown = s;
-    while shown.width() > max {
-        let mut it = shown.chars();
-        it.next();
-        shown = it.as_str();
-    }
-    shown.to_string()
-}
-
-fn fill(snap: &mut ScreenSnapshot, row: usize, col: usize, width: usize, bg: Rgb) {
-    let cols = snap.cols as usize;
-    let base = row * cols;
-    for c in &mut snap.cells[base + col.min(cols)..base + (col + width).min(cols)] {
-        c.ch = ' ';
-        c.bg = bg;
-        c.flags = CellFlags::default();
-    }
 }
 
 /// Text on a colored background. Returns the column after it.

@@ -10,3 +10,4 @@ rust-version.workspace = true
 # rendering, windowing, PTY or SSH library.
 [dependencies]
 thiserror.workspace = true
+unicode-width.workspace = true

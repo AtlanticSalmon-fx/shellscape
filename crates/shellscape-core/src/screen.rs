@@ -24,12 +24,18 @@ pub struct CellFlags {
     pub strikeout: bool,
     /// Second half of a double-width glyph; draw nothing.
     pub wide_spacer: bool,
+    /// Blank last cell of a row whose next character was too wide to fit
+    /// there; not part of the text.
+    pub leading_spacer: bool,
     /// Inside the current text selection.
     pub selected: bool,
     /// Last cell of a row whose text continues on the next row (soft wrap).
     pub wraps: bool,
     /// OSC 8 hyperlink: index + 1 into [`ScreenSnapshot::links`], 0 = none.
     pub link: u16,
+    /// Combining characters on top of the cell's character: index + 1
+    /// into [`ScreenSnapshot::marks`], 0 = none.
+    pub marks: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +140,9 @@ pub struct ScreenSnapshot {
     pub default_fg: Rgb,
     /// URIs of the OSC 8 hyperlinks on screen (see [`CellFlags::link`]).
     pub links: Vec<String>,
+    /// Combining characters (accents, vowel signs, emoji selectors) of
+    /// cells on screen (see [`CellFlags::marks`]).
+    pub marks: Vec<String>,
     /// Inline images that touch the view, oldest first (draw in order).
     pub images: Vec<ImagePlacement>,
 }
@@ -175,14 +184,53 @@ impl ScreenSnapshot {
         &self.cells[start..start + self.cols as usize]
     }
 
+    /// The combining characters of a cell of this snapshot.
+    pub fn marks_of(&self, cell: &ScreenCell) -> &str {
+        match cell.flags.marks {
+            0 => "",
+            i => self.marks.get(i as usize - 1).map_or("", String::as_str),
+        }
+    }
+
+    /// Keep `text` as combining characters; the value for
+    /// [`CellFlags::marks`].
+    pub fn add_marks(&mut self, text: String) -> u16 {
+        if self.marks.len() >= u16::MAX as usize {
+            return 0;
+        }
+        self.marks.push(text);
+        self.marks.len() as u16
+    }
+
+    /// Blank the other half of a wide character that `row`'s columns
+    /// `start..end` cut in two, before drawing over them.
+    pub fn split_wide(&mut self, row: u16, start: usize, end: usize) {
+        let cols = self.cols as usize;
+        let Some(cells) = self
+            .cells
+            .get_mut(row as usize * cols..(row as usize + 1) * cols)
+        else {
+            return;
+        };
+        if start > 0 && start < cols && cells[start].flags.wide_spacer {
+            cells[start - 1].ch = ' ';
+            cells[start - 1].flags.marks = 0;
+        }
+        if end < cols && cells[end].flags.wide_spacer {
+            cells[end].flags.wide_spacer = false;
+        }
+    }
+
     /// Plain text of one row with trailing blanks trimmed.
     pub fn row_text(&self, row: u16) -> String {
-        let s: String = self
-            .row(row)
-            .iter()
-            .filter(|c| !c.flags.wide_spacer)
-            .map(|c| c.ch)
-            .collect();
+        let mut s = String::new();
+        for c in self.row(row) {
+            if c.flags.wide_spacer || c.flags.leading_spacer {
+                continue;
+            }
+            s.push(c.ch);
+            s.push_str(self.marks_of(c));
+        }
         s.trim_end().to_string()
     }
 

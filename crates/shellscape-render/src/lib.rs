@@ -22,8 +22,9 @@ use glyphon::{
 };
 use std::collections::HashMap;
 
+use shellscape_core::{CellWidth, tail};
 use shellscape_core::{Rect as Area, Rgb, ScreenSnapshot};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 use images::{ImagePipeline, ImageQuad};
 use rects::{Rect, RectPipeline};
@@ -184,6 +185,7 @@ pub struct Renderer {
     /// Fonts as asked for (to tell whether a new request changes anything).
     requested: FontOptions,
     cjk_family: Option<String>,
+    emoji_family: Option<String>,
     scale: f32,
     cell_w: f32,
     cell_h: f32,
@@ -264,6 +266,7 @@ impl Renderer {
             "CJK font: {}",
             cjk_family.as_deref().unwrap_or("(system fallback)")
         );
+        let emoji_family = first_installed(&font_system, EMOJI_FAMILIES);
         let cache = Cache::new(&device);
         let viewport = Viewport::new(&device, &cache);
         let mut atlas = TextAtlas::new(&device, &queue, &cache, format);
@@ -295,6 +298,7 @@ impl Renderer {
             font,
             requested,
             cjk_family,
+            emoji_family,
             scale,
             cell_w: 1.0,
             cell_h: 1.0,
@@ -587,6 +591,8 @@ impl Renderer {
                 ox + snap.cursor.col as f32 * cw,
                 oy + snap.cursor.row as f32 * ch,
             );
+            // Over a wide character it covers both cells.
+            let cw = cw * cursor_cells(snap) as f32;
             if pane.focused {
                 rects.push(Rect {
                     x,
@@ -826,13 +832,22 @@ impl Renderer {
         });
         let pad_x = cw;
         let text_y = |row: f32| y + row * row_h + ((row_h - ch) / 2.0).round();
+        // A long query shows its end, where the typing happens.
+        let shown = tail(
+            p.query,
+            (((pw - 2.0 * pad_x) / cw) as usize).saturating_sub(1),
+        );
         let (query, qcolor) = if p.query.is_empty() {
             (p.placeholder.to_owned(), mix(fg, bg, 0.45))
         } else {
-            (format!("{}▏", p.query), fg)
+            (format!("{shown}▏"), fg)
         };
         let buf = self.shape_line(&query, qcolor, pw - 2.0 * pad_x);
-        let caret = if p.query.is_empty() { 0 } else { p.caret };
+        let caret = if p.query.is_empty() {
+            0
+        } else {
+            (p.caret + shown.len()).saturating_sub(p.query.len())
+        };
         let caret_x = width_before(&buf, caret).min(pw - 2.0 * pad_x);
         self.palette_caret = Some((x + pad_x + caret_x, text_y(0.0)));
         self.palette_text.push((buf, x + pad_x, text_y(0.0)));
@@ -1082,23 +1097,26 @@ impl Renderer {
         }
         for row in 0..snap.rows {
             let cells = snap.row(row);
-            let key = hash_row(cells, ui_text);
+            let key = hash_row(cells, &snap.marks, ui_text);
             if cache[row as usize].key == key {
                 continue;
             }
             let mut segments = Vec::new();
             let plans = if ui_text {
-                plan_ui_row(cells)
+                plan_ui_row(cells, &snap.marks)
             } else {
-                plan_row(cells)
+                plan_row(cells, &snap.marks)
             };
             for plan in plans {
-                let family = match (&self.font.family, &self.cjk_family) {
-                    (_, Some(cjk)) if plan.centered && plan.spans[0].text.chars().all(is_cjk) => {
+                let family = match (&self.font.family, &self.cjk_family, &self.emoji_family) {
+                    (_, Some(cjk), _)
+                        if plan.centered && plan.spans[0].text.chars().all(is_cjk) =>
+                    {
                         Family::Name(cjk)
                     }
-                    (Some(f), _) => Family::Name(f),
-                    (None, _) => Family::Monospace,
+                    (_, _, Some(emoji)) if plan.emoji => Family::Name(emoji),
+                    (Some(f), ..) => Family::Name(f),
+                    (None, ..) => Family::Monospace,
                 };
                 let base = Attrs::new().family(family);
                 let mut buffer = Buffer::new(&mut self.font_system, metrics);
@@ -1130,12 +1148,17 @@ impl Renderer {
                 buffer.shape_until_scroll(&mut self.font_system, false);
 
                 let offset_x = if plan.centered {
-                    let advance = buffer
-                        .layout_runs()
-                        .next()
-                        .and_then(|r| r.glyphs.last().map(|g| g.x + g.w))
-                        .filter(|a| a.is_finite())
-                        .unwrap_or(0.0);
+                    let mut advance = line_advance(&buffer);
+                    // A fallback glyph wider than its cells (①, ℃ from a
+                    // Chinese font) would cover the next character.
+                    let room = plan.room as f32 * cell_w;
+                    if !ui_text && advance > room * 1.1 {
+                        let k = (room / advance).max(0.4);
+                        buffer
+                            .set_metrics(Metrics::new(metrics.font_size * k, metrics.line_height));
+                        buffer.shape_until_scroll(&mut self.font_system, false);
+                        advance = line_advance(&buffer);
+                    }
                     ((plan.cells as f32 * cell_w - advance) / 2.0)
                         .max(0.0)
                         .round()
@@ -1168,21 +1191,40 @@ const CJK_FAMILIES: &[&str] = &[
     "Noto Sans CJK SC",
     "Source Han Sans SC",
     "WenQuanYi Micro Hei",
+    // Systems without a full Simplified Chinese font still have one of
+    // these, which beats whatever fallback finds first.
+    "WenQuanYi Zen Hei",
+    "Sarasa Mono SC",
+    "DengXian",
+    "SimHei",
+    "SimSun",
+    "STHeiti",
+    "PingFang TC",
+    "Microsoft JhengHei",
+    "Noto Sans CJK TC",
+    "Noto Sans CJK JP",
+    "Droid Sans Fallback",
 ];
 
-/// The CJK font the renderer will use: `configured` if installed, else the
-/// first installed entry of the built-in list.
-pub fn pick_cjk_family(fs: &FontSystem, configured: Option<&str>) -> Option<String> {
+/// Color emoji fonts; fallback alone often finds a black-and-white symbol
+/// font (DejaVu Sans) first.
+const EMOJI_FAMILIES: &[&str] = &["Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji"];
+
+fn first_installed(fs: &FontSystem, names: &[&str]) -> Option<String> {
     let installed = |name: &str| {
         fs.db()
             .faces()
             .any(|f| f.families.iter().any(|(n, _)| n == name))
     };
+    names.iter().find(|n| installed(n)).map(|n| n.to_string())
+}
+
+/// The CJK font the renderer will use: `configured` if installed, else the
+/// first installed entry of the built-in list.
+pub fn pick_cjk_family(fs: &FontSystem, configured: Option<&str>) -> Option<String> {
     configured
-        .into_iter()
-        .chain(CJK_FAMILIES.iter().copied())
-        .find(|n| installed(n))
-        .map(str::to_owned)
+        .and_then(|n| first_installed(fs, &[n]))
+        .or_else(|| first_installed(fs, CJK_FAMILIES))
 }
 
 /// Installed monospaced font families, sorted and without duplicates
@@ -1309,11 +1351,52 @@ struct SegmentPlan {
     /// Center the text in its cells (one non-ASCII character, or a button
     /// on one of the app's pages).
     centered: bool,
+    /// Cells the text may cover: its own and a blank one after them.
+    room: u16,
+    /// Draw with the color emoji font.
+    emoji: bool,
     spans: Vec<SpanPlan>,
 }
 
+/// Cells the cursor covers: two over a wide character.
+fn cursor_cells(snap: &ScreenSnapshot) -> u16 {
+    if snap.cursor.row >= snap.rows {
+        return 1;
+    }
+    let next = snap.row(snap.cursor.row).get(snap.cursor.col as usize + 1);
+    1 + u16::from(next.is_some_and(|c| c.flags.wide_spacer))
+}
+
+/// Width of a shaped line.
+fn line_advance(buffer: &Buffer) -> f32 {
+    buffer
+        .layout_runs()
+        .next()
+        .and_then(|r| r.glyphs.last().map(|g| g.x + g.w))
+        .filter(|a| a.is_finite())
+        .unwrap_or(0.0)
+}
+
+/// A cell's character with its combining characters.
+fn cell_text(c: &shellscape_core::ScreenCell, marks: &[String]) -> String {
+    let mut s = String::from(c.ch);
+    if let Some(m) = (c.flags.marks as usize)
+        .checked_sub(1)
+        .and_then(|i| marks.get(i))
+    {
+        // A joiner links to the next cell, which is drawn on its own.
+        s.push_str(m.trim_end_matches('\u{200d}'));
+    }
+    s
+}
+
+/// Half of a flag emoji.
+fn is_regional_indicator(c: char) -> bool {
+    ('\u{1f1e6}'..='\u{1f1ff}').contains(&c)
+}
+
 /// Split a row into grid-anchored segments (see [`Segment`]).
-fn plan_row(cells: &[shellscape_core::ScreenCell]) -> Vec<SegmentPlan> {
+fn plan_row(cells: &[shellscape_core::ScreenCell], marks: &[String]) -> Vec<SegmentPlan> {
     let mut out: Vec<SegmentPlan> = Vec::new();
     let mut run: Option<SegmentPlan> = None;
     let flush = |run: &mut Option<SegmentPlan>, out: &mut Vec<SegmentPlan>| {
@@ -1323,15 +1406,19 @@ fn plan_row(cells: &[shellscape_core::ScreenCell]) -> Vec<SegmentPlan> {
             out.push(r);
         }
     };
+    // Second half of a flag, drawn with the first.
+    let mut skip = None;
     for (col, c) in cells.iter().enumerate() {
-        if c.flags.wide_spacer {
+        if c.flags.wide_spacer || skip == Some(col) {
             continue;
         }
         let col = col as u16;
-        if c.ch.is_ascii() {
+        if c.ch.is_ascii() && c.flags.marks == 0 {
             let r = run.get_or_insert_with(|| SegmentPlan {
                 col,
                 cells: 0,
+                room: 0,
+                emoji: false,
                 centered: false,
                 spans: Vec::new(),
             });
@@ -1349,15 +1436,29 @@ fn plan_row(cells: &[shellscape_core::ScreenCell]) -> Vec<SegmentPlan> {
             }
         } else {
             flush(&mut run, &mut out);
-            let wide = cells
-                .get(col as usize + 1)
-                .is_some_and(|n| n.flags.wide_spacer);
+            let next = cells.get(col as usize + 1);
+            let mut wide = next.is_some_and(|n| n.flags.wide_spacer);
+            let mut text = cell_text(c, marks);
+            let mut emoji = (wide && !is_cjk(c.ch)) || text.contains('\u{fe0f}');
+            if is_regional_indicator(c.ch)
+                && let Some(n) = next.filter(|n| is_regional_indicator(n.ch))
+            {
+                text.push(n.ch);
+                skip = Some(col as usize + 1);
+                (wide, emoji) = (true, true);
+            }
+            let width = if wide { 2 } else { 1 };
+            let blank = cells
+                .get(col as usize + width as usize)
+                .is_none_or(|n| n.ch == ' ' && n.bg == c.bg);
             out.push(SegmentPlan {
                 col,
-                cells: if wide { 2 } else { 1 },
+                cells: width,
+                room: width + u16::from(blank),
+                emoji,
                 centered: true,
                 spans: vec![SpanPlan {
-                    text: c.ch.to_string(),
+                    text,
                     fg: c.fg,
                     bold: c.flags.bold,
                     italic: c.flags.italic,
@@ -1373,7 +1474,7 @@ fn plan_row(cells: &[shellscape_core::ScreenCell]) -> Vec<SegmentPlan> {
 /// text. A run ends where the background changes or at two or more blanks,
 /// so columns and buttons stay on the grid that mouse hits are tested
 /// against. Text with one blank on either side is a button label: centered.
-fn plan_ui_row(cells: &[shellscape_core::ScreenCell]) -> Vec<SegmentPlan> {
+fn plan_ui_row(cells: &[shellscape_core::ScreenCell], marks: &[String]) -> Vec<SegmentPlan> {
     let mut out = Vec::new();
     let mut start = 0;
     while start < cells.len() {
@@ -1400,8 +1501,10 @@ fn plan_ui_row(cells: &[shellscape_core::ScreenCell]) -> Vec<SegmentPlan> {
             out.push(SegmentPlan {
                 col: (start + i) as u16,
                 cells: (text_end - i) as u16,
+                room: (text_end - i) as u16,
+                emoji: false,
                 centered,
-                spans: ui_spans(&area[i..text_end]),
+                spans: ui_spans(&area[i..text_end], marks),
             });
             i = end;
         }
@@ -1412,7 +1515,7 @@ fn plan_ui_row(cells: &[shellscape_core::ScreenCell]) -> Vec<SegmentPlan> {
 
 /// Spans of equal style, with Chinese and other text apart (they use
 /// different fonts).
-fn ui_spans(cells: &[shellscape_core::ScreenCell]) -> Vec<SpanPlan> {
+fn ui_spans(cells: &[shellscape_core::ScreenCell], marks: &[String]) -> Vec<SpanPlan> {
     let mut spans: Vec<SpanPlan> = Vec::new();
     let mut last_cjk = false;
     for c in cells.iter().filter(|c| !c.flags.wide_spacer) {
@@ -1422,10 +1525,10 @@ fn ui_spans(cells: &[shellscape_core::ScreenCell]) -> Vec<SpanPlan> {
                 if cjk == last_cjk
                     && (sp.fg, sp.bold, sp.italic) == (c.fg, c.flags.bold, c.flags.italic) =>
             {
-                sp.text.push(c.ch)
+                sp.text.push_str(&cell_text(c, marks))
             }
             _ => spans.push(SpanPlan {
-                text: c.ch.to_string(),
+                text: cell_text(c, marks),
                 fg: c.fg,
                 bold: c.flags.bold,
                 italic: c.flags.italic,
@@ -1446,12 +1549,15 @@ fn width_before(buffer: &Buffer, at: usize) -> f32 {
     })
 }
 
-fn hash_row(cells: &[shellscape_core::ScreenCell], ui_text: bool) -> u64 {
+fn hash_row(cells: &[shellscape_core::ScreenCell], marks: &[String], ui_text: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     ui_text.hash(&mut h);
     for c in cells {
         c.ch.hash(&mut h);
+        if c.flags.marks > 0 {
+            marks.get(c.flags.marks as usize - 1).hash(&mut h);
+        }
         (
             c.fg.r,
             c.fg.g,
@@ -1504,17 +1610,21 @@ fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
 
 /// Cut `s` to `max` terminal cells, ending in "…" when shortened.
 fn truncate(s: &str, max: usize) -> String {
+    if s.width() <= max {
+        return s.to_owned();
+    }
     let mut out = String::new();
     let mut used = 0;
     for c in s.chars() {
         let w = c.width().unwrap_or(0);
-        if used + w > max {
-            out.pop();
-            out.push('…');
-            return out;
+        if used + w + 1 > max {
+            break;
         }
         used += w;
         out.push(c);
+    }
+    if max > 0 {
+        out.push('…');
     }
     out
 }
@@ -1570,7 +1680,7 @@ mod tests {
             cell(' ', false),
             cell(' ', false),
         ];
-        let plan = plan_row(&row);
+        let plan = plan_row(&row, &[]);
         let got: Vec<_> = plan
             .iter()
             .map(|p| {
@@ -1593,6 +1703,64 @@ mod tests {
     }
 
     #[test]
+    fn combining_characters_and_flags_are_shaped_together() {
+        let mut e = cell('e', false);
+        e.flags.marks = 1;
+        let row = [
+            cell('a', false),
+            e,
+            cell('🇨', false),
+            cell('🇳', false),
+            cell('①', false),
+            cell('x', false),
+            cell('①', false),
+            cell(' ', false),
+        ];
+        let got: Vec<_> = plan_row(&row, &["\u{301}".to_owned()])
+            .iter()
+            .map(|p| (p.col, p.cells, p.room, p.emoji, p.spans[0].text.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, 1, 0, false, "a".into()),
+                (1, 1, 1, false, "e\u{301}".into()),
+                (2, 2, 2, true, "🇨🇳".into()),
+                // Next to a character it has one cell; before a blank, two.
+                (4, 1, 1, false, "①".into()),
+                (5, 1, 0, false, "x".into()),
+                (6, 1, 2, false, "①".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn truncated_text_never_exceeds_its_cells() {
+        assert_eq!(truncate("中文标题", 8), "中文标题");
+        assert_eq!(truncate("中文标题", 6), "中文…");
+        assert_eq!(truncate("ab文e\u{301}x", 5), "ab文…");
+        assert_eq!(truncate("中文", 0), "");
+        for s in ["中文标题很长", "e\u{301}中e\u{301}中e\u{301}"] {
+            for max in 0..9 {
+                assert!(truncate(s, max).width() <= max);
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_covers_a_wide_character() {
+        let mut snap = ScreenSnapshot {
+            cols: 3,
+            rows: 1,
+            cells: vec![cell('中', false), cell(' ', true), cell('a', false)],
+            ..Default::default()
+        };
+        assert_eq!(cursor_cells(&snap), 2);
+        snap.cursor.col = 2;
+        assert_eq!(cursor_cells(&snap), 1);
+    }
+
+    #[test]
     fn page_text_runs_keep_columns_and_center_buttons() {
         let mut row = Vec::new();
         let mut put = |text: &str, bg: u8| {
@@ -1608,7 +1776,7 @@ mod tests {
         put("  设置 Esc  说明", 0);
         put(" 安装 ", 1);
         put("   ", 0);
-        let got: Vec<_> = plan_ui_row(&row)
+        let got: Vec<_> = plan_ui_row(&row, &[])
             .iter()
             .map(|p| {
                 let text: Vec<_> = p.spans.iter().map(|s| s.text.clone()).collect();

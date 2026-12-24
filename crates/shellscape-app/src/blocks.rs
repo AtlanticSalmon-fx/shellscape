@@ -8,8 +8,8 @@ use shellscape_core::{
 };
 
 use crate::overlay;
+use shellscape_core::CellWidth;
 use shellscape_render::Decoration;
-use unicode_width::UnicodeWidthStr;
 
 const RUNNING: Rgb = Rgb::new(0x7a, 0xa6, 0xda);
 const OK: Rgb = Rgb::new(0x5f, 0xb8, 0x6a);
