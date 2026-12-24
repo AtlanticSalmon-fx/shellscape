@@ -4497,7 +4497,7 @@ checksum = "dc6fe69c597f9c37bfeeeeeb33da3530379845f10be461a66d16d03eca2ded77"
 
 [[package]]
 name = "shellscape-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -4530,7 +4530,7 @@ dependencies = [
 
 [[package]]
 name = "shellscape-bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "serde",
@@ -4543,7 +4543,7 @@ dependencies = [
 
 [[package]]
 name = "shellscape-config"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dirs",
  "log",
@@ -4556,7 +4556,7 @@ dependencies = [
 
 [[package]]
 name = "shellscape-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "thiserror 2.0.21",
  "unicode-width",
@@ -4564,7 +4564,7 @@ dependencies = [
 
 [[package]]
 name = "shellscape-graphics"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -4573,7 +4573,7 @@ dependencies = [
 
 [[package]]
 name = "shellscape-market"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "log",
  "rustls",
@@ -4586,7 +4586,7 @@ dependencies = [
 
 [[package]]
 name = "shellscape-plugin"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "log",
  "serde",
@@ -4598,7 +4598,7 @@ dependencies = [
 
 [[package]]
 name = "shellscape-preview"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "image",
@@ -4612,7 +4612,7 @@ dependencies = [
 
 [[package]]
 name = "shellscape-pty"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "portable-pty",
@@ -4621,7 +4621,7 @@ dependencies = [
 
 [[package]]
 name = "shellscape-render"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "glyphon",
@@ -4633,7 +4633,7 @@ dependencies = [
 
 [[package]]
 name = "shellscape-ssh"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "log",
@@ -4647,7 +4647,7 @@ dependencies = [
 
 [[package]]
 name = "shellscape-table"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "unicode-width",
@@ -4655,7 +4655,7 @@ dependencies = [
 
 [[package]]
 name = "shellscape-term"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "alacritty_terminal",
  "base64 0.23.1",

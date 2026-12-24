@@ -7,7 +7,7 @@
 
 *A cross-platform terminal where remote servers feel local: SSH file manager, drag-and-drop transfers, previews and monitoring with nothing installed on the server, plus command output as interactive tables. Written in Rust.*
 
-> 状态：早期版本，0.1.0 是第一个公开版本。安装包还没有签名，Windows 版还没有经过日常使用。
+> 状态：早期版本，最新是 0.1.1；还在用 0.1.0 的请尽快升级，它有已知的安全漏洞。安装包还没有签名，Windows 版还没有经过日常使用。
 
 ## 安装
 
