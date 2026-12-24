@@ -9,6 +9,7 @@ use unicode_width::UnicodeWidthStr;
 use winit::event::KeyEvent;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
+use crate::ime::{self, Preedit};
 use crate::overlay;
 
 /// Keep at most this many matches (the newest).
@@ -224,18 +225,25 @@ impl Search {
 
     /// Draw the find bar in the top-right corner of the view:
     /// ` 查找 query▏  3/17  .* `
-    pub fn draw_bar(&self, snap: &mut ScreenSnapshot) {
+    /// with the input method's unfinished text (if it goes here) after the
+    /// query. Returns the cell of the caret.
+    pub fn draw_bar(
+        &self,
+        snap: &mut ScreenSnapshot,
+        preedit: Option<&Preedit>,
+    ) -> Option<(u16, u16)> {
         if snap.rows == 0 || snap.cols < 10 {
-            return;
+            return None;
         }
+        let composing = preedit.map_or(0, Preedit::width);
         let status = self.status();
         let label = "查找 ";
         let regex = " .* ";
         let fixed = 1 + label.width() + 1 + 2 + status.width() + 1 + regex.width();
         let cols = snap.cols as usize;
-        let want = (fixed + self.query.width().max(14)).min(cols);
+        let want = (fixed + (self.query.width() + composing).max(14)).min(cols);
         // Show the end of a long query.
-        let room = want.saturating_sub(fixed);
+        let room = want.saturating_sub(fixed + composing);
         let mut shown = self.query.as_str();
         while shown.width() > room {
             let mut it = shown.chars();
@@ -255,14 +263,17 @@ impl Search {
         let mut col = start + 1;
         col = overlay::put_text_with(snap, 0, col as u16, label, BAR_DIM, flags, |_, _| {});
         col = overlay::put_text_with(snap, 0, col as u16, shown, BAR_FG, flags, |_, _| {});
-        col = overlay::put_text_with(snap, 0, col as u16, "▏", BAR_ON, flags, |_, _| {});
+        let mut caret = col;
+        if let Some(p) = preedit {
+            (col, caret) = ime::put_in_field(snap, 0, col, p, BAR_FG);
+        }
+        overlay::put_text(snap, 0, col as u16, "▏", BAR_ON, flags);
         let status_col = cols - regex.width() - 1 - status.width();
         let color = if self.error.is_some() {
             BAR_ERR
         } else {
             BAR_DIM
         };
-        let _ = col;
         overlay::put_text_with(snap, 0, status_col as u16, &status, color, flags, |_, _| {});
         let regex_col = cols - regex.width();
         let (fg, bold) = if self.regex {
@@ -286,6 +297,7 @@ impl Search {
         if snap.cursor.row == 0 && snap.cursor.col as usize >= start {
             snap.cursor.visible = false;
         }
+        Some((caret.min(cols - 1) as u16, 0))
     }
 }
 
@@ -413,7 +425,7 @@ mod tests {
     fn bar_fits_and_shows_status() {
         let s = search_with(vec![m(1, 0, 0), m(2, 0, 0)]);
         let mut v = snap(60, &[0, 1, 2]);
-        s.draw_bar(&mut v);
+        s.draw_bar(&mut v, None);
         let top = v.row_text(0);
         assert!(top.contains("查找 x"), "{top:?}");
         assert!(top.contains("2/2"), "{top:?}");
@@ -422,8 +434,24 @@ mod tests {
         let mut long = Search::new(true);
         long.query = "a".repeat(100) + "END";
         let mut v = snap(30, &[0]);
-        long.draw_bar(&mut v);
+        long.draw_bar(&mut v, None);
         assert!(v.row_text(0).contains("END"));
+    }
+
+    #[test]
+    fn composing_shows_after_the_query() {
+        let mut p = Preedit::default();
+        p.set("中 guo".into(), Some("中".len()));
+        for cols in [60, 30] {
+            let mut s = Search::new(false);
+            s.query = "日志错误信息很长很长很长很长".into();
+            let mut v = snap(cols, &[0, 1]);
+            let (col, row) = s.draw_bar(&mut v, Some(&p)).unwrap();
+            let top = v.row_text(0);
+            assert!(top.contains("很长中 guo▏"), "{cols}: {top:?}");
+            assert_eq!(row, 0);
+            assert_eq!(v.row(0)[col as usize + 1].ch, 'g', "at the caret");
+        }
     }
 
     #[test]

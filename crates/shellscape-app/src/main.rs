@@ -547,8 +547,7 @@ struct Frontend {
     panes: HashMap<SessionId, Pane>,
     workspace: Workspace,
     /// In-progress IME composition and caret byte offset within it.
-    preedit: String,
-    preedit_caret: Option<usize>,
+    preedit: ime::Preedit,
     /// Regex mode of the last find bar, reused for the next one.
     search_regex: bool,
     /// Pane and cell under the pointer while the link modifier is held.
@@ -949,7 +948,6 @@ impl Frontend {
             }
             Closed::NotFound => false,
             Closed::Pane | Closed::Tab => {
-                self.preedit.clear();
                 self.relayout();
                 false
             }
@@ -1151,7 +1149,6 @@ impl Frontend {
                 }),
         );
         self.palette = Some(palette::Palette::new(items));
-        self.preedit.clear();
         self.window.request_redraw();
     }
 
@@ -1162,7 +1159,6 @@ impl Frontend {
         self.settings = Some(settings_page::SettingsPage::new(config, keys, mac, fonts));
         self.market = None;
         self.palette = None;
-        self.preedit.clear();
         self.window.request_redraw();
     }
 
@@ -1191,7 +1187,6 @@ impl Frontend {
         ));
         self.settings = None;
         self.palette = None;
-        self.preedit.clear();
         self.window.request_redraw();
     }
 
@@ -1211,7 +1206,6 @@ impl Frontend {
         p.free_input = free;
         p.select_where(|i| i.hint.is_some());
         self.palette = Some(p);
-        self.preedit.clear();
         self.window.request_redraw();
     }
 
@@ -1232,7 +1226,6 @@ impl Frontend {
             }
         };
         self.palette = Some(p);
-        self.preedit.clear();
         self.window.request_redraw();
     }
 
@@ -1258,7 +1251,6 @@ impl Frontend {
         let mut p = palette::Palette::new(welcome::items(keys));
         p.placeholder = welcome::PLACEHOLDER.into();
         self.palette = Some(p);
-        self.preedit.clear();
         self.window.request_redraw();
     }
 
@@ -1388,11 +1380,27 @@ impl Frontend {
         }
     }
 
+    /// Where the input method's text goes.
+    fn ime_target(&self) -> ime::Target {
+        let pane = self.focused();
+        ime::Open {
+            palette: self.palette.is_some(),
+            settings: self.settings.is_some(),
+            market: self.market.is_some(),
+            table: pane.table.is_some(),
+            search: pane.search.is_some(),
+        }
+        .target()
+    }
+
     fn redraw(&mut self) {
         if self.notice.as_ref().is_some_and(notice::Notice::expired) {
             self.notice = None;
         }
         let focus = self.workspace.focused();
+        let target = self.ime_target();
+        // Cell of the input method's caret in the focused pane.
+        let mut ime_at = None;
         let mut frames = Vec::new();
         for (id, rect) in self.layout() {
             let Some(pane) = self.panes.get_mut(&id) else {
@@ -1411,20 +1419,22 @@ impl Frontend {
                 Vec::new()
             } else if let Some(page) = self.market.as_mut().filter(|_| market_here) {
                 snap.images.clear();
-                // While the palette is open, the IME composes into that.
-                let preedit = if self.palette.is_none() {
-                    self.preedit.as_str()
-                } else {
-                    ""
-                };
-                page.draw(&mut snap, preedit);
+                page.draw(
+                    &mut snap,
+                    (target == ime::Target::Market).then_some(&self.preedit),
+                );
+                ime_at = Some((snap.cursor.col, snap.cursor.row));
                 Vec::new()
             } else if snap.alt_screen {
                 Vec::new()
             } else if let Some(t) = &mut pane.table {
                 // The table covers the output; images would show through.
                 snap.images.clear();
-                t.draw(&mut snap);
+                let here = id == focus && target == ime::Target::Table;
+                let at = t.draw(&mut snap, here.then_some(&self.preedit));
+                if here {
+                    ime_at = at;
+                }
                 Vec::new()
             } else {
                 let blocks = pane.session.blocks();
@@ -1459,7 +1469,11 @@ impl Frontend {
             }
             if let Some(s) = &pane.search {
                 s.highlight(&mut snap);
-                s.draw_bar(&mut snap);
+                let here = id == focus && target == ime::Target::Search;
+                let at = s.draw_bar(&mut snap, here.then_some(&self.preedit));
+                if here {
+                    ime_at = at;
+                }
             }
             // History suggestion: the rest of the command in gray after
             // the cursor (→ accepts it).
@@ -1481,15 +1495,11 @@ impl Frontend {
                     menu.area = None;
                 }
             }
-            // While the palette is open, the IME composes into it.
-            if id == focus
-                && pane.search.is_none()
-                && pane.table.is_none()
-                && self.palette.is_none()
-                && !settings_here
-                && !market_here
-            {
-                ime::overlay(&mut snap, &self.preedit, self.preedit_caret);
+            if id == focus && target == ime::Target::Terminal {
+                ime::overlay(&mut snap, &self.preedit);
+                if ime::cursor_in_view(&snap) {
+                    ime_at = Some((snap.cursor.col, snap.cursor.row));
+                }
             }
             if id == focus
                 && let Some(n) = &self.notice
@@ -1508,10 +1518,10 @@ impl Frontend {
                     .iter()
                     .map(|i| (i.label.clone(), i.hint.clone()))
                     .collect();
-                palette_query = format!("{}{}", p.query, self.preedit);
+                palette_query = format!("{}{}", p.query, self.preedit.text);
                 Some(PaletteView {
                     query: &palette_query,
-                    caret: p.query.len() + self.preedit_caret.unwrap_or(self.preedit.len()),
+                    caret: p.query.len() + self.preedit.caret(),
                     placeholder: &p.placeholder,
                     rows: &palette_rows,
                     selected,
@@ -1558,26 +1568,34 @@ impl Frontend {
             Ok(Frame::Drawn | Frame::Occluded) => {}
             Err(e) => log::error!("render: {e:#}"),
         }
+        self.place_ime(ime_at);
         for (id, _, snap, _) in frames {
-            if id == focus {
-                // Keep the IME candidate window next to where the text goes:
-                // the palette's search field, or the cursor.
-                let rect = self.panes[&id].rect;
-                let (x, y) = self.renderer.palette_caret().unwrap_or_else(|| {
-                    self.renderer
-                        .cell_origin(rect, snap.cursor.col, snap.cursor.row)
-                });
-                let (cw, ch) = self.renderer.cell_size();
-                self.window.set_ime_cursor_area(
-                    PhysicalPosition::new(x as f64, y as f64),
-                    PhysicalSize::new(cw as f64, ch as f64),
-                );
-            }
             if let Some(pane) = self.panes.get_mut(&id) {
                 pane.view = snap;
             }
         }
         self.update_a11y();
+    }
+
+    /// Keep the IME candidate window next to where the text goes: the
+    /// palette's search field, or the cell `at` of the focused pane.
+    fn place_ime(&self, at: Option<(u16, u16)>) {
+        let caret = self.renderer.palette_caret().or_else(|| {
+            let (col, row) = at?;
+            let rect = self.focused().rect;
+            Some(self.renderer.cell_origin(rect, col, row))
+        });
+        let Some((x, y)) = caret else { return };
+        let (cw, ch) = self.renderer.cell_size();
+        let y = if ime::spot_is_below(&self.window) {
+            y + ch
+        } else {
+            y
+        };
+        self.window.set_ime_cursor_area(
+            PhysicalPosition::new(x as f64, y as f64),
+            PhysicalSize::new(cw as f64, ch as f64),
+        );
     }
 
     /// Send the screen reader the current tree (only while one is running).
@@ -1641,7 +1659,7 @@ impl Frontend {
         let palette = self.palette.as_ref().map(|p| {
             let (rows, selected) = p.visible();
             a11y::PaletteInfo {
-                query: format!("{}{}", p.query, self.preedit),
+                query: format!("{}{}", p.query, self.preedit.text),
                 placeholder: p.placeholder.to_string(),
                 items: rows
                     .iter()
@@ -1825,8 +1843,7 @@ impl App {
             spawner,
             panes,
             workspace,
-            preedit: String::new(),
-            preedit_caret: None,
+            preedit: ime::Preedit::default(),
             search_regex: false,
             hover_link: None,
             hover_card: None,
@@ -1962,18 +1979,15 @@ impl App {
             Action::FocusPane(dir) => {
                 let (area, gap) = (ui.content_area(), ui.renderer.divider());
                 if ui.workspace.focus_dir(area, gap, dir) {
-                    ui.preedit.clear();
                     ui.update_title();
                 }
             }
             Action::CycleTab(delta) => {
                 ui.workspace.cycle_tab(delta);
-                ui.preedit.clear();
                 ui.relayout();
             }
             Action::SelectTab(i) => {
                 ui.workspace.select_tab(i);
-                ui.preedit.clear();
                 ui.relayout();
             }
             Action::Find => {
@@ -2003,7 +2017,6 @@ impl App {
                     let mut p = palette::Palette::new(items);
                     p.placeholder = "搜索所有标签页和窗口里运行过的命令（回车填到提示符）".into();
                     ui.palette = Some(p);
-                    ui.preedit.clear();
                     ui.window.request_redraw();
                 }
             }
@@ -2097,7 +2110,6 @@ impl App {
             (A::Focus | A::Click, Target::Pane(p)) => ui.workspace.focus(SessionId(p)),
             (A::Click, Target::Tab(i)) => {
                 ui.workspace.select_tab(i);
-                ui.preedit.clear();
                 ui.relayout();
             }
             (A::Click, Target::Block { pane, index }) => {
@@ -2974,6 +2986,65 @@ impl App {
 
     /// A key for the focused pane's table view. Returns `false` when no
     /// table is open.
+    fn ime_event(&mut self, event: Ime) {
+        let Some(ui) = &mut self.ui else { return };
+        match event {
+            Ime::Preedit(text, caret) => {
+                // Composing is typing: back to the cursor.
+                if ui.preedit.is_empty()
+                    && !text.is_empty()
+                    && ui.ime_target() == ime::Target::Terminal
+                {
+                    ui.focused().session.scroll(i32::MIN / 2);
+                }
+                ui.preedit.set(text, caret.map(|(start, _)| start));
+            }
+            Ime::Commit(text) => {
+                ui.preedit.clear();
+                self.commit_text(text);
+            }
+            Ime::Disabled => ui.preedit.clear(),
+            Ime::Enabled => {}
+        }
+        if let Some(ui) = &self.ui {
+            ui.window.request_redraw();
+        }
+    }
+
+    /// Text the input method finished goes where typed keys would.
+    fn commit_text(&mut self, text: String) {
+        let Some(ui) = &mut self.ui else { return };
+        match ui.ime_target() {
+            ime::Target::Palette => {
+                if let Some(p) = &mut ui.palette {
+                    p.push_str(&text);
+                }
+            }
+            ime::Target::Settings => {}
+            // Typing only edits the search.
+            ime::Target::Market => {
+                if let Some(page) = &mut ui.market {
+                    page.type_text(&text);
+                }
+            }
+            ime::Target::Table => {
+                self.table_key(table::TableKey::Text(text));
+            }
+            ime::Target::Search => {
+                if let Some(s) = &mut ui.focused_mut().search {
+                    s.insert(&text);
+                }
+                ui.search_key(search::KeyOutcome::Edited);
+            }
+            ime::Target::Terminal => {
+                let session = &ui.focused().session;
+                session.scroll(i32::MIN / 2);
+                session.clear_selection();
+                let _ = session.write(text.as_bytes());
+            }
+        }
+    }
+
     fn table_key(&mut self, key: table::TableKey) -> bool {
         let Some(ui) = &mut self.ui else { return false };
         let proxy = ui.spawner.proxy.clone();
@@ -2998,6 +3069,8 @@ impl App {
             script::Step::Type(text) => {
                 let _ = ui.focused().session.write(text.as_bytes());
             }
+            script::Step::Compose(text) => self.ime_event(Ime::Preedit(text, None)),
+            script::Step::Commit(text) => self.ime_event(Ime::Commit(text)),
             script::Step::Resize(w, h) => {
                 let _ = ui.window.request_inner_size(LogicalSize::new(w, h));
             }
@@ -3544,62 +3617,7 @@ impl ApplicationHandler<UserEvent> for App {
             // Coming back into view (or to the front): redraw, since frames
             // were skipped while hidden and an idle shell won't trigger one.
             WindowEvent::Occluded(false) | WindowEvent::Focused(true) => ui.window.request_redraw(),
-            WindowEvent::Ime(ime) => {
-                match ime {
-                    Ime::Preedit(text, caret) => {
-                        ui.preedit = text;
-                        ui.preedit_caret = caret.map(|(start, _)| start);
-                    }
-                    Ime::Commit(text) if ui.focused().table.is_some() && ui.palette.is_none() => {
-                        ui.preedit.clear();
-                        ui.preedit_caret = None;
-                        if let Some(t) = &mut ui.focused_mut().table {
-                            t.key(table::TableKey::Text(text));
-                        }
-                    }
-                    Ime::Commit(_) if ui.settings.is_some() && ui.palette.is_none() => {
-                        ui.preedit.clear();
-                        ui.preedit_caret = None;
-                    }
-                    Ime::Commit(text) if ui.market.is_some() && ui.palette.is_none() => {
-                        ui.preedit.clear();
-                        ui.preedit_caret = None;
-                        // Typing only edits the search.
-                        if let Some(page) = &mut ui.market {
-                            page.type_text(&text);
-                        }
-                        ui.window.request_redraw();
-                    }
-                    Ime::Commit(text) if ui.focused().search.is_some() => {
-                        ui.preedit.clear();
-                        ui.preedit_caret = None;
-                        if let Some(s) = &mut ui.focused_mut().search {
-                            s.insert(&text);
-                        }
-                        ui.search_key(search::KeyOutcome::Edited);
-                    }
-                    Ime::Commit(text) if ui.palette.is_some() => {
-                        ui.preedit.clear();
-                        ui.preedit_caret = None;
-                        if let Some(p) = &mut ui.palette {
-                            p.push_str(&text);
-                        }
-                    }
-                    Ime::Commit(text) => {
-                        ui.preedit.clear();
-                        ui.preedit_caret = None;
-                        let session = &ui.focused().session;
-                        session.scroll(i32::MIN / 2);
-                        let _ = session.write(text.as_bytes());
-                    }
-                    Ime::Disabled => {
-                        ui.preedit.clear();
-                        ui.preedit_caret = None;
-                    }
-                    Ime::Enabled => {}
-                }
-                ui.window.request_redraw();
-            }
+            WindowEvent::Ime(ime) => self.ime_event(ime),
             WindowEvent::MouseInput { state, button, .. } => {
                 let button = match button {
                     MouseButton::Left => mouse::Button::Left,
@@ -3629,7 +3647,6 @@ impl ApplicationHandler<UserEvent> for App {
                 if pressed {
                     if let Some(tab) = ui.tab_at(self.mouse_pos) {
                         ui.workspace.select_tab(tab);
-                        ui.preedit.clear();
                         ui.relayout();
                         return;
                     }
@@ -3638,7 +3655,6 @@ impl ApplicationHandler<UserEvent> for App {
                         && id != ui.workspace.focused()
                     {
                         ui.workspace.focus(id);
-                        ui.preedit.clear();
                         ui.update_title();
                         ui.window.request_redraw();
                     }
